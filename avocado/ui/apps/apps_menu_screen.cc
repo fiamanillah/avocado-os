@@ -137,23 +137,26 @@ void AvocadoApp::render_apps_menu() {
                                        fc_total == 1 ? "card" : "cards");
     else std::snprintf(fc_sub, sizeof(fc_sub), "All caught up");
 
-    struct AppTile { std::string icon; std::string title; std::string sub; int id; bool muted; std::string plugin_id; };
+    struct AppTile { std::string icon; std::string title; std::string sub; int id; bool muted; };
     std::vector<AppTile> apps = {
-        {icons::ICON_LIBRARY, "Book Library", book_sub, 0, false, ""},
-        {icons::ICON_FLAME, "Reading Stats", stats_sub, 8, false, ""},
-        {icons::ICON_BOOK_A, "Dictionary", dict_sub, 1, false, ""},
-        {icons::ICON_HEADPHONES, "Music & Audio", "MP3 & Books", 2, false, ""},
-        {icons::ICON_HIGHLIGHTER, "Highlights", "Quotes & Vocab", 3, false, ""},
-        {icons::ICON_SHARE, "File Transfer", xfer_sub, 4, false, ""},
-        {icons::ICON_REFRESH, "Reading Sync", sync_sub, 5, light, ""},
-        {icons::ICON_AUDIO_LINES, "Voice Recorder", "16 kHz WAV", 6, false, ""},
-        {icons::ICON_ZAP, "Flashcards", fc_sub, 9, false, ""},
-        {icons::ICON_DOWNLOAD, "Get Plugins", "Install from GitHub", 11, false, ""},
-        {icons::ICON_SETTINGS, "Settings", "Device & Radios", 7, false, ""},
+        {icons::ICON_LIBRARY, "Book Library", book_sub, 0, false},
+        {icons::ICON_FLAME, "Reading Stats", stats_sub, 8, false},
+        {icons::ICON_BOOK_A, "Dictionary", dict_sub, 1, false},
+        {icons::ICON_HEADPHONES, "Music & Audio", "MP3 & Books", 2, false},
+        {icons::ICON_HIGHLIGHTER, "Highlights", "Quotes & Vocab", 3, false},
+        {icons::ICON_SHARE, "File Transfer", xfer_sub, 4, false},
+        {icons::ICON_REFRESH, "Reading Sync", sync_sub, 5, light},
+        {icons::ICON_AUDIO_LINES, "Voice Recorder", "16 kHz WAV", 6, false},
+        {icons::ICON_ZAP, "Flashcards", fc_sub, 9, false},
+        {icons::ICON_DOWNLOAD, "Get Plugins", "Install from GitHub", 11, false},
+        {icons::ICON_SETTINGS, "Settings", "Device & Radios", 7, false},
     };
+    const int kBuiltinApps = static_cast<int>(apps.size());
     installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
-    for (const auto& p : installed_plugins_) {
-        apps.push_back({icons::ICON_GRID, p.name, "SD Plugin · v" + p.version, 10, false, p.id});
+    for (size_t pi = 0; pi < installed_plugins_.size(); ++pi) {
+        apps.push_back({icons::ICON_GRID, installed_plugins_[pi].name,
+                        "SD Plugin · v" + installed_plugins_[pi].version,
+                        1000 + static_cast<int>(pi), false});
     }
     const int kTotalApps = static_cast<int>(apps.size());
     constexpr int kPerPage = 8;
@@ -219,18 +222,16 @@ void AvocadoApp::render_apps_menu() {
         lv_obj_align(sub_l, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 
         if (!app.muted) {
-            const int tile_tag = (app.id == 10) ? (1000 + i) : app.id;
-            lv_obj_set_user_data(card, reinterpret_cast<void*>(static_cast<uintptr_t>(tile_tag)));
+            (void)kBuiltinApps;
+            lv_obj_set_user_data(card, reinterpret_cast<void*>(static_cast<uintptr_t>(app.id)));
             lv_obj_add_event_cb(card, [](lv_event_t* e) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 int aid = static_cast<int>(reinterpret_cast<uintptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
                 if (aid >= 1000) {
                     const size_t pi = static_cast<size_t>(aid - 1000);
-                    // Re-resolve installed index from apps tail
-                    const size_t base_count = 11;
-                    if (pi >= base_count && (pi - base_count) < a->installed_plugins_.size()) {
-                        a->open_plugin_app(a->installed_plugins_[pi - base_count].id);
+                    if (pi < a->installed_plugins_.size()) {
+                        a->open_plugin_app(a->installed_plugins_[pi].id);
                     }
                     return;
                 }

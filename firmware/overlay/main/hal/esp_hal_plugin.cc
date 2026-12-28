@@ -3,9 +3,23 @@
 
 extern "C" {
 #include "esp_elf.h"
+int __eqdf2(double, double);
+int __gtdf2(double, double);
+int __ltdf2(double, double);
+int __nedf2(double, double);
+int __gedf2(double, double);
+double __floatsidf(int);
+double __adddf3(double, double);
+double __subdf3(double, double);
+double __muldf3(double, double);
+double __divdf3(double, double);
+uint64_t __udivdi3(uint64_t, uint64_t);
+uint64_t __umoddi3(uint64_t, uint64_t);
+uint64_t __fixunsdfdi(double);
 }
 
 #include <cstdio>
+#include <mutex>
 #include <vector>
 
 namespace avocado {
@@ -27,7 +41,7 @@ static void* p_label(void* parent, int x, int y, int w, int h, const char* text)
     if (w > 0 && h > 0) lv_obj_set_size(l, w, h);
     lv_label_set_text(l, text ? text : "");
     lv_obj_set_style_text_color(l, lv_color_black(), 0);
-    lv_obj_set_style_text_font(l, lv_font_get_default(), 0);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
     return l;
 }
 
@@ -48,7 +62,7 @@ static void* p_button(void* parent, int x, int y, int w, int h, const char* text
     lv_obj_t* lbl = lv_label_create(b);
     lv_label_set_text(lbl, text ? text : "");
     lv_obj_set_style_text_color(lbl, solid ? lv_color_white() : lv_color_black(), 0);
-    lv_obj_set_style_text_font(lbl, lv_font_get_default(), 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_24, 0);
     lv_obj_center(lbl);
 
     if (on_click) {
@@ -75,9 +89,18 @@ static void p_set_align(void* widget, int align) {
 }
 
 static void p_set_font_size(void* widget, int size) {
-    (void)size;
     if (!widget) return;
-    lv_obj_set_style_text_font(static_cast<lv_obj_t*>(widget), lv_font_get_default(), 0);
+    const lv_font_t* f = &lv_font_montserrat_20;
+    if (size == AVOCADO_FONT_XS) f = &lv_font_montserrat_16;
+    else if (size == AVOCADO_FONT_MD) f = &lv_font_montserrat_24;
+    else if (size == AVOCADO_FONT_LG) {
+#if defined(LV_FONT_MONTSERRAT_28) && LV_FONT_MONTSERRAT_28
+        f = &lv_font_montserrat_28;
+#else
+        f = &lv_font_montserrat_24;
+#endif
+    }
+    lv_obj_set_style_text_font(static_cast<lv_obj_t*>(widget), f, 0);
 }
 
 static void p_set_border(void* widget, int radius, int border_w) {
@@ -89,6 +112,25 @@ static void p_set_border(void* widget, int radius, int border_w) {
     lv_obj_set_style_bg_color(o, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
 }
+
+const esp_elfsym kPluginSyms[] = {
+    ESP_ELFSYM_EXPORT(__eqdf2),
+    ESP_ELFSYM_EXPORT(__gtdf2),
+    ESP_ELFSYM_EXPORT(__ltdf2),
+    ESP_ELFSYM_EXPORT(__nedf2),
+    ESP_ELFSYM_EXPORT(__gedf2),
+    ESP_ELFSYM_EXPORT(__floatsidf),
+    ESP_ELFSYM_EXPORT(__adddf3),
+    ESP_ELFSYM_EXPORT(__subdf3),
+    ESP_ELFSYM_EXPORT(__muldf3),
+    ESP_ELFSYM_EXPORT(__divdf3),
+    ESP_ELFSYM_EXPORT(__udivdi3),
+    ESP_ELFSYM_EXPORT(__umoddi3),
+    ESP_ELFSYM_EXPORT(__fixunsdfdi),
+    ESP_ELFSYM_END
+};
+
+std::once_flag s_plugin_syms_once;
 
 }  // namespace
 
@@ -123,6 +165,7 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         return false;
     }
 
+    std::call_once(s_plugin_syms_once, []() { esp_elf_register_symbol(kPluginSyms); });
     if (esp_elf_init(&s_plugin.elf) != 0) {
         if (err_out) *err_out = "esp_elf_init failed";
         return false;
@@ -156,5 +199,24 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     }
     return true;
 }
+
+const esp_elfsym kPluginSyms[] = {
+    ESP_ELFSYM_EXPORT(__eqdf2),
+    ESP_ELFSYM_EXPORT(__gtdf2),
+    ESP_ELFSYM_EXPORT(__ltdf2),
+    ESP_ELFSYM_EXPORT(__nedf2),
+    ESP_ELFSYM_EXPORT(__gedf2),
+    ESP_ELFSYM_EXPORT(__floatsidf),
+    ESP_ELFSYM_EXPORT(__adddf3),
+    ESP_ELFSYM_EXPORT(__subdf3),
+    ESP_ELFSYM_EXPORT(__muldf3),
+    ESP_ELFSYM_EXPORT(__divdf3),
+    ESP_ELFSYM_EXPORT(__udivdi3),
+    ESP_ELFSYM_EXPORT(__umoddi3),
+    ESP_ELFSYM_EXPORT(__fixunsdfdi),
+    ESP_ELFSYM_END
+};
+
+std::once_flag s_plugin_syms_once;
 
 }  // namespace avocado

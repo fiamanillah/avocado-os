@@ -226,7 +226,7 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
     const int mins_left = estimate_minutes_left(rem_pages);
     const std::string title_str = book_.is_open() ? book_.meta().title : cfg_.current_book_title;
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
-    const std::string clk_str = format_clock();
+    const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
     const bool wifi_on = hal_.wifi_enabled();
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
 
@@ -322,7 +322,7 @@ void AvocadoApp::refresh_reader_status_line(const std::array<StatusSlot, 3>& zon
     const int mins_left = estimate_minutes_left(rem_pages);
     const std::string title_str = book_.is_open() ? book_.meta().title : cfg_.current_book_title;
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
-    const std::string clk_str = format_clock();
+    const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
     const bool wifi_on = hal_.wifi_enabled();
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
 

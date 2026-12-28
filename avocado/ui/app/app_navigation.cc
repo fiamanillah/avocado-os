@@ -248,7 +248,8 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 const bool next = !hal_.touch_locked();
                 hal_.set_touch_locked(next);
                 cfg_.touch_locked = next;
-                refresh_status_bar();
+                if (screen_ == ScreenId::Reader) update_reader_footer_only();
+                else refresh_status_bar();
             }
             break;
         case KeyAction::Back:

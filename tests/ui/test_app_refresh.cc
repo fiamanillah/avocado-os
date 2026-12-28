@@ -484,9 +484,13 @@ static void test_touch_lock_and_plugin_manager() {
     app.tick(100);
     app.tick(2500);
 
-    // Long Boot toggles Touch Lock ON, Sleep wake clears it
+    // Long Boot toggles Touch Lock ON, Quickbar temporarily unlocks & restores on close, Sleep wake clears it
     TEST_CHECK(!hal.touch_locked());
     app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Long);
+    TEST_CHECK(hal.touch_locked());
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Short);
+    TEST_CHECK(!hal.touch_locked());
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Short);
     TEST_CHECK(hal.touch_locked());
     app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
     app.tick(3000);

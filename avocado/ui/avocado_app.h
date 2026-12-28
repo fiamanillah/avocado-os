@@ -893,6 +893,9 @@ private:
     // SD-card plugins
     std::string active_plugin_id_;
     std::string plugin_status_;
+    int plugins_page_ = 0;
+    int plugins_total_pages_ = 1;
+    bool quickbar_paused_touch_lock_ = false;
     std::vector<PluginInfo> installed_plugins_;
     std::vector<RemotePluginEntry> remote_plugins_;
 

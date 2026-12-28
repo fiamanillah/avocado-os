@@ -147,6 +147,10 @@ void AvocadoApp::close_quickbar(bool full_refresh) {
     if (!quickbar_backdrop_) return;
     lv_obj_delete(quickbar_backdrop_);
     quickbar_backdrop_ = nullptr;
+    if (quickbar_paused_touch_lock_) {
+        quickbar_paused_touch_lock_ = false;
+        hal_.set_touch_locked(true);
+    }
     sync_glyph_aa_mode();
     if (full_refresh) hal_.request_full_refresh();
     if (config_dirty_) flush_pending_saves(true);
@@ -155,7 +159,13 @@ void AvocadoApp::close_quickbar(bool full_refresh) {
 
 void AvocadoApp::open_quickbar() {
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::Sleep) return;
+    const bool was_paused_tlock = quickbar_paused_touch_lock_;
+    quickbar_paused_touch_lock_ = false;
     close_quickbar(false);
+    if (was_paused_tlock || hal_.touch_locked()) {
+        quickbar_paused_touch_lock_ = true;
+        hal_.set_touch_locked(false);
+    }
 
     const int vw = reader_view_w();
     const int vh = reader_view_h();
@@ -447,7 +457,7 @@ void AvocadoApp::open_quickbar() {
     const bool wifi_active = !light_mode && hal_.wifi_enabled();
     const bool fl_on = fl.enabled && fl.brightness > 0;
     const bool land_on = (screen_ == ScreenId::Reader) ? (reader_orient_ != 0) : cfg_.landscape_mode;
-    const bool tlock_on = hal_.touch_locked();
+    const bool tlock_on = hal_.touch_locked() || quickbar_paused_touch_lock_;
     struct QuickAct { const char* icon; const char* label; bool active; bool disabled; int id; };
     const QuickAct acts[12] = {
         {wifi_active ? icons::ICON_WIFI : icons::ICON_WIFI_OFF, "Wi-Fi", wifi_active, light_mode, 0},
@@ -559,6 +569,7 @@ void AvocadoApp::open_quickbar() {
                     }
                     break;
                 case 8:
+                    a->quickbar_paused_touch_lock_ = false;
                     a->close_quickbar(false);
                     a->execute_key_action(KeyAction::TouchLock);
                     break;
