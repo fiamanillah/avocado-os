@@ -1,16 +1,28 @@
 package com.avocado.companion
 
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.BarChart
@@ -57,6 +69,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         setContent {
             AvocadoTheme {
@@ -73,6 +89,7 @@ private val AppTabs = listOf(
     NavTab("Device", Icons.Outlined.TabletAndroid)
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     val books by vm.books.collectAsState()
@@ -143,7 +160,12 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     }
 
     if (openBook != null) {
-        Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Folio.Paper)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+        ) {
             BookDetailScreen(
                 vm = vm,
                 book = openBook,
@@ -162,7 +184,13 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
         return
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Folio.Paper)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .imePadding()
+    ) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (busyMsg != null || metadataProgress != null) {
                 val mp = metadataProgress
@@ -212,18 +240,26 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
             }
         }
 
+        val imeVisible = WindowInsets.isImeVisible
+        val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = Space.navClearance + Space.sm, start = Space.gutter, end = Space.gutter)
+                .padding(
+                    bottom = if (imeVisible) Space.sm else (Space.navClearance + navBottom + Space.sm),
+                    start = Space.gutter,
+                    end = Space.gutter
+                )
         )
 
-        FolioNavBar(
-            tabs = AppTabs,
-            selected = currentTab,
-            onSelect = { currentTab = it },
-            modifier = Modifier.align(Alignment.BottomCenter)
-        )
+        if (!imeVisible) {
+            FolioNavBar(
+                tabs = AppTabs,
+                selected = currentTab,
+                onSelect = { currentTab = it },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
     }
 }

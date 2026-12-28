@@ -12,7 +12,9 @@ data class DeviceStatus(
     val battery: Int = -1,
     val booksCount: Int = 0,
     val todayMin: Int = 0,
-    val streak: Int = 0
+    val streak: Int = 0,
+    val syncRev: Int = 0,
+    val bootId: Long = 0L
 )
 
 data class DeviceSettingsSnapshot(
@@ -166,4 +168,6 @@ interface DeviceTransport {
     suspend fun fetchPlugins(): List<PluginInfoDto> = emptyList()
     suspend fun installPluginFromUrl(id: String, name: String, version: String, desc: String, elfUrl: String): Boolean = false
     suspend fun removePlugin(id: String): Boolean = false
+    suspend fun pairDevice(deviceId: String, deviceName: String): String? = null
+    suspend fun forgetPairing(): Boolean = false
 }

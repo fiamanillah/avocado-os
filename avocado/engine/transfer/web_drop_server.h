@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 #ifdef AVOCADO_TARGET_ESP32S31
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -48,6 +49,8 @@ public:
     std::string url() const;
     std::string auth_token() const { return auth_token_; }
     bool auth_required() const { return require_auth_; }
+    void set_trusted_tokens(const std::vector<std::string>& tokens);
+    static std::string mint_device_token();
     int upload_count() const { return uploads_.load(); }
     uint32_t request_count() const { return requests_.load(std::memory_order_relaxed); }
     std::string last_uploaded() const {
@@ -66,6 +69,7 @@ public:
 
 private:
     bool is_authorized(const std::string& headers, const std::string& target) const;
+    bool check_auth_or_limit(int fd, const std::string& headers, const std::string& target, bool html_login);
     void serve_loop();
     void handle_client(int client_fd, std::string& io_buf);
 #ifdef AVOCADO_TARGET_ESP32S31
@@ -90,11 +94,15 @@ private:
     uint16_t port_ = 8080;
     int listen_fd_ = -1;
     std::atomic<int> active_client_fd_{-1};
+    std::mutex client_fd_mu_;
+    std::mutex stop_mu_;
     std::atomic<bool> running_{false};
     std::atomic<int> uploads_{0};
     std::atomic<uint32_t> requests_{0};
     mutable std::mutex last_mu_;
     std::string last_file_;
+    mutable std::mutex trusted_mu_;
+    std::vector<std::string> trusted_tokens_;
     ConfigCallback on_cfg_;
     UploadCallback on_upload_;
     StatusCallback on_status_;

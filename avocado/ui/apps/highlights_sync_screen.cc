@@ -112,22 +112,35 @@ void AvocadoApp::render_highlights_app() {
                         const auto item = a->all_highlights_[idx];
                         const bool removed = a->progress_store_.remove_highlight_match(
                             item.book_path, item.highlight_idx, item.chapter_idx, item.text);
-                        if (removed && a->book_.is_open() && a->book_.meta().path == item.book_path) {
-                            BookProgress latest;
-                            if (a->progress_store_.load(item.book_path, latest)) {
-                                a->book_prog_.highlights = std::move(latest.highlights);
-                            } else if (item.highlight_idx < a->book_prog_.highlights.size()) {
-                                a->book_prog_.highlights.erase(
-                                    a->book_prog_.highlights.begin() + static_cast<ptrdiff_t>(item.highlight_idx));
+                        if (removed) {
+                            if (a->book_.is_open() &&
+                                BookProgressStore::hash_book_filename(a->book_.meta().path) ==
+                                    BookProgressStore::hash_book_filename(item.book_path)) {
+                                BookProgress latest;
+                                if (a->progress_store_.load(a->book_.meta().path, latest)) {
+                                    a->book_prog_.highlights = std::move(latest.highlights);
+                                }
+                                for (auto& slot : a->page_cache_) {
+                                    if (slot.chapter == item.chapter_idx) {
+                                        slot.chapter = -1;
+                                        slot.page = -1;
+                                        slot.pixels.clear();
+                                        slot.words.clear();
+                                    }
+                                }
                             }
-                        }
-                        if (!item.book_path.empty()) {
-                            BookProgress bp;
-                            if (a->progress_store_.load(item.book_path, bp)) {
-                                a->progress_store_.sync_book_clippings_files(a->hal_.sd_root(), item.book_path, bp);
+                            if (!item.book_path.empty()) {
+                                BookProgress bp;
+                                if (a->progress_store_.load(item.book_path, bp)) {
+                                    BookProgressStore::export_koreader_sdr(item.book_path, bp);
+                                }
+                                a->clippings_dirty_ = true;
+                                a->clippings_dirty_ms_ = a->last_tick_ms_;
                             }
+                            a->sync_rev_.fetch_add(1, std::memory_order_relaxed);
+                            a->all_highlights_.erase(
+                                a->all_highlights_.begin() + static_cast<ptrdiff_t>(idx));
                         }
-                        a->refresh_highlights_cache();
                         a->show_screen(ScreenId::HighlightsApp);
                     }
                 }, LV_EVENT_CLICKED, this);
@@ -137,7 +150,7 @@ void AvocadoApp::render_highlights_app() {
                 lv_obj_add_event_cb(card, [](lv_event_t* e) {
                     auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                     size_t idx = reinterpret_cast<size_t>(
-                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                     if (idx >= a->all_highlights_.size()) return;
                     auto item = a->all_highlights_[idx];
                     if (!item.book_path.empty()) {

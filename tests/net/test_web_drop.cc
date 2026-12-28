@@ -139,6 +139,24 @@ static void test_live_web_drop_api_and_security() {
     TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
     TEST_CHECK(resp.find("\"battery\":90") != std::string::npos);
 
+    // Persistent paired token authorizes API calls cleanly without session 6-digit PIN, and can be revoked
+    const std::string durable_tok = avocado::WebDropServer::mint_device_token();
+    TEST_CHECK(durable_tok.size() == 32);
+    srv.set_trusted_tokens({durable_tok});
+    struct curl_slist* pair_hdrs = curl_slist_append(nullptr, ("X-Avocado-Token: " + durable_tok).c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, pair_hdrs);
+    resp.clear();
+    TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    TEST_CHECK(code == 200);
+    srv.set_trusted_tokens({});
+    resp.clear();
+    TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    TEST_CHECK(code == 401);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, tok_hdrs);
+    curl_slist_free_all(pair_hdrs);
+
     // Valid TXT upload
     std::string payload = "Hello from Avocado OS phone manager!";
     curl_easy_setopt(curl, CURLOPT_URL, (base_url + "upload?dest=auto&name=UploadedTest.txt").c_str());
@@ -330,6 +348,24 @@ static void test_security_headers_and_rate_limit() {
             srv.port(),
             "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Avocado-Token: 999999\r\n\r\n");
         TEST_CHECK(locked.find("429") != std::string::npos);
+    }
+    srv.stop();
+
+    // Restart must reset lockout counters and rate-limit GET /?token=... too
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true));
+    for (int i = 0; i < 5; ++i) {
+        std::string r = raw_http_send(
+            srv.port(),
+            "GET /?token=888888 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        if (srv.auth_token() != "888888") {
+            TEST_CHECK(r.find("401") != std::string::npos);
+        }
+    }
+    if (srv.auth_token() != "888888") {
+        std::string locked_root = raw_http_send(
+            srv.port(),
+            "GET /?token=888888 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        TEST_CHECK(locked_root.find("429") != std::string::npos);
     }
     srv.stop();
 }

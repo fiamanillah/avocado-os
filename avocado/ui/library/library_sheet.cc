@@ -248,11 +248,13 @@ void AvocadoApp::process_lazy_covers_tick() {
     }
     if (attached > 0 || did_slow_decode) return;
 
-    // Priority 2: Transfer/pagination pre-caching (only when truly idle >=500ms with no overlays or HTTP bursts)
+    // Priority 2: Transfer/pagination pre-caching (only when truly idle with no overlays or HTTP bursts)
     if (quickbar_open() || keyboard_.is_open() || library_sheet_open() ||
         reader_modal_ != ReaderModal::None ||
+        (web_drop_.is_running() && last_http_burst_ms_ > 0 && last_tick_ms_ >= last_http_burst_ms_ &&
+         (last_tick_ms_ - last_http_burst_ms_) < 5000u) ||
         (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
-         (last_tick_ms_ - last_activity_ms_) < (web_drop_.is_running() ? 3000u : 500u))) {
+         (last_tick_ms_ - last_activity_ms_) < 500u)) {
         return;
     }
     while (!precache_jobs_.empty()) {

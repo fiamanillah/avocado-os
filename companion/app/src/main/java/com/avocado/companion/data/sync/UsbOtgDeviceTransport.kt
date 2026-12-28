@@ -229,10 +229,10 @@ class UsbOtgDeviceTransport(
         val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
         val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
         val hash = if (findPath(r, "metalio/e-ink/settings/books/$relHash.pos") != null) relHash else baseHash
-        val posDoc = findPath(r, "metalio/e-ink/settings/books/$hash.pos") ?: return@withContext false
+        val posDoc = findPath(r, "metalio/e-ink/settings/books/$hash.pos") ?: return@withContext true
         val raw = readText(posDoc) ?: return@withContext false
         val (removed, updatedPos) = TsvSyncCodec.removeHighlightFromPos(raw, highlightIdx, chapterIdx, text)
-        if (!removed) return@withContext false
+        if (!removed) return@withContext true
         val dir = findPath(r, "metalio/e-ink/settings/books") ?: return@withContext false
         writeText(dir, "$hash.pos", updatedPos)
     }

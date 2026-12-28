@@ -75,6 +75,18 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     TEST_CHECK(ps.remove_highlight_match(fake_book, 99, 2, long_quote));
     avocado::BookProgress after_del;
     TEST_CHECK(ps.load(fake_book, after_del) && after_del.highlights.empty());
+
+    // Prefix fallback (>=48 normalized chars) deletes longer highlights when Companion sends truncated excerpts
+    avocado::BookProgress p3;
+    p3.book_path = fake_book;
+    p3.bookmarks.push_back({1, 4, "Bookmark"});
+    p3.highlights.push_back({1, 3, 0, "This is a fairly long highlighted sentence that continues past forty eight characters cleanly.", 0, 10, 0, ""});
+    TEST_CHECK(ps.save(fake_book, p3));
+    // Non-matching non-empty text must NOT fall back to erasing fallback_idx (0)
+    TEST_CHECK(!ps.remove_highlight_match(fake_book, 0, 1, "Unrelated quote already deleted elsewhere"));
+    TEST_CHECK(ps.load(fake_book, after_del) && after_del.highlights.size() == 1);
+    TEST_CHECK(ps.remove_highlight_match(fake_book, 99, 1, "This is a fairly long highlighted sentence that continues"));
+    TEST_CHECK(ps.load(fake_book, after_del) && after_del.highlights.empty());
     TEST_CHECK(ps.sync_book_clippings_files(tmp.str(), fake_book, after_del));
     avocado::BookProgress imp_after;
     TEST_CHECK(avocado::BookProgressStore::import_koreader_sdr(fake_book, imp_after));

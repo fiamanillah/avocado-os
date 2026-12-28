@@ -134,7 +134,7 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
         else if (k == "chapter") out.chapter_idx = std::atoi(v.c_str());
         else if (k == "page") out.page_idx = std::atoi(v.c_str());
         else if (k == "cfrac") out.chapter_frac = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
-        else if (k == "progress") out.progress_pct = static_cast<uint8_t>(std::atoi(v.c_str()));
+        else if (k == "progress") out.progress_pct = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 100));
         else if (k == "finished") out.finished = (std::atoi(v.c_str()) != 0);
         else if (k == "finish_prompted") out.finish_prompted = (std::atoi(v.c_str()) != 0);
         else if (k == "fmt_custom") out.fmt.enabled = (std::atoi(v.c_str()) != 0);
@@ -324,10 +324,14 @@ void BookProgressStore::preload_dir() const {
         BookProgress bp;
         if (!parse_pos_file(it->path().string(), bp)) continue;
         const bool started = (bp.progress_pct > 0 || bp.chapter_idx > 0 || bp.page_idx > 0 || bp.finished);
-        summary_cache_[it->path().stem().string()] = {
+        const BookProgressStore::SummaryEntry se{
             bp.progress_pct, bp.updated_ts, static_cast<uint16_t>(bp.bookmarks.size()),
             bp.reading_seconds, static_cast<uint16_t>(bp.highlights.size()),
             started, bp.finished, true, bp.chapter_idx, bp.page_idx};
+        summary_cache_[it->path().stem().string()] = se;
+        if (!bp.book_path.empty()) {
+            summary_cache_[hash_book_filename(bp.book_path)] = se;
+        }
     }
 }
 
@@ -498,23 +502,36 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
     if (book_path.empty()) return false;
     BookProgress bp;
     if (!load(book_path, bp)) return false;
-    if (!text.empty()) {
-        auto trim_ws = [](std::string s) {
-            for (char& c : s) {
-                if (c == '\n' || c == '\r' || c == '|') c = ' ';
-            }
-            while (!s.empty() && s.front() == ' ') s.erase(s.begin());
-            while (!s.empty() && s.back() == ' ') s.pop_back();
-            return s;
-        };
-        const std::string target = trim_ws(text);
+    auto trim_ws = [](std::string s) {
+        for (char& c : s) {
+            if (c == '\n' || c == '\r' || c == '|') c = ' ';
+        }
+        while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        return s;
+    };
+    const std::string target = trim_ws(text);
+    if (!target.empty()) {
         for (size_t i = 0; i < bp.highlights.size(); ++i) {
-            if ((chapter_idx < 0 || bp.highlights[i].chapter_idx == chapter_idx) &&
-                trim_ws(bp.highlights[i].text) == target) {
+            if (chapter_idx >= 0 && bp.highlights[i].chapter_idx != chapter_idx) continue;
+            if (trim_ws(bp.highlights[i].text) == target) {
                 bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(i));
                 return save(book_path, bp);
             }
         }
+        if (target.size() >= 48) {
+            const std::string pref = target.substr(0, 48);
+            for (size_t i = 0; i < bp.highlights.size(); ++i) {
+                if (chapter_idx >= 0 && bp.highlights[i].chapter_idx != chapter_idx) continue;
+                const std::string cand = trim_ws(bp.highlights[i].text);
+                if (cand.size() >= 48 &&
+                    (cand.rfind(pref, 0) == 0 || target.rfind(cand.substr(0, 48), 0) == 0)) {
+                    bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(i));
+                    return save(book_path, bp);
+                }
+            }
+        }
+        return false;
     }
     if (fallback_idx >= bp.highlights.size()) return false;
     bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(fallback_idx));

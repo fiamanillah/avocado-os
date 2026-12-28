@@ -43,14 +43,29 @@ class BookSyncRepository(
         pageSize: Int = 20,
         lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
         localLibraryStore: LocalLibraryStore? = null,
-        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null,
+        lastKnownSyncRev: Int = 0,
+        lastKnownBootId: Long = 0L
     ): Result<DeviceStatus> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val status = transport.pingResult().getOrThrow()
-                val (_, _, prefetchedRemote) = pushPendingChangesToDeviceInternal(
+                val (uploaded, pushedProg, prefetchedRemote, mutatedClips) = pushPendingChangesToDeviceInternal(
                     transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
                 )
+                val localBooks = bookDao.getAll()
+                val deviceBookCount = localBooks.count { it.onDevice }
+                val unchangedDelta = localBooks.isNotEmpty() &&
+                    lastKnownBootId > 0L && status.bootId == lastKnownBootId &&
+                    lastKnownSyncRev > 0 && status.syncRev > 0 && status.syncRev == lastKnownSyncRev &&
+                    status.booksCount == deviceBookCount &&
+                    uploaded == 0 && pushedProg == 0 && !mutatedClips
+
+                if (unchangedDelta) {
+                    lastSyncFetchedFullLibrary = true
+                    return@runCatching status.copy(booksCount = maxOf(status.booksCount, localBooks.size))
+                }
+
                 val pageCount = if (!prefetchedRemote.isNullOrEmpty()) {
                     mergeAndPruneLibrary(prefetchedRemote, pruneMissing = true).size
                 } else {
@@ -76,20 +91,30 @@ class BookSyncRepository(
         localLibraryStore: LocalLibraryStore? = null,
         drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
     ): Pair<Int, Int> {
-        val (up, prog, _) = pushPendingChangesToDeviceInternal(
+        val r = pushPendingChangesToDeviceInternal(
             transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
         )
-        return up to prog
+        return r.uploadedBooks to r.syncedProgress
     }
+
+    private data class PushChangesResult(
+        val uploadedBooks: Int,
+        val syncedProgress: Int,
+        val prefetchedRemote: List<BookEntity>?,
+        val mutatedClips: Boolean
+    )
 
     private suspend fun pushPendingChangesToDeviceInternal(
         transport: DeviceTransport,
         lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
         localLibraryStore: LocalLibraryStore? = null,
         drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
-    ): Triple<Int, Int, List<BookEntity>?> = withContext(Dispatchers.IO) {
+    ): PushChangesResult = withContext(Dispatchers.IO) {
+        var mutatedClips = false
         drainPendingClipDeletes?.invoke { d ->
-            transport.deleteClipping(d.bookRelPath, d.highlightIdx, d.chapterIdx, d.text)
+            val ok = transport.deleteClipping(d.bookRelPath, d.highlightIdx, d.chapterIdx, d.text)
+            if (ok) mutatedClips = true
+            ok
         }
         var uploadedBooks = 0
         var syncedProgress = 0
@@ -160,9 +185,12 @@ class BookSyncRepository(
                     syncedIds += c.id
                 }
             }
-            if (syncedIds.isNotEmpty()) clippingDao.markSynced(syncedIds)
+            if (syncedIds.isNotEmpty()) {
+                clippingDao.markSynced(syncedIds)
+                mutatedClips = true
+            }
         }
-        Triple(uploadedBooks, syncedProgress, prefetchedRemote)
+        PushChangesResult(uploadedBooks, syncedProgress, prefetchedRemote, mutatedClips)
     }
 
     suspend fun downloadBookToCache(
@@ -250,6 +278,7 @@ class BookSyncRepository(
             if (pruneMissing) {
                 val keep = remoteBooks.map { it.relPath }
                 if (keep.isNotEmpty()) bookDao.deleteMissingDeviceBooks(keep)
+                else bookDao.deleteAllDeviceBooks()
             }
             val cats = merged.map { it.category.ifBlank { "Uncategorized" } }.distinct().mapIndexed { i, nm ->
                 CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
@@ -890,16 +919,23 @@ class BookSyncRepository(
         localLibraryStore: LocalLibraryStore? = null,
         enqueuePendingDelete: (PendingClipDelete) -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
-        clippingDao.deleteById(clip.id)
-        val curBook = bookDao.getByRelPath(clip.bookRelPath)
-        if (curBook != null) {
-            val updated = curBook.copy(highlightCount = (curBook.highlightCount - 1).coerceAtLeast(0))
-            bookDao.upsert(updated)
-            val cover = updated.localCoverPath.takeIf { it.isNotBlank() }?.let { File(it) }
-            localLibraryStore?.saveMetadataSnapshot(updated, cover)
+        val clean = clip.text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
+        val escapedPrefix = if (clean.length >= 48) {
+            clean.take(48)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+        } else ""
+        clippingDao.deleteMatching(clip.bookRelPath, clip.chapterIdx, clip.text, escapedPrefix)
+        if (clean != clip.text) {
+            clippingDao.deleteMatching(clip.bookRelPath, clip.chapterIdx, clean, escapedPrefix)
         }
-        val synced = if (transport != null && transport.ping() != null) {
-            transport.deleteClipping(clip.bookRelPath, clip.highlightIdx, clip.chapterIdx, clip.text)
+        clippingDao.deleteById(clip.id)
+        bookDao.adjustHighlightCount(clip.bookRelPath, -1)
+        val synced = if (transport != null) {
+            runCatching {
+                transport.deleteClipping(clip.bookRelPath, clip.highlightIdx, clip.chapterIdx, clean)
+            }.getOrDefault(false)
         } else false
         if (!synced && !clip.pendingSync) {
             enqueuePendingDelete(

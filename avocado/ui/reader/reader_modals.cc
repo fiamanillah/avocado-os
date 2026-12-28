@@ -140,11 +140,23 @@ void AvocadoApp::reader_toggle_highlight_line(int line_idx) {
     for (auto it = hls.begin(); it != hls.end(); ++it) {
         if (it->chapter_idx == cur_chapter_ && it->page_idx == cur_page_ && it->line_idx == line_idx) {
             hls.erase(it);
+            for (auto& slot : page_cache_) {
+                if (slot.chapter == cur_chapter_) {
+                    slot.chapter = -1;
+                    slot.page = -1;
+                    slot.pixels.clear();
+                    slot.words.clear();
+                }
+            }
+            clippings_dirty_ = true;
+            clippings_dirty_ms_ = last_tick_ms_;
             save_current_progress();
-            progress_store_.sync_book_clippings_files(hal_.sd_root(), book_.meta().path, book_prog_);
+            BookProgressStore::export_koreader_sdr(book_.meta().path, book_prog_);
             reader_toast_ = "Highlight removed";
-            lv_obj_clean(root_);
-            render_reader();
+            if (!update_reader_in_place()) {
+                lv_obj_clean(root_);
+                render_reader();
+            }
             return;
         }
     }
@@ -239,6 +251,15 @@ void AvocadoApp::close_reader_modal(bool full_refresh) {
     }
     reader_modal_ = ReaderModal::None;
     sync_glyph_aa_mode();
+    if (reader_marks_page_dirty_) {
+        reader_marks_page_dirty_ = false;
+        if (screen_ == ScreenId::Reader && book_.is_open()) {
+            if (!update_reader_in_place()) {
+                lv_obj_clean(root_);
+                render_reader();
+            }
+        }
+    }
     if (had_backdrop && full_refresh) {
         hal_.request_full_refresh();
     }

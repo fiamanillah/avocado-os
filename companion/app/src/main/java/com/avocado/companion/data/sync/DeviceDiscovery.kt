@@ -66,6 +66,7 @@ object DeviceDiscovery {
             maxRequestsPerHost = 2
         }
         val b = baseClient.newBuilder()
+            .connectionPool(okhttp3.ConnectionPool(4, 30, TimeUnit.SECONDS))
             .dispatcher(dispatcher)
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(readSec, TimeUnit.SECONDS)
@@ -108,39 +109,49 @@ object DeviceDiscovery {
         savedTreeUri: Uri?
     ): AutoDetectResult = withContext(Dispatchers.IO) {
         val usbHw = probeUsbHardware(context, savedTreeUri)
+        val wifiFactory = findWifiNetwork(context)?.socketFactory
         val probeClient = baseClient.newBuilder()
-            .connectTimeout(420, TimeUnit.MILLISECONDS)
-            .readTimeout(900, TimeUnit.MILLISECONDS)
-            .apply { findWifiNetwork(context)?.socketFactory?.let { socketFactory(it) } }
+            .connectTimeout(320, TimeUnit.MILLISECONDS)
+            .readTimeout(650, TimeUnit.MILLISECONDS)
+            .apply { wifiFactory?.let { socketFactory(it) } }
             .build()
 
-        // Priority 1: Fast direct probe (Hotspot AP + saved URL + Wi-Fi gateways)
+        // Priority 1: Fast parallel direct probe (Hotspot AP + saved URL + Wi-Fi gateways)
         val fastCandidates = linkedSetOf<String>()
-        if (savedWifiUrl.isNotBlank()) fastCandidates += savedWifiUrl.trim().trimEnd('/')
+        val savedBase = parseWifiUrlAndToken(savedWifiUrl).first
+        if (savedBase.isNotBlank()) fastCandidates += savedBase
         fastCandidates += "http://192.168.4.1:8080"
         collectGatewayCandidates(context).forEach { fastCandidates += "http://$it:8080" }
 
-        for (cand in fastCandidates) {
-            if (isAvocadoReachable(probeClient, cand)) {
-                return@withContext AutoDetectResult(
-                    wifiUrl = cand,
-                    usbHardware = usbHw,
-                    statusNote = "Detected Metalio via Wi-Fi at $cand"
-                )
-            }
+        val directHit = coroutineScope {
+            fastCandidates.map { cand ->
+                async(Dispatchers.IO) { if (isAvocadoReachable(probeClient, cand)) cand else null }
+            }.awaitAll().firstOrNull { it != null }
+        }
+        if (directHit != null) {
+            return@withContext AutoDetectResult(
+                wifiUrl = directHit,
+                usbHardware = usbHw,
+                statusNote = "Detected Metalio via Wi-Fi at $directHit"
+            )
         }
 
-        // Priority 2: Parallel /24 subnet scan across active Wi-Fi & Hotspot tether interfaces
+        // Priority 2: Fast parallel /24 subnet scan (bound to Wi-Fi SocketFactory for Wi-Fi interfaces)
         val lanClient = baseClient.newBuilder()
-            .connectTimeout(320, TimeUnit.MILLISECONDS)
-            .readTimeout(700, TimeUnit.MILLISECONDS)
+            .connectionPool(okhttp3.ConnectionPool(16, 10, TimeUnit.SECONDS))
+            .connectTimeout(220, TimeUnit.MILLISECONDS)
+            .readTimeout(450, TimeUnit.MILLISECONDS)
             .build()
+        val wifiScanClient = if (wifiFactory != null) lanClient.newBuilder()
+            .socketFactory(wifiFactory)
+            .build() else lanClient
         val subnets = collectCandidateSubnets(context)
-        for ((ifaceIp, prefix) in subnets) {
+        for ((ifaceIp, prefix, isWifiIface) in subnets) {
             val hosts = (1..254)
                 .map { "$prefix.$it" }
                 .filter { it != ifaceIp }
-            val found = scanSubnetForAvocado(if (prefix == "192.168.4") probeClient else lanClient, hosts)
+            val scanClient = if (isWifiIface) wifiScanClient else lanClient
+            val found = scanSubnetForAvocado(scanClient, hosts)
             if (found != null) {
                 return@withContext AutoDetectResult(
                     wifiUrl = found,
@@ -171,7 +182,7 @@ object DeviceDiscovery {
     }
 
     private suspend fun scanSubnetForAvocado(client: OkHttpClient, hosts: List<String>): String? = coroutineScope {
-        for (chunk in hosts.chunked(32)) {
+        for (chunk in hosts.chunked(64)) {
             val hits = chunk.map { ip ->
                 async(Dispatchers.IO) {
                     val url = "http://$ip:8080"
@@ -188,7 +199,8 @@ object DeviceDiscovery {
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             (resp.isSuccessful && body.contains("\"mode\"") && body.contains("\"books\"")) ||
-                (resp.code == 401 && body.contains("Pairing token"))
+                (resp.code == 401 && body.contains("Pairing token", ignoreCase = true)) ||
+                resp.code == 429
         }
     }.getOrDefault(false)
 
@@ -206,9 +218,8 @@ object DeviceDiscovery {
         return out
     }
 
-    private fun collectCandidateSubnets(context: Context): List<Pair<String, String>> {
-        val out = linkedMapOf<String, String>() // prefix -> ownIp
-        // Prefer ConnectivityManager Wi-Fi link addresses first
+    private fun collectCandidateSubnets(context: Context): List<Triple<String, String, Boolean>> {
+        val out = linkedMapOf<String, Pair<String, Boolean>>() // prefix -> (ownIp, isWifiIface)
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         findWifiNetwork(context)?.let { net ->
             cm?.getLinkProperties(net)?.linkAddresses?.forEach { la ->
@@ -216,27 +227,29 @@ object DeviceDiscovery {
                 if (addr is Inet4Address && !addr.isLoopbackAddress) {
                     val ip = addr.hostAddress.orEmpty()
                     val prefix = ip.substringBeforeLast('.', "")
-                    if (prefix.count { it == '.' } == 2) out[prefix] = ip
+                    if (prefix.count { it == '.' } == 2) out[prefix] = ip to true
                 }
             }
         }
-        // Also inspect wlan / ap / tethering interfaces (detects E-Reader connected to phone hotspot!)
+        // Also inspect hotspot/tethering interfaces (skip cellular/VPN/virtual subnets)
         runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { ni ->
                 if (!ni.isUp || ni.isLoopback) return@forEach
                 val nm = ni.name.lowercase()
-                if (nm.startsWith("rmnet") || nm.startsWith("ccmni") || nm.startsWith("dummy")) return@forEach
+                if (nm.startsWith("rmnet") || nm.startsWith("ccmni") || nm.startsWith("dummy") ||
+                    nm.startsWith("tun") || nm.startsWith("v4-")) return@forEach
+                val looksWifi = nm.startsWith("wlan") || nm.startsWith("ap") || nm.startsWith("swlan")
                 ni.inetAddresses.toList().forEach { addr ->
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
                         val ip = addr.hostAddress.orEmpty()
                         val prefix = ip.substringBeforeLast('.', "")
                         if (prefix.count { it == '.' } == 2 && !out.containsKey(prefix)) {
-                            out[prefix] = ip
+                            out[prefix] = ip to looksWifi
                         }
                     }
                 }
             }
         }
-        return out.entries.map { it.value to it.key }
+        return out.entries.map { Triple(it.value.first, it.key, it.value.second) }
     }
 }

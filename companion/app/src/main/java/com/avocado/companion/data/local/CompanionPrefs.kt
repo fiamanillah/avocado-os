@@ -100,6 +100,23 @@ class CompanionPrefs(context: Context) {
         get() = prefs.getLong("cache_last_sync_ts", 0L)
         set(v) = prefs.edit().putLong("cache_last_sync_ts", v).apply()
 
+    var lastSyncRev: Int
+        get() = prefs.getInt("cache_sync_rev", 0)
+        set(v) = prefs.edit().putInt("cache_sync_rev", v).apply()
+
+    var lastBootId: Long
+        get() = prefs.getLong("cache_boot_id", 0L)
+        set(v) = prefs.edit().putLong("cache_boot_id", v).apply()
+
+    val companionDeviceId: String
+        get() {
+            val existing = prefs.getString("companion_device_id", null)
+            if (!existing.isNullOrBlank()) return existing
+            val id = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+            prefs.edit().putString("companion_device_id", id).apply()
+            return id
+        }
+
     fun loadKoSyncConfig(): KoSyncConfig = KoSyncConfig(
         enabled = prefs.getBoolean("kosync_enabled", false),
         serverUrl = prefs.getString("kosync_url", "https://sync.koreader.rocks") ?: "https://sync.koreader.rocks",
@@ -231,7 +248,9 @@ class CompanionPrefs(context: Context) {
 
     // ---- Offline Clipping Deletes Queue ----
 
-    fun loadPendingClipDeletes(): MutableList<PendingClipDelete> {
+    private val clipDeleteLock = Any()
+
+    fun loadPendingClipDeletes(): MutableList<PendingClipDelete> = synchronized(clipDeleteLock) {
         val raw = prefs.getString("pending_clip_deletes", null) ?: return mutableListOf()
         return runCatching {
             val arr = JSONArray(raw)
@@ -247,7 +266,7 @@ class CompanionPrefs(context: Context) {
         }.getOrDefault(mutableListOf())
     }
 
-    fun savePendingClipDeletes(list: List<PendingClipDelete>) {
+    fun savePendingClipDeletes(list: List<PendingClipDelete>) = synchronized(clipDeleteLock) {
         val arr = JSONArray()
         for (d in list) {
             arr.put(JSONObject().apply {
@@ -260,12 +279,21 @@ class CompanionPrefs(context: Context) {
         prefs.edit().putString("pending_clip_deletes", arr.toString()).apply()
     }
 
-    fun enqueuePendingClipDelete(item: PendingClipDelete) {
+    fun enqueuePendingClipDelete(item: PendingClipDelete) = synchronized(clipDeleteLock) {
         val list = loadPendingClipDeletes()
         if (list.none { it.bookRelPath == item.bookRelPath && it.chapterIdx == item.chapterIdx && it.text == item.text }) {
             list += item
             savePendingClipDeletes(list)
         }
+    }
+
+    fun removePendingClipDeletes(completed: Collection<PendingClipDelete>) = synchronized(clipDeleteLock) {
+        if (completed.isEmpty()) return@synchronized
+        val current = loadPendingClipDeletes()
+        val remaining = current.filterNot { item ->
+            completed.any { it.bookRelPath == item.bookRelPath && it.chapterIdx == item.chapterIdx && it.text == item.text }
+        }
+        savePendingClipDeletes(remaining)
     }
 
     // ---- Cached Device State / Settings / Media ----

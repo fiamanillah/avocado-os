@@ -426,10 +426,18 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
                 if (last_rendered_chapter_ >= 0 && last_rendered_page_ >= 0 &&
                     (last_rendered_chapter_ != cur_chapter_ || last_rendered_page_ != cur_page_) &&
                     old_pix.size() == want_sz) {
-                    slot.chapter = last_rendered_chapter_;
-                    slot.page = last_rendered_page_;
-                    slot.pixels = std::move(old_pix);
-                    slot.words = std::move(old_words);
+                    const bool prev_had_hl = std::any_of(
+                        book_prog_.highlights.begin(), book_prog_.highlights.end(),
+                        [&](const Highlight& h) {
+                            return h.chapter_idx == last_rendered_chapter_ &&
+                                   h.page_idx == last_rendered_page_;
+                        });
+                    if (!prev_had_hl) {
+                        slot.chapter = last_rendered_chapter_;
+                        slot.page = last_rendered_page_;
+                        slot.pixels = std::move(old_pix);
+                        slot.words = std::move(old_words);
+                    }
                 }
             }
         }

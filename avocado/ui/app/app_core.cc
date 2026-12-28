@@ -246,6 +246,7 @@ void AvocadoApp::flush_pending_saves(bool force) {
 void AvocadoApp::init() {
     paths_.ensure_directories();
     diag_.init(paths_.settings_dir(), true);
+    boot_session_id_ = static_cast<uint32_t>(std::hash<std::string>{}(WebDropServer::mint_device_token())) | 1u;
     load_device_config(paths_.settings_dir(), cfg_);
     // Configure timezone BEFORE converting any legacy-local RTC registers, and load reading stats safely.
     hal_.set_timezone_offset(cfg_.timezone_offset_hours);
@@ -426,19 +427,32 @@ void AvocadoApp::tick(uint32_t now_ms) {
         flush_pending_reader_repaginate();
     }
 
-    // File Transfer / SoftAP 5-minute inactivity timeout (active HTTP requests keep it alive)
-    if (screen_ == ScreenId::Transfer && transfer_mode_ != 0 && transfer_mode_ != 4 &&
-        !gdrive_job_.active.load(std::memory_order_relaxed)) {
+    // Track HTTP traffic on ALL screens so precache_jobs_ yields during Companion sync,
+    // without blocking frontlight auto-off, and apply the 5-minute Transfer timeout on ScreenId::Transfer.
+    if (web_drop_.is_running()) {
         const uint32_t req_cnt = web_drop_.request_count();
         if (req_cnt != last_web_drop_req_count_) {
             last_web_drop_req_count_ = req_cnt;
-            last_activity_ms_ = now_ms;
+            last_http_burst_ms_ = now_ms;
         }
-        if (last_activity_ms_ > 0 && now_ms > last_activity_ms_ &&
-            (now_ms - last_activity_ms_) >= 300000u) {
+        if (screen_ == ScreenId::Transfer && transfer_mode_ != 0 && transfer_mode_ != 4 &&
+            !gdrive_job_.active.load(std::memory_order_relaxed) &&
+            last_activity_ms_ > 0 && now_ms > last_activity_ms_ &&
+            (now_ms - last_activity_ms_) >= 300000u &&
+            (last_http_burst_ms_ == 0 || now_ms < last_http_burst_ms_ ||
+             (now_ms - last_http_burst_ms_) >= 300000u)) {
             log_event("power", "Transfer idle 5 min -> Wi-Fi & server stopped");
             stop_transfer_services();
             show_screen(ScreenId::Home, -1, false);
+            return;
+        }
+    }
+    if (library_retry_render_ && screen_ == ScreenId::Library && !hal_.epd_busy()) {
+        std::unique_lock<std::mutex> lk(companion_mu_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            library_retry_render_ = false;
+            lk.unlock();
+            show_screen(ScreenId::Library, -1, false);
             return;
         }
     }
@@ -788,6 +802,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             reader_turn_page(+1);
         }
     }
+    process_incoming_transfers_tick();
     flush_pending_saves(false);
     process_transfer_start_tick(now_ms);
     if (screen_ == ScreenId::Transfer && transfer_mode_ == 2 &&
@@ -810,7 +825,6 @@ void AvocadoApp::tick(uint32_t now_ms) {
     }
     process_gdrive_list_tick();
     process_gdrive_download_tick(now_ms);
-    process_incoming_transfers_tick();
     process_async_radio_jobs_tick(now_ms);
     process_kosync_pull_tick();
     process_lazy_covers_tick();
@@ -963,10 +977,16 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         return sleep_sd_parked_ ? 200u : 5000u;
     }
     if (reader_has_pending_cache_work()) return 15u;
+    const bool http_cooldown_active =
+        web_drop_.is_running() && last_http_burst_ms_ > 0 && last_tick_ms_ >= last_http_burst_ms_ &&
+        (last_tick_ms_ - last_http_burst_ms_) < 5000u;
+    const bool precache_ready = !precache_jobs_.empty() && !http_cooldown_active &&
+                                !(last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
+                                  (last_tick_ms_ - last_activity_ms_) < 500u);
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::BookLoading || screen_ == ScreenId::Loading ||
         audio_player_.state().playing || recorder_.state() != RecorderState::Idle ||
         reader_repaginate_pending_ || reader_refresh_only_pending_ ||
-        !pending_covers_.empty() || !precache_jobs_.empty() ||
+        !pending_covers_.empty() || precache_ready || library_retry_render_ ||
         transfer_start_pending_ ||
         transfer_start_job_.active.load(std::memory_order_relaxed) ||
         gdrive_job_.active.load(std::memory_order_relaxed) ||

@@ -255,8 +255,7 @@ internal fun ReaderAppearanceSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = Space.gutter, vertical = Space.xs)
-                .navigationBarsPadding(),
+                .padding(horizontal = Space.gutter, vertical = Space.xs),
             verticalArrangement = Arrangement.spacedBy(Space.sm)
         ) {
             Text("Display Options", style = MaterialTheme.typography.titleMedium, color = Folio.Ink)

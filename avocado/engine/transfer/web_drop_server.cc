@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -208,14 +209,41 @@ std::string WebDropServer::url() const {
     return base;
 }
 
+std::string WebDropServer::mint_device_token() {
+    char buf[33];
+    for (int i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+#ifdef AVOCADO_TARGET_ESP32S31
+        esp_fill_random(&v, sizeof(v));
+#else
+        std::random_device rd;
+        v = rd();
+#endif
+        std::snprintf(buf + i * 8, 9, "%08x", static_cast<unsigned>(v));
+    }
+    buf[32] = '\0';
+    return buf;
+}
+
+void WebDropServer::set_trusted_tokens(const std::vector<std::string>& tokens) {
+    std::lock_guard<std::mutex> lk(trusted_mu_);
+    trusted_tokens_ = tokens;
+}
+
 bool WebDropServer::is_authorized(const std::string& headers, const std::string& target) const {
     if (!require_auth_ || auth_token_.empty()) return true;
-    const std::string qtok = query_param(target, "token");
-    if (!qtok.empty() && ct_equal(qtok, auth_token_)) return true;
-    const std::string htok = header_value(headers, "x-avocado-token");
-    if (!htok.empty() && ct_equal(htok, auth_token_)) return true;
-    const std::string ctok = cookie_value(header_value(headers, "cookie"), "avocado_token");
-    if (!ctok.empty() && ct_equal(ctok, auth_token_)) return true;
+    auto check = [&](const std::string& cand) -> bool {
+        if (cand.empty()) return false;
+        if (ct_equal(cand, auth_token_)) return true;
+        std::lock_guard<std::mutex> lk(trusted_mu_);
+        for (const auto& t : trusted_tokens_) {
+            if (!t.empty() && ct_equal(cand, t)) return true;
+        }
+        return false;
+    };
+    if (check(query_param(target, "token"))) return true;
+    if (check(header_value(headers, "x-avocado-token"))) return true;
+    if (check(cookie_value(header_value(headers, "cookie"), "avocado_token"))) return true;
     return false;
 }
 
@@ -229,6 +257,8 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
     sd_root_ = sd_root;
     require_auth_ = require_auth;
     auth_token_ = require_auth ? generate_pairing_token() : "";
+    auth_fail_streak_.store(0, std::memory_order_relaxed);
+    auth_lockout_until_ms_.store(0, std::memory_order_relaxed);
     on_cfg_ = std::move(on_cfg);
     on_upload_ = std::move(on_upload);
     on_status_ = std::move(on_status);
@@ -300,19 +330,23 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
 }
 
 void WebDropServer::stop() {
+    std::lock_guard<std::mutex> slk(stop_mu_);
     if (!running_.exchange(false)) return;
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
     }
-    const int cfd = active_client_fd_.load(std::memory_order_acquire);
-    if (cfd >= 0) {
-        ::shutdown(cfd, SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> clk(client_fd_mu_);
+        const int cfd = active_client_fd_.load(std::memory_order_acquire);
+        if (cfd >= 0) {
+            ::shutdown(cfd, SHUT_RDWR);
+        }
     }
 #ifdef AVOCADO_TARGET_ESP32S31
     EspDoneState* done = esp_done_.exchange(nullptr, std::memory_order_acq_rel);
     if (done) {
         if (done->sem) {
-            (void)xSemaphoreTake(done->sem, pdMS_TO_TICKS(5000));
+            (void)xSemaphoreTake(done->sem, portMAX_DELAY);
         }
         done->release();
     }
@@ -352,22 +386,54 @@ void WebDropServer::serve_loop() {
         if (r <= 0 || !running_.load()) continue;
         int cfd = ::accept(lfd, nullptr, nullptr);
         if (cfd >= 0) {
-            active_client_fd_.store(cfd, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> clk(client_fd_mu_);
+                active_client_fd_.store(cfd, std::memory_order_release);
+            }
             handle_client(cfd, io_buf);
-            active_client_fd_.store(-1, std::memory_order_release);
-            ::close(cfd);
+            {
+                std::lock_guard<std::mutex> clk(client_fd_mu_);
+                active_client_fd_.store(-1, std::memory_order_release);
+                ::close(cfd);
+            }
         }
     }
 }
 
+bool WebDropServer::check_auth_or_limit(int fd, const std::string& headers, const std::string& target, bool html_login) {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now_ms < auth_lockout_until_ms_.load(std::memory_order_relaxed)) {
+        send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
+        return false;
+    }
+    if (is_authorized(headers, target)) {
+        auth_fail_streak_.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    const int fails = auth_fail_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (fails >= 5) {
+        auth_lockout_until_ms_.store(now_ms + 2000, std::memory_order_relaxed);
+        auth_fail_streak_.store(0, std::memory_order_relaxed);
+    }
+    if (html_login) {
+        send_response(fd, 401, "Unauthorized", "text/html; charset=utf-8", kLoginHtml);
+    } else {
+        send_response(fd, 401, "Unauthorized", "text/plain", "Pairing token required");
+    }
+    return false;
+}
+
 void WebDropServer::handle_client(int fd, std::string& buf) {
-    timeval tv{2, 0};
+    int nodelay = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    timeval tv{0, 600000};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     timeval stv{10, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
     constexpr size_t kMaxHeaderBytes = 16384;
-    const auto hdr_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto hdr_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     std::string req;
     size_t hdr_end = std::string::npos;
     while (req.size() < kMaxHeaderBytes) {
@@ -380,14 +446,19 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         if (hdr_end != std::string::npos) break;
     }
     if (hdr_end == std::string::npos) return;
+    // Restore standard read timeout for large body/file uploads
+    timeval body_tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &body_tv, sizeof(body_tv));
     requests_.fetch_add(1, std::memory_order_relaxed);
 
     std::string headers = req.substr(0, hdr_end);
     std::string body_head = req.substr(hdr_end + 4);
 
+    const size_t line_end = headers.find("\r\n");
+    const size_t bound = (line_end == std::string::npos) ? headers.size() : line_end;
     auto sp1 = headers.find(' ');
-    auto sp2 = (sp1 == std::string::npos) ? std::string::npos : headers.find(' ', sp1 + 1);
-    if (sp1 == std::string::npos || sp2 == std::string::npos) return;
+    auto sp2 = (sp1 == std::string::npos || sp1 >= bound) ? std::string::npos : headers.find(' ', sp1 + 1);
+    if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 > bound) return;
     std::string method = headers.substr(0, sp1);
     std::string target = headers.substr(sp1 + 1, sp2 - sp1 - 1);
 
@@ -398,10 +469,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     }
 
     if (method == "GET" && (target == "/" || target.rfind("/?", 0) == 0)) {
-        if (!is_authorized(headers, target)) {
-            send_response(fd, 401, "Unauthorized", "text/html; charset=utf-8", kLoginHtml);
-            return;
-        }
+        if (!check_auth_or_limit(fd, headers, target, true)) return;
         std::string cookie_hdr;
         if (require_auth_ && !auth_token_.empty()) {
             cookie_hdr = "Set-Cookie: avocado_token=" + auth_token_ + "; HttpOnly; SameSite=Strict; Path=/\r\n";
@@ -418,22 +486,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         return;
     }
 
-    if (!is_authorized(headers, target)) {
-        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now_ms < auth_lockout_until_ms_.load(std::memory_order_relaxed)) {
-            send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
-            return;
-        }
-        const int fails = auth_fail_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (fails >= 5) {
-            auth_lockout_until_ms_.store(now_ms + 2000, std::memory_order_relaxed);
-            auth_fail_streak_.store(0, std::memory_order_relaxed);
-        }
-        send_response(fd, 401, "Unauthorized", "text/plain", "Pairing token required");
-        return;
-    }
-    auth_fail_streak_.store(0, std::memory_order_relaxed);
+    if (!check_auth_or_limit(fd, headers, target, false)) return;
 
     const std::string te_hdr = lower_ascii(header_value(headers, "transfer-encoding"));
     if (te_hdr.find("chunked") != std::string::npos) {
@@ -445,7 +498,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         (target.rfind("/api/library", 0) == 0 || target.rfind("/api/book/", 0) == 0 ||
          target.rfind("/api/categories", 0) == 0 || target.rfind("/api/clippings", 0) == 0 ||
          target.rfind("/api/sync/", 0) == 0 || target.rfind("/api/stats", 0) == 0 ||
-         target.rfind("/api/settings", 0) == 0 || target.rfind("/api/plugins", 0) == 0)) {
+         target.rfind("/api/settings", 0) == 0 || target.rfind("/api/plugins", 0) == 0 ||
+         target.rfind("/api/pair", 0) == 0)) {
         std::string req_body = body_head;
         if (method == "POST" || method == "PUT") {
             const std::string cl_s = header_value(headers, "content-length");
@@ -691,6 +745,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             return;
         }
         uint64_t fsz = fs::file_size(fp, ec);
+        if (ec) {
+            send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot stat file");
+            return;
+        }
         std::ifstream f(fp, std::ios::binary);
         if (!f.good()) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot read file");
@@ -819,6 +877,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             last_file_ = dst_path;
         }
         if (on_upload_) on_upload_(dest, dst_path);
+        if (on_fs_changed_) on_fs_changed_();
         send_response(fd, 200, "OK", "text/plain", note);
         return;
     }

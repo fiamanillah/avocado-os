@@ -29,7 +29,8 @@ import java.net.URLEncoder
 class WifiDeviceTransport(
     private val baseUrlProvider: () -> String,
     private val tokenProvider: () -> String = { "" },
-    private val clientProvider: () -> OkHttpClient = { DeviceDiscovery.sharedInternetClient() }
+    private val clientProvider: () -> OkHttpClient = { DeviceDiscovery.sharedInternetClient() },
+    private val onUnauthorized: () -> Unit = {}
 ) : DeviceTransport {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -53,7 +54,10 @@ class WifiDeviceTransport(
         runCatching {
             val req = reqBuilder("${baseUrl()}/api/status").get().build()
             http.newCall(req).execute().use { resp ->
-                if (resp.code == 401) throw PairingTokenRequiredException()
+                if (resp.code == 401) {
+                    onUnauthorized()
+                    throw PairingTokenRequiredException()
+                }
                 if (!resp.isSuccessful) error("HTTP ${resp.code} from ${baseUrl()}")
                 val body = resp.body?.string().orEmpty()
                 val obj = json.parseToJsonElement(body).jsonObject
@@ -64,10 +68,23 @@ class WifiDeviceTransport(
                     battery = obj["battery"]?.jsonPrimitive?.intOrNull ?: -1,
                     booksCount = obj["books"]?.jsonPrimitive?.intOrNull ?: 0,
                     todayMin = obj["today_min"]?.jsonPrimitive?.intOrNull ?: 0,
-                    streak = obj["streak"]?.jsonPrimitive?.intOrNull ?: 0
+                    streak = obj["streak"]?.jsonPrimitive?.intOrNull ?: 0,
+                    syncRev = obj["sync_rev"]?.jsonPrimitive?.intOrNull ?: 0,
+                    bootId = obj["boot_id"]?.jsonPrimitive?.longOrNull ?: 0L
                 )
             }
         }
+    }
+
+    override suspend fun pairDevice(deviceId: String, deviceName: String): String? = withContext(Dispatchers.IO) {
+        val url = "${baseUrl()}/api/pair?id=${enc(deviceId)}&name=${enc(deviceName)}"
+        val body = postText(url, "") ?: return@withContext null
+        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
+        obj["token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+
+    override suspend fun forgetPairing(): Boolean = withContext(Dispatchers.IO) {
+        postText("${baseUrl()}/api/pair/forget", "") != null
     }
 
     override suspend fun ping(): DeviceStatus? = pingResult().getOrNull()
@@ -157,12 +174,23 @@ class WifiDeviceTransport(
         text: String
     ): Boolean =
         withContext(Dispatchers.IO) {
-            val url = buildString {
-                append("${baseUrl()}/api/clippings/delete?book=${enc(bookRelPath)}&idx=$highlightIdx")
-                if (chapterIdx >= 0) append("&ch=$chapterIdx")
-                if (text.isNotBlank()) append("&text=${enc(text.trim())}")
+            val cleanText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
+            val body = buildString {
+                append("book=").append(bookRelPath).append('\n')
+                append("idx=").append(highlightIdx).append('\n')
+                if (chapterIdx >= 0) append("ch=").append(chapterIdx).append('\n')
+                if (cleanText.isNotBlank()) append("text=").append(cleanText).append('\n')
             }
-            postText(url, "") != null
+            runCatching {
+                val req = reqBuilder("${baseUrl()}/api/clippings/delete")
+                    .post(body.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                    .build()
+                http.newCall(req).execute().use { r ->
+                    if (r.code == 401) onUnauthorized()
+                    // 404 means the highlight is already absent on the device, so stop retrying.
+                    r.isSuccessful || r.code == 404
+                }
+            }.getOrDefault(false)
         }
 
     override suspend fun deleteBookSync(bookRelPath: String): Boolean =
@@ -387,6 +415,7 @@ class WifiDeviceTransport(
 
     private fun get(url: String): String? = runCatching {
         http.newCall(reqBuilder(url).build()).execute().use { r ->
+            if (r.code == 401) onUnauthorized()
             if (r.isSuccessful) r.body?.string() else null
         }
     }.getOrNull()
@@ -396,6 +425,7 @@ class WifiDeviceTransport(
             .post(body.toRequestBody("text/plain; charset=utf-8".toMediaType()))
             .build()
         http.newCall(req).execute().use { r ->
+            if (r.code == 401) onUnauthorized()
             if (r.isSuccessful) r.body?.string().orEmpty() else null
         }
     }.getOrNull()

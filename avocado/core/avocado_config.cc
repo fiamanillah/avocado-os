@@ -125,11 +125,17 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
             if (i > 0) gdf_ser.push_back(';');
             gdf_ser += c.gdrive_folders[i].name + "|" + c.gdrive_folders[i].id;
         }
+        std::string paired_ser;
+        for (size_t i = 0; i < c.paired_devices.size(); ++i) {
+            if (i > 0) paired_ser.push_back(';');
+            paired_ser += c.paired_devices[i].id + "|" + c.paired_devices[i].name + "|" + c.paired_devices[i].token;
+        }
         f << "  \"gdrive_folder_id\": \"" << json_escape(c.gdrive_folder_id) << "\",\n"
           << "  \"gdrive_folders\": \"" << json_escape(gdf_ser) << "\",\n"
           << "  \"gdrive_api_key\": \"" << json_escape(c.gdrive_api_key) << "\",\n"
           << "  \"gdrive_client_id\": \"" << json_escape(c.gdrive_client_id) << "\",\n"
           << "  \"gdrive_refresh_token\": \"" << json_escape(c.gdrive_refresh_token) << "\",\n"
+          << "  \"paired_devices\": \"" << json_escape(paired_ser) << "\",\n"
           << "  \"selected_wallpaper\": \"" << json_escape(c.selected_wallpaper) << "\",\n"
           << "  \"standby_timeout_sec\": " << c.standby_timeout_sec << ",\n"
           << "  \"poweroff_timeout_min\": " << c.poweroff_timeout_min << ",\n"
@@ -294,10 +300,10 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     if (extract_int(j, "kosync_match_filename", v)) c.kosync_match_filename = (v != 0);
     extract_str(j, "gdrive_folder_id", c.gdrive_folder_id);
     std::string gdf_ser;
-    if (extract_str(j, "gdrive_folders", gdf_ser) && !gdf_ser.empty()) {
+    if (extract_str(j, "gdrive_folders", gdf_ser)) {
         c.gdrive_folders.clear();
         size_t pos = 0;
-        while (pos < gdf_ser.size()) {
+        while (!gdf_ser.empty() && pos < gdf_ser.size()) {
             auto semi = gdf_ser.find(';', pos);
             std::string entry = (semi == std::string::npos) ? gdf_ser.substr(pos) : gdf_ser.substr(pos, semi - pos);
             auto bar = entry.find('|');
@@ -316,6 +322,22 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     extract_str(j, "gdrive_api_key", c.gdrive_api_key);
     extract_str(j, "gdrive_client_id", c.gdrive_client_id);
     extract_str(j, "gdrive_refresh_token", c.gdrive_refresh_token);
+    std::string paired_ser;
+    if (extract_str(j, "paired_devices", paired_ser)) {
+        c.paired_devices.clear();
+        size_t pos = 0;
+        while (!paired_ser.empty() && pos < paired_ser.size()) {
+            auto semi = paired_ser.find(';', pos);
+            std::string entry = (semi == std::string::npos) ? paired_ser.substr(pos) : paired_ser.substr(pos, semi - pos);
+            auto b1 = entry.find('|');
+            auto b2 = (b1 == std::string::npos) ? std::string::npos : entry.find('|', b1 + 1);
+            if (b1 != std::string::npos && b2 != std::string::npos) {
+                c.add_paired_device(entry.substr(0, b1), entry.substr(b1 + 1, b2 - b1 - 1), entry.substr(b2 + 1));
+            }
+            if (semi == std::string::npos) break;
+            pos = semi + 1;
+        }
+    }
     extract_str(j, "selected_wallpaper", c.selected_wallpaper);
     if (extract_int(j, "standby_timeout_sec", v)) {
         c.standby_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 3600));

@@ -232,6 +232,7 @@ void AvocadoApp::book_detail_toggle_finished() {
     BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
+    sync_rev_.fetch_add(1, std::memory_order_relaxed);
     const bool is_cur = (cfg_.current_book_path == detail_book_path_) ||
                         (!cfg_.current_book_path.empty() &&
                          BookProgressStore::hash_book_filename(cfg_.current_book_path) ==
@@ -264,6 +265,7 @@ void AvocadoApp::book_detail_reset_progress() {
     BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
+    sync_rev_.fetch_add(1, std::memory_order_relaxed);
     const bool is_cur = (cfg_.current_book_path == detail_book_path_) ||
                         (!cfg_.current_book_path.empty() &&
                          BookProgressStore::hash_book_filename(cfg_.current_book_path) ==
@@ -299,6 +301,7 @@ void AvocadoApp::book_detail_delete() {
     progress_store_.remove_record_and_sdr(target);
     library_index_.remove_entry(target);
     library_cache_valid_ = false;
+    sync_rev_.fetch_add(1, std::memory_order_relaxed);
     if (cfg_.current_book_path == target ||
         (!cfg_.current_book_path.empty() &&
          BookProgressStore::hash_book_filename(cfg_.current_book_path) ==

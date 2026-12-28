@@ -22,28 +22,42 @@ void AvocadoApp::render_library() {
     std::vector<std::string> next_page_covers;
     LibraryPageResult page_res;
     bool need_bg_probe = false;
+    bool got_lock = false;
     {
-        std::lock_guard<std::mutex> lk(companion_mu_);
-        if (!library_cache_valid_) {
-            refresh_library_cache_unlocked(false);
-        }
-        page_res = build_library_page(
-            paths_, progress_store_, library_index_, library_query_,
-            &cached_library_books_, &next_page_covers, &cached_library_root_dirs_, &category_store_,
-            /*allow_probe=*/false);
-        for (const auto& b : cached_library_books_) {
-            if (!b.is_dir && !library_index_.has_cached(b.full_path, b.size_bytes, b.mtime_sec)) {
-                need_bg_probe = true;
-                break;
+        std::unique_lock<std::mutex> lk(companion_mu_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            got_lock = true;
+            if (!library_cache_valid_) {
+                refresh_library_cache_unlocked(false);
+            }
+            page_res = build_library_page(
+                paths_, progress_store_, library_index_, library_query_,
+                &cached_library_books_, &next_page_covers, &cached_library_root_dirs_, &category_store_,
+                /*allow_probe=*/false);
+            for (const auto& b : cached_library_books_) {
+                if (!b.is_dir && !library_index_.has_cached(b.full_path, b.size_bytes, b.mtime_sec)) {
+                    need_bg_probe = true;
+                    break;
+                }
             }
         }
     }
     if (need_bg_probe) {
         start_library_probe_async(/*refresh_dir_scan=*/false, /*open_library_on_done=*/false);
     }
-    library_query_.page = page_res.page;
-    library_total_pages_ = page_res.total_pages;
-    library_page_items_ = std::move(page_res.items);
+    if (got_lock) {
+        library_retry_render_ = false;
+        library_query_.page = page_res.page;
+        library_total_pages_ = page_res.total_pages;
+        library_page_items_ = std::move(page_res.items);
+    } else {
+        library_retry_render_ = true;
+        page_res.total_pages = library_total_pages_;
+        page_res.page = library_query_.page;
+        page_res.total_items = static_cast<int>(cached_library_books_.size());
+        page_res.has_prev = (page_res.page > 0);
+        page_res.has_next = (page_res.page + 1 < page_res.total_pages);
+    }
 
     // Title Bar: Circular Back + Title (+ breadcrumb subtitle) + Bigger Count (NO view toggle here!)
     std::string title = "Library";

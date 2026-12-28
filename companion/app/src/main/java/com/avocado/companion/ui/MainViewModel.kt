@@ -160,14 +160,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val wifiTransport = WifiDeviceTransport(
         baseUrlProvider = { _wifiUrl.value },
         tokenProvider = { _wifiToken.value },
-        clientProvider = { DeviceDiscovery.buildWifiClient(getApplication()) }
+        clientProvider = { avocado.sharedDeviceClient() },
+        onUnauthorized = {
+            if (_wifiToken.value.trim().length >= 16) {
+                setWifiToken("")
+            }
+        }
     )
     private val usbTransport = UsbOtgDeviceTransport(app) { _usbTreeUri.value }
 
     private var backgroundPagingJob: kotlinx.coroutines.Job? = null
+    private val clipDeleteMutex = kotlinx.coroutines.sync.Mutex()
 
     init {
-        (app as? com.avocado.companion.AvocadoApp)?.wifiTokenProvider = { _wifiToken.value }
+        (app as? com.avocado.companion.AvocadoApp)?.let { a ->
+            a.wifiTokenProvider = { _wifiToken.value }
+            a.wifiHostProvider = {
+                runCatching { java.net.URI(parseWifiUrlAndToken(_wifiUrl.value).first).host.orEmpty() }.getOrDefault("")
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             _usbHardware.value = DeviceDiscovery.probeUsbHardware(app, _usbTreeUri.value)
             if (_localFolderUri.value != null) {
@@ -187,12 +198,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (book.localCoverPath.isNotBlank() && File(book.localCoverPath).let { it.exists() && it.length() > 64 }) {
             return File(book.localCoverPath)
         }
-        // 2. Prefer live cover straight from the e-reader over online cover
+        // 2. Prefer live cover straight from the e-reader over online cover (token attached by OkHttp header)
         if (_deviceStatus.value.connected && _transportMode.value == TransportMode.WIFI) {
             val enc = java.net.URLEncoder.encode(book.relPath, "UTF-8")
-            val tok = _wifiToken.value.trim().ifBlank { parseWifiUrlAndToken(_wifiUrl.value).second }
-            val tq = if (tok.isNotBlank()) "&token=${java.net.URLEncoder.encode(tok, "UTF-8")}" else ""
-            return "${parseWifiUrlAndToken(_wifiUrl.value).first}/api/book/cover?path=$enc$tq"
+            return "${parseWifiUrlAndToken(_wifiUrl.value).first}/api/book/cover?path=$enc"
         }
         // 3. Fallback to online cover only if neither local cache nor e-reader cover is available
         if (book.coverUrl.isNotBlank()) return book.coverUrl
@@ -204,12 +213,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return usbTransport.resolveDocumentUri(root, fileName)
         }
         if (_deviceStatus.value.connected) {
-            val (base, urlTok) = parseWifiUrlAndToken(_wifiUrl.value)
-            val tok = _wifiToken.value.trim().ifBlank { urlTok }
+            val (base, _) = parseWifiUrlAndToken(_wifiUrl.value)
             val rEnc = java.net.URLEncoder.encode(root, "UTF-8")
             val pEnc = java.net.URLEncoder.encode(fileName, "UTF-8")
-            val tq = if (tok.isNotBlank()) "&token=${java.net.URLEncoder.encode(tok, "UTF-8")}" else ""
-            return "$base/api/fs/download?root=$rEnc&path=$pEnc$tq"
+            return "$base/api/fs/download?root=$rEnc&path=$pEnc"
         }
         return null
     }
@@ -261,18 +268,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         companionPrefs.wifiToken = clean
     }
 
-    fun setWifiUrl(url: String) {
-        val normalized = url.trim().let {
-            when {
-                it.startsWith("http://") || it.startsWith("https://") -> it
-                it.contains(":") -> "http://$it"
-                else -> "http://$it:8080"
+    fun forgetDevicePairing() {
+        viewModelScope.launch {
+            if (_deviceStatus.value.connected && _transportMode.value == TransportMode.WIFI) {
+                wifiTransport.forgetPairing()
             }
+            setWifiToken("")
+            _toastMessage.value = "Cleared remembered device pairing"
         }
-        val (base, tok) = parseWifiUrlAndToken(normalized)
+    }
+
+    fun setWifiUrl(url: String) {
+        val (rawBase, tok) = parseWifiUrlAndToken(url)
+        val trimmed = rawBase.trim()
+        if (trimmed.isBlank()) return
+        val withScheme = when {
+            trimmed.startsWith("http://", ignoreCase = true) -> "http://" + trimmed.substring(7)
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
+            else -> "http://$trimmed"
+        }
+        val uri = runCatching { java.net.URI(withScheme) }.getOrNull()
+        val host = uri?.host.orEmpty()
+        if (host.isBlank()) return
+        val port = if (uri != null && uri.port == -1 && withScheme.startsWith("http://")) ":8080"
+        else if (uri != null && uri.port != -1) ":${uri.port}"
+        else ""
+        val path = uri?.rawPath.orEmpty().trimEnd('/')
+        val base = "${uri?.scheme ?: "http"}://$host$port$path"
         _wifiUrl.value = base
         companionPrefs.wifiUrl = base
         if (tok.isNotBlank()) setWifiToken(tok)
+        avocado.evictDevicePool()
         _transportMode.value = TransportMode.WIFI
         connectAndSync()
     }
@@ -335,48 +361,71 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         companionPrefs.enqueuePendingClipDelete(item)
 
     private suspend fun drainPendingClipDeletes(deleteFn: suspend (PendingClipDelete) -> Boolean) {
-        val list = companionPrefs.loadPendingClipDeletes()
-        if (list.isEmpty()) return
-        val remaining = mutableListOf<PendingClipDelete>()
-        for (d in list) {
-            if (!deleteFn(d)) remaining += d
+        clipDeleteMutex.lock()
+        try {
+            val list = companionPrefs.loadPendingClipDeletes()
+            if (list.isEmpty()) return
+            val completed = mutableListOf<PendingClipDelete>()
+            for (d in list) {
+                if (deleteFn(d)) completed += d
+            }
+            if (completed.isNotEmpty()) {
+                companionPrefs.removePendingClipDeletes(completed)
+            }
+        } finally {
+            clipDeleteMutex.unlock()
         }
-        companionPrefs.savePendingClipDeletes(remaining)
     }
 
     fun connectAndSync() {
         viewModelScope.launch {
-            _busyMessage.value = "Syncing with Metalio E-Ink 4 Plus..."
-            if (_localFolderUri.value != null) {
-                localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
-                    companionPrefs.saveCachedKoHash(rel, h)
-                }
-            }
+            _busyMessage.value = "Connecting to Metalio E-Ink 4 Plus..."
             val tr = activeTransport()
             val res = repo.syncFromTransport(
                 transport = tr,
                 pageSize = devicePageSize,
                 lookupChapterFrac = ::getSavedReaderFracIfCurrent,
                 localLibraryStore = localLibraryStore,
-                drainPendingClipDeletes = ::drainPendingClipDeletes
+                drainPendingClipDeletes = ::drainPendingClipDeletes,
+                lastKnownSyncRev = companionPrefs.lastSyncRev,
+                lastKnownBootId = companionPrefs.lastBootId
             )
             res.onSuccess { st ->
                 _deviceStatus.value = st
                 val now = System.currentTimeMillis()
                 _lastSyncTs.value = now
                 companionPrefs.saveCachedDeviceStatus(st, now)
+                val fullAlready = repo.lastSyncFetchedFullLibrary || st.booksCount <= devicePageSize
+                if (fullAlready && st.syncRev > 0 && st.bootId > 0L) {
+                    companionPrefs.lastSyncRev = st.syncRev
+                    companionPrefs.lastBootId = st.bootId
+                } else {
+                    companionPrefs.lastSyncRev = 0
+                }
                 devicePageOffset = devicePageSize
-                _hasMoreDeviceBooks.value = (st.booksCount >= devicePageSize)
+                _hasMoreDeviceBooks.value = !fullAlready && (st.booksCount >= devicePageSize)
+
+                // Remember device permanently after first 6-digit PIN connect so PIN is not asked again
+                val tok = _wifiToken.value.trim()
+                if (_transportMode.value == TransportMode.WIFI && tok.length in 4..8) {
+                    val modelName = android.os.Build.MODEL.orEmpty().ifBlank { "Android" }
+                    val durableTok = tr.pairDevice(companionPrefs.companionDeviceId, modelName)
+                    if (!durableTok.isNullOrBlank()) {
+                        setWifiToken(durableTok)
+                    } else {
+                        _toastMessage.value = "Connected, but auto-remember pairing failed (PIN may be needed next time)"
+                    }
+                }
+
                 val devSettings = tr.fetchSettings()
                 if (devSettings != null) {
                     _settings.value = devSettings
                     companionPrefs.saveCachedSettings(devSettings)
                     adoptDeviceKoSyncDefaultsIfEmpty(devSettings)
                 }
-                loadMediaLists()
                 _autoDetectNote.value = "Connected via ${st.transportLabel}"
                 _toastMessage.value = "Synced via ${tr.label}"
-                // Pull remaining library entries cleanly only when sync didn't already fetch everything
+                // Finish remaining page list & background SAF scan cleanly without hammering the E-Ink CPU
                 backgroundPagingJob?.cancel()
                 backgroundPagingJob = viewModelScope.launch {
                     if (st.booksCount > devicePageSize && !repo.lastSyncFetchedFullLibrary) {
@@ -385,11 +434,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             devicePageOffset = paths.size
                             _hasMoreDeviceBooks.value = false
                             repo.pruneMissingDeviceBooks(paths)
+                            if (st.syncRev > 0 && st.bootId > 0L) {
+                                companionPrefs.lastSyncRev = st.syncRev
+                                companionPrefs.lastBootId = st.bootId
+                            }
                         }
                     } else {
                         _hasMoreDeviceBooks.value = false
                     }
-                    repo.enrichAllBooks(tr, onlyMissing = true, allowOnlineFallback = false)
+                    if (_localFolderUri.value != null) {
+                        localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                            companionPrefs.saveCachedKoHash(rel, h)
+                        }
+                    }
                 }
             }.onFailure { err ->
                 val cached = companionPrefs.loadCachedDeviceStatus()
@@ -398,8 +455,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     transportLabel = if (_lastSyncTs.value > 0L) "Offline · Cached Snapshot" else "Disconnected"
                 )
                 val msg = if (err is PairingTokenRequiredException) {
-                    _autoDetectNote.value = "Pairing token required — enter the 6-digit PIN shown on the e-reader"
-                    "Pairing token required — enter the 6-digit PIN from your e-reader"
+                    if (_wifiToken.value.trim().length >= 16) setWifiToken("")
+                    _autoDetectNote.value = "Pairing PIN required once — enter the 6-digit PIN shown on the e-reader"
+                    "Pairing PIN required — enter the 6-digit PIN from your e-reader"
                 } else {
                     err.message ?: "Could not connect to e-reader (showing cached data)"
                 }
@@ -533,7 +591,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             )
             if (res.deviceSynced) {
-                tr.ping()?.let { _deviceStatus.value = it.copy(booksCount = res.booksCount) }
+                tr.ping()?.let { st ->
+                    _deviceStatus.value = st.copy(booksCount = res.booksCount)
+                    if (st.syncRev > 0 && st.bootId > 0L) {
+                        companionPrefs.lastSyncRev = st.syncRev
+                        companionPrefs.lastBootId = st.bootId
+                    }
+                }
                 tr.fetchSettings()?.let { _settings.value = it }
             }
             _busyMessage.value = null
@@ -819,7 +883,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun addReaderHighlight(book: BookEntity, chapterIdx: Int, pageIdx: Int, text: String, note: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val nowSec = System.currentTimeMillis() / 1000L
-            val cleanText = text.replace('\r', ' ').replace('\n', ' ').trim()
+            val cleanText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
             if (cleanText.isBlank()) return@launch
             val curBook = db.bookDao().getByRelPath(book.relPath) ?: book
             val tr = activeTransport()
@@ -843,7 +907,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
             )
-            db.bookDao().upsert(curBook.copy(highlightCount = curBook.highlightCount + 1))
+            db.bookDao().adjustHighlightCount(book.relPath, +1)
             _toastMessage.value = if (pushed) "Highlight saved & synced to e-reader" else "Highlight saved (will sync on connect)"
         }
     }

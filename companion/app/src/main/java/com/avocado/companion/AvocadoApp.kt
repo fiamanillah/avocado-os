@@ -23,18 +23,32 @@ class AvocadoApp : Application(), ImageLoaderFactory {
     var wifiTokenProvider: () -> String = { "" }
 
     @Volatile
+    var wifiHostProvider: () -> String = { "" }
+
+    @Volatile
     private var cachedNetHandle: Long = -1L
 
     @Volatile
     private var cachedDeviceClient: OkHttpClient? = null
 
+    fun sharedDeviceClient(): OkHttpClient = currentDeviceClient()
+
+    @Synchronized
+    fun evictDevicePool() {
+        cachedDeviceClient?.connectionPool?.evictAll()
+        cachedDeviceClient = null
+        cachedNetHandle = -1L
+    }
+
+    @Synchronized
     private fun currentDeviceClient(): OkHttpClient {
         val net = DeviceDiscovery.findWifiNetwork(this)
         val handle = net?.networkHandle ?: 0L
         val existing = cachedDeviceClient
         if (existing != null && handle == cachedNetHandle) return existing
+        existing?.connectionPool?.evictAll()
         val built = DeviceDiscovery.buildWifiClient(this, readSec = 20).newBuilder()
-            .dispatcher(Dispatcher().apply { maxRequests = 2; maxRequestsPerHost = 1 })
+            .dispatcher(Dispatcher().apply { maxRequests = 4; maxRequestsPerHost = 2 })
             .addInterceptor { chain ->
                 val tok = wifiTokenProvider().trim()
                 val req = if (tok.isNotBlank() && chain.request().header("X-Avocado-Token") == null) {
@@ -50,6 +64,17 @@ class AvocadoApp : Application(), ImageLoaderFactory {
         return built
     }
 
+    private fun isPrivateDeviceHost(host: String): Boolean {
+        val configured = wifiHostProvider().trim()
+        if (configured.isNotEmpty() && host.equals(configured, ignoreCase = true)) return true
+        if (host.startsWith("192.168.") || host.startsWith("10.")) return true
+        if (host.startsWith("172.")) {
+            val second = host.removePrefix("172.").substringBefore('.').toIntOrNull()
+            return second != null && second in 16..31
+        }
+        return false
+    }
+
     override fun newImageLoader(): ImageLoader {
         val internetClient = OkHttpClient.Builder()
             .dispatcher(Dispatcher().apply { maxRequests = 8; maxRequestsPerHost = 4 })
@@ -58,9 +83,7 @@ class AvocadoApp : Application(), ImageLoaderFactory {
             .build()
 
         val smartFactory = Call.Factory { req: Request ->
-            val host = req.url.host
-            val isPrivate = host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")
-            val client = if (isPrivate) currentDeviceClient() else internetClient
+            val client = if (isPrivateDeviceHost(req.url.host)) currentDeviceClient() else internetClient
             client.newCall(req)
         }
         return ImageLoader.Builder(this)

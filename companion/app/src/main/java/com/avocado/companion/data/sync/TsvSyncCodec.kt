@@ -170,21 +170,47 @@ object TsvSyncCodec {
         val targetText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
         val lines = rawPos.lineSequence().filter { it.isNotBlank() }.toList()
         val hlLineIndices = mutableListOf<Int>()
-        var matchedOrdinal = -1
+        val hlEntries = mutableListOf<Pair<Int, String>>()
         for ((li, line) in lines.withIndex()) {
-            val isHl = line.startsWith("highlight=") || line.startsWith("highlight_w=") || line.startsWith("highlight_c=")
-            if (!isHl) continue
-            val ord = hlLineIndices.size
+            val payload = when {
+                line.startsWith("highlight_c=") -> line.removePrefix("highlight_c=").split('|', limit = 7)
+                line.startsWith("highlight_w=") -> line.removePrefix("highlight_w=").split('|', limit = 6)
+                line.startsWith("highlight=") -> line.removePrefix("highlight=").split('|', limit = 4)
+                else -> continue
+            }
             hlLineIndices += li
-            if (targetText.isNotEmpty()) {
-                val tail = line.substringAfterLast('|', "").trim()
-                val ch = line.substringAfter('=', "").substringBefore('|').toIntOrNull()
+            val ch = payload.firstOrNull()?.toIntOrNull() ?: -1
+            val expectedParts = when {
+                line.startsWith("highlight_c=") -> 7
+                line.startsWith("highlight_w=") -> 6
+                else -> 4
+            }
+            val tail = if (payload.size == expectedParts) payload.last().trim() else line.substringAfterLast('|', "").trim()
+            hlEntries += (ch to tail)
+        }
+        var matchedOrdinal = -1
+        if (targetText.isNotEmpty()) {
+            for ((ord, entry) in hlEntries.withIndex()) {
+                val (ch, tail) = entry
                 if (tail == targetText && (chapterIdx < 0 || ch == chapterIdx)) {
                     matchedOrdinal = ord
+                    break
                 }
             }
-        }
-        if (matchedOrdinal < 0 && highlightIdx in hlLineIndices.indices) {
+            if (matchedOrdinal < 0 && targetText.length >= 48) {
+                val pref = targetText.take(48)
+                for ((ord, entry) in hlEntries.withIndex()) {
+                    val (ch, tail) = entry
+                    if ((chapterIdx < 0 || ch == chapterIdx) &&
+                        tail.length >= 48 &&
+                        (tail.startsWith(pref) || targetText.startsWith(tail.take(48)))) {
+                        matchedOrdinal = ord
+                        break
+                    }
+                }
+            }
+            if (matchedOrdinal < 0) return false to rawPos
+        } else if (highlightIdx in hlLineIndices.indices) {
             matchedOrdinal = highlightIdx
         }
         if (matchedOrdinal < 0) return false to rawPos

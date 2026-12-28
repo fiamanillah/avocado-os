@@ -889,6 +889,11 @@ private:
     bool incoming_dict_reload_ = false;
     bool pending_wifi_off_ = false;
     std::string web_status_json_;
+    std::atomic<uint32_t> sync_rev_{1};
+    uint32_t boot_session_id_ = 1;
+    uint32_t last_http_burst_ms_ = 0;
+    bool library_retry_render_ = false;
+    bool reader_marks_page_dirty_ = false;
     std::deque<PrecacheJob> precache_jobs_;
 
     // Cached directory scan results (eliminates synchronous SD walks on Home/Library/Sleep/Audiobooks redraws)

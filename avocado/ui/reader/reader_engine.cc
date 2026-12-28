@@ -543,6 +543,7 @@ void AvocadoApp::save_current_progress() {
     progress_dirty_ = false;
     update_current_progress_in_memory();
     progress_store_.save(book_.meta().path, book_prog_);
+    sync_rev_.fetch_add(1, std::memory_order_relaxed);
     if (pidx_dirty_) persist_pagination_cache();
     if (book_prog_.finished || book_prog_.progress_pct >= 98) {
         if (stats_store_.record_book_finished(hal_.get_time(),

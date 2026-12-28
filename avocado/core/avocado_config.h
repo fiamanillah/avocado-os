@@ -14,6 +14,12 @@ struct GDriveFolderEntry {
     std::string id;
 };
 
+struct PairedDeviceEntry {
+    std::string id;
+    std::string name;
+    std::string token;
+};
+
 struct DeviceConfig {
     // Display & Frontlight
     FrontlightState frontlight{};
@@ -121,6 +127,42 @@ struct DeviceConfig {
     std::string gdrive_api_key;
     std::string gdrive_client_id;
     std::string gdrive_refresh_token;
+    std::vector<PairedDeviceEntry> paired_devices;
+
+    void add_paired_device(const std::string& id, const std::string& name, const std::string& token) {
+        auto clean = [](std::string s, size_t max_len) {
+            for (char& ch : s) {
+                if (ch == '|' || ch == ';' || ch == '\n' || ch == '\r') ch = ' ';
+            }
+            while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            if (s.size() > max_len) s.resize(max_len);
+            return s;
+        };
+        std::string cid = clean(id, 48);
+        std::string ctok = clean(token, 64);
+        if (cid.empty() || ctok.empty()) return;
+        std::string cnm = clean(name, 48);
+        if (cnm.empty()) cnm = "Companion";
+        for (auto& d : paired_devices) {
+            if (d.id == cid) {
+                d.name = cnm;
+                d.token = ctok;
+                return;
+            }
+        }
+        if (paired_devices.size() >= 4) paired_devices.erase(paired_devices.begin());
+        paired_devices.push_back({cid, cnm, ctok});
+    }
+
+    std::vector<std::string> paired_tokens() const {
+        std::vector<std::string> out;
+        out.reserve(paired_devices.size());
+        for (const auto& d : paired_devices) {
+            if (!d.token.empty()) out.push_back(d.token);
+        }
+        return out;
+    }
 
     void add_gdrive_folder(const std::string& name, const std::string& id) {
         if (id.empty()) return;

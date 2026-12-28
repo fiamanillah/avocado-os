@@ -44,6 +44,12 @@ interface BookDao {
     @Query("DELETE FROM books WHERE onDevice = 1 AND relPath NOT IN (:keepPaths)")
     suspend fun deleteMissingDeviceBooks(keepPaths: List<String>)
 
+    @Query("DELETE FROM books WHERE onDevice = 1")
+    suspend fun deleteAllDeviceBooks()
+
+    @Query("UPDATE books SET highlightCount = MAX(0, highlightCount + :delta) WHERE relPath = :relPath")
+    suspend fun adjustHighlightCount(relPath: String, delta: Int)
+
     @Query("SELECT * FROM books WHERE pendingUploadToDevice = 1")
     suspend fun getPendingUploads(): List<BookEntity>
 
@@ -94,6 +100,9 @@ interface ClippingDao {
 
     @Query("DELETE FROM clippings WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM clippings WHERE bookRelPath = :relPath AND chapterIdx = :chapterIdx AND (text = :text OR (:prefix != '' AND text LIKE :prefix || '%' ESCAPE '\\'))")
+    suspend fun deleteMatching(relPath: String, chapterIdx: Int, text: String, prefix: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(items: List<ClippingEntity>)

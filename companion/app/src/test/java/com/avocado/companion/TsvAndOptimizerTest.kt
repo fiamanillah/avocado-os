@@ -312,4 +312,50 @@ class TsvAndOptimizerTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun extractStructuredXhtmlPreservesHeadingsQuotesAndBreaks() {
+        val xhtml = """
+            <html><body>
+              <h2>Section Title</h2>
+              <p>Body paragraph.</p>
+              <hr/>
+              <blockquote><p>Quoted wisdom one.</p><p>Quoted wisdom two.</p></blockquote>
+              <ul><li>First bullet</li></ul>
+              <p><img src="../images/map.png" alt="Map plate"/></p>
+              <svg><image xlink:href="plate2.jpg"/></svg>
+            </body></html>
+        """.trimIndent()
+        val blks = EpubReaderEngine.extractStructuredFromXhtml(xhtml, chapterDir = "OEBPS/Text")
+        assertEquals(8, blks.size)
+        assertEquals(com.avocado.companion.engine.BlockKind.HEADING, blks[0].kind)
+        assertEquals("Section Title", blks[0].text)
+        assertEquals(com.avocado.companion.engine.BlockKind.BODY, blks[1].kind)
+        assertEquals(com.avocado.companion.engine.BlockKind.SCENE_BREAK, blks[2].kind)
+        assertEquals(com.avocado.companion.engine.BlockKind.QUOTE, blks[3].kind)
+        assertEquals(com.avocado.companion.engine.BlockKind.QUOTE, blks[4].kind)
+        assertEquals(com.avocado.companion.engine.BlockKind.LIST_ITEM, blks[5].kind)
+        assertEquals(com.avocado.companion.engine.BlockKind.IMAGE, blks[6].kind)
+        assertEquals("OEBPS/images/map.png", blks[6].imagePath)
+        assertEquals("Map plate", blks[6].text)
+        assertEquals(com.avocado.companion.engine.BlockKind.IMAGE, blks[7].kind)
+        assertEquals("OEBPS/Text/plate2.jpg", blks[7].imagePath)
+    }
+
+    @Test
+    fun removeHighlightFromPosUsesPrefixAndDoesNotFallbackOnTextMiss() {
+        val raw = "highlight=0|1|10|This is a fairly long highlighted passage that exceeds forty eight characters cleanly.\n"
+        val (missed, unchanged) = TsvSyncCodec.removeHighlightFromPos(raw, 0, 0, "Completely different quote")
+        assertTrue(!missed)
+        assertEquals(raw, unchanged)
+
+        val (prefixOk, updated) = TsvSyncCodec.removeHighlightFromPos(
+            raw,
+            99,
+            0,
+            "This is a fairly long highlighted passage that exceeds"
+        )
+        assertTrue(prefixOk)
+        assertTrue(!updated.contains("highlight="))
+    }
 }

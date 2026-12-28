@@ -222,6 +222,39 @@ void AvocadoApp::render_transfer() {
             if (web_drop_.auth_required() && !web_drop_.auth_token().empty()) {
                 ui::label(box, ("Pairing PIN: " + web_drop_.auth_token()).c_str(), f_sm(), ui::muted());
             }
+            if (!cfg_.paired_devices.empty()) {
+                std::string pnames;
+                for (size_t i = 0; i < cfg_.paired_devices.size(); ++i) {
+                    if (i > 0) pnames += ", ";
+                    pnames += cfg_.paired_devices[i].name;
+                }
+                lv_obj_t* prow = lv_obj_create(box);
+                lv_obj_set_size(prow, ui::kShellContentW, 42);
+                lv_obj_add_style(prow, &st_flat_, 0);
+                lv_obj_clear_flag(prow, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_flex_flow(prow, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(prow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                lv_obj_set_style_pad_column(prow, 12, 0);
+                ui::label(prow, ("Remembered: " + pnames + " (auto-connect)").c_str(), f_xs(), ui::muted());
+                lv_obj_t* fbtn = lv_button_create(prow);
+                lv_obj_add_style(fbtn, &st_row_, 0);
+                lv_obj_set_style_border_color(fbtn, ui::ink(), 0);
+                lv_obj_set_style_pad_hor(fbtn, 10, 0);
+                lv_obj_set_style_pad_ver(fbtn, 4, 0);
+                ui::label(fbtn, "Forget", f_xs(), ui::ink());
+                lv_obj_add_event_cb(fbtn, [](lv_event_t* e) {
+                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                    {
+                        std::lock_guard<std::mutex> lk(a->companion_mu_);
+                        a->companion_cfg_snapshot_.paired_devices.clear();
+                    }
+                    a->cfg_.paired_devices.clear();
+                    a->web_drop_.set_trusted_tokens({});
+                    a->mark_config_dirty();
+                    a->save_config_now();
+                    a->show_screen(ScreenId::Transfer, -1, false);
+                }, LV_EVENT_CLICKED, this);
+            }
         }
 
         // Real scannable QR code rendered via LVGL built-in qrcodegen

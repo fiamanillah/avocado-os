@@ -26,6 +26,8 @@ void AvocadoApp::stop_transfer_services() {
         web_drop_.stop();
         hal_.log("transfer", "Web Drop server stopped cleanly");
     }
+    process_incoming_transfers_tick();
+    flush_pending_saves(true);
     gdrive_list_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_list_job_.worker.joinable()) gdrive_list_job_.worker.join();
     gdrive_list_job_.active.store(false, std::memory_order_release);
@@ -131,30 +133,59 @@ void AvocadoApp::process_incoming_transfers_tick() {
                          BookProgressStore::hash_book_filename(v))) {
                     select_next_active_book(v);
                 }
+            } else if (k == "__pair_device__") {
+                auto b1 = v.find('|');
+                auto b2 = (b1 == std::string::npos) ? std::string::npos : v.find('|', b1 + 1);
+                if (b1 != std::string::npos && b2 != std::string::npos) {
+                    cfg_.add_paired_device(v.substr(0, b1), v.substr(b1 + 1, b2 - b1 - 1), v.substr(b2 + 1));
+                    web_drop_.set_trusted_tokens(cfg_.paired_tokens());
+                    save_config_now();
+                }
+            } else if (k == "__forget_paired__") {
+                cfg_.paired_devices.clear();
+                web_drop_.set_trusted_tokens({});
+                save_config_now();
             }
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
             log_event("config", "Updated " + k + " via Web Manager");
         }
         save_config();
     }
     bool saw_audio = false;
     bool saw_book = false;
-    for (const auto& p : batch) {
-        std::string ext = fs::path(p).extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (ext == ".mp3") {
-            saw_audio = true;
-        } else if (ext == ".epub" || ext == ".txt") {
-            library_index_.refresh_file(p);
-            saw_book = true;
+    bool saw_wallpaper = false;
+    if (!batch.empty()) {
+        std::unique_lock<std::mutex> blk(companion_mu_, std::try_to_lock);
+        if (!blk.owns_lock()) {
+            std::lock_guard<std::mutex> il(incoming_mu_);
+            incoming_books_.insert(incoming_books_.end(),
+                                   std::make_move_iterator(batch.begin()),
+                                   std::make_move_iterator(batch.end()));
+        } else {
+            for (const auto& p : batch) {
+                std::string ext = fs::path(p).extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ext == ".mp3") {
+                    saw_audio = true;
+                } else if (ext == ".epub" || ext == ".txt") {
+                    library_index_.refresh_file(p);
+                    saw_book = true;
+                } else if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp") {
+                    saw_wallpaper = true;
+                }
+                cover_cache_.invalidate(p);
+                enqueue_precache_targets(p);
+            }
+            if (saw_book) {
+                library_cache_valid_ = false;
+                sync_rev_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (saw_wallpaper) {
+                wallpapers_cache_valid_ = false;
+            }
         }
-        cover_cache_.invalidate(p);
-        enqueue_precache_targets(p);
     }
-    if (saw_book) {
-        library_cache_valid_ = false;
-    }
-    wallpapers_cache_valid_ = false;
     if (reload_dict) {
         dict_.close();
         dict_attempted_ = false;
@@ -168,52 +199,80 @@ void AvocadoApp::process_incoming_transfers_tick() {
         audio_cache_valid_ = false;
     }
     if (incoming_fs_changed_.exchange(false, std::memory_order_acq_rel)) {
-        invalidate_font_path_cache();
-        std::lock_guard<std::mutex> clk(companion_mu_);
-        category_store_.load(true);
-        progress_store_.invalidate_cache();
-        progress_store_.preload_dir();
-        refresh_library_cache(true);
-        audio_cache_valid_ = false;
-        wallpapers_cache_valid_ = false;
-        if (book_.is_open()) {
-            BookProgress latest;
-            if (progress_store_.load(book_.meta().path, latest)) {
-                book_prog_.highlights = latest.highlights;
-                book_prog_.bookmarks = latest.bookmarks;
-                if (latest.updated_ts > book_prog_.updated_ts) {
-                    const bool pos_changed = (latest.chapter_idx != cur_chapter_ || latest.page_idx != cur_page_ ||
-                                              latest.chapter_frac >= 0.0f ||
-                                              latest.progress_pct != book_prog_.progress_pct);
-                    book_prog_.progress_pct = latest.progress_pct;
-                    book_prog_.chapter_idx = latest.chapter_idx;
-                    book_prog_.page_idx = latest.page_idx;
-                    book_prog_.chapter_frac = latest.chapter_frac;
-                    book_prog_.finished = latest.finished;
-                    book_prog_.reading_seconds = std::max(book_prog_.reading_seconds, latest.reading_seconds);
-                    book_prog_.updated_ts = latest.updated_ts;
-                    cfg_.current_book_progress = latest.progress_pct;
-                    if (pos_changed && screen_ == ScreenId::Reader) {
-                        int ch = std::clamp(latest.chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
-                        int pg = std::max(0, latest.page_idx);
-                        if (latest.chapter_idx == 0 && latest.page_idx == 0 && latest.chapter_frac < 0.0f &&
-                            latest.progress_pct > 0 && !book_.chapter_byte_sizes().empty()) {
-                            float cf = 0.0f;
-                            map_percentage_to_chapter_page(book_.chapter_byte_sizes(),
-                                                           static_cast<float>(latest.progress_pct) / 100.0f, ch, cf);
-                            book_prog_.chapter_frac = cf;
+        std::unique_lock<std::mutex> clk(companion_mu_, std::try_to_lock);
+        if (!clk.owns_lock()) {
+            // Defer to the next UI tick so HTTP I/O never freezes LVGL/E-Ink rendering.
+            incoming_fs_changed_.store(true, std::memory_order_release);
+        } else {
+            invalidate_font_path_cache();
+            category_store_.load(true);
+            progress_store_.invalidate_cache();
+            progress_store_.preload_dir();
+            refresh_library_cache(true);
+            audio_cache_valid_ = false;
+            wallpapers_cache_valid_ = false;
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
+            if (book_.is_open()) {
+                BookProgress latest;
+                if (progress_store_.load(book_.meta().path, latest)) {
+                    const bool hl_changed = (latest.highlights.size() != book_prog_.highlights.size());
+                    book_prog_.highlights = latest.highlights;
+                    book_prog_.bookmarks = latest.bookmarks;
+                    if (hl_changed) {
+                        for (auto& slot : page_cache_) {
+                            slot.chapter = -1;
+                            slot.page = -1;
+                            slot.pixels.clear();
+                            slot.words.clear();
                         }
-                        jump_to_chapter(ch, pg);
+                    }
+                    bool jumped = false;
+                    if (latest.updated_ts > book_prog_.updated_ts) {
+                        const bool pos_changed = (latest.chapter_idx != cur_chapter_ || latest.page_idx != cur_page_ ||
+                                                  latest.chapter_frac >= 0.0f ||
+                                                  latest.progress_pct != book_prog_.progress_pct);
+                        book_prog_.progress_pct = latest.progress_pct;
+                        book_prog_.chapter_idx = latest.chapter_idx;
+                        book_prog_.page_idx = latest.page_idx;
+                        book_prog_.chapter_frac = latest.chapter_frac;
+                        book_prog_.finished = latest.finished;
+                        book_prog_.reading_seconds = std::max(book_prog_.reading_seconds, latest.reading_seconds);
+                        book_prog_.updated_ts = latest.updated_ts;
+                        cfg_.current_book_progress = latest.progress_pct;
+                        if (pos_changed && screen_ == ScreenId::Reader) {
+                            int ch = std::clamp(latest.chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
+                            int pg = std::max(0, latest.page_idx);
+                            if (latest.chapter_idx == 0 && latest.page_idx == 0 && latest.chapter_frac < 0.0f &&
+                                latest.progress_pct > 0 && !book_.chapter_byte_sizes().empty()) {
+                                float cf = 0.0f;
+                                map_percentage_to_chapter_page(book_.chapter_byte_sizes(),
+                                                               static_cast<float>(latest.progress_pct) / 100.0f, ch, cf);
+                                book_prog_.chapter_frac = cf;
+                            }
+                            jump_to_chapter(ch, pg);
+                            jumped = true;
+                        }
+                    }
+                    if (hl_changed && !jumped && screen_ == ScreenId::Reader && reader_modal_ == ReaderModal::None) {
+                        if (!update_reader_in_place()) {
+                            lv_obj_clean(root_);
+                            render_reader();
+                        }
                     }
                 }
             }
         }
     }
     if (run_precache_all) {
-        std::lock_guard<std::mutex> clk(companion_mu_);
-        library_cache_valid_ = false;
-        library_index_.sync(paths_);
-        queue_uncached_media_precache();
+        std::unique_lock<std::mutex> clk(companion_mu_, std::try_to_lock);
+        if (clk.owns_lock()) {
+            library_cache_valid_ = false;
+            library_index_.sync(paths_);
+            queue_uncached_media_precache();
+        } else {
+            std::lock_guard<std::mutex> il(incoming_mu_);
+            incoming_precache_all_ = true;
+        }
     }
     if (web_drop_.is_running() &&
         (last_web_status_ms_ == 0 || last_tick_ms_ < last_web_status_ms_ ||
@@ -221,12 +280,17 @@ void AvocadoApp::process_incoming_transfers_tick() {
         last_web_status_ms_ = last_tick_ms_;
         auto bat = hal_.get_battery();
         auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
+        size_t books_cnt = cached_library_books_.size();
+        {
+            std::unique_lock<std::mutex> clk(companion_mu_, std::try_to_lock);
+            if (clk.owns_lock()) books_cnt = library_index_.entries().size();
+        }
         char js[256];
         std::snprintf(js, sizeof(js),
                       "{\"mode\":\"%s\",\"battery\":%u,\"books\":%zu,\"audio\":%zu,"
-                      "\"today_min\":%u,\"streak\":%u,\"cache_queue\":%zu}",
+                      "\"today_min\":%u,\"streak\":%u,\"cache_queue\":%zu",
                       is_power_saver() ? "Light Mode" : "Full Mode",
-                      static_cast<unsigned>(bat.percent), library_index_.entries().size(), cached_audio_count_,
+                      static_cast<unsigned>(bat.percent), books_cnt, cached_audio_count_,
                       static_cast<unsigned>(st.today_minutes), static_cast<unsigned>(st.current_streak),
                       precache_jobs_.size());
         std::lock_guard<std::mutex> lk(incoming_mu_);
@@ -270,7 +334,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         bool first = true;
         for (size_t idx = start_i; idx < end_i; ++idx) {
             const auto& f = cached_library_books_[idx];
-            BookMeta meta = library_index_.get_or_probe(f.full_path, f.size_bytes, f.mtime_sec);
+            BookMeta meta = library_index_.get_or_probe(f.full_path, f.size_bytes, f.mtime_sec, false);
             const auto* ce = category_store_.find(f.rel_path);
             std::string series = (ce && !ce->series.empty()) ? ce->series : meta.series;
             float sidx = (ce && ce->series_index > 0.0f) ? ce->series_index : meta.series_index;
@@ -332,7 +396,6 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
     }
 
     if ((method == "GET" || method == "POST") && target.rfind("/api/book/meta", 0) == 0) {
-        std::lock_guard<std::mutex> lk(companion_mu_);
         std::string rel = WebDropServer::sanitize_rel_subpath(WebDropServer::query_param(target, "path"));
         std::string fp = resolve_book_full(rel);
         std::error_code ec;
@@ -386,6 +449,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         };
 
         if (method == "POST") {
+            std::lock_guard<std::mutex> lk(companion_mu_);
             auto map = load_sidecar();
             SidecarMeta sm = map[rel];
             std::istringstream iss(body);
@@ -424,12 +488,17 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
                 }
                 ok = out.good();
             }
+            if (ok) sync_rev_.fetch_add(1, std::memory_order_relaxed);
             out_body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
             if (!ok) out_code = 500;
             return true;
         }
 
-        auto sidecar_map = load_sidecar();
+        std::unordered_map<std::string, SidecarMeta> sidecar_map;
+        {
+            std::lock_guard<std::mutex> lk(companion_mu_);
+            sidecar_map = load_sidecar();
+        }
         auto sit = sidecar_map.find(rel);
         BookMeta m = BookDocument::probe_meta(fp);
         int est_pages = (sit != sidecar_map.end() && sit->second.page_count > 0) ? sit->second.page_count : 0;
@@ -561,13 +630,18 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             category_store_.clear_and_replace(std::move(rows));
         }
         bool ok = category_store_.save();
+        if (ok) sync_rev_.fetch_add(1, std::memory_order_relaxed);
         incoming_fs_changed_.store(true, std::memory_order_release);
         out_body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
         if (!ok) out_code = 500;
         return true;
     }
 
-    if (method == "GET" && target.rfind("/api/clippings", 0) == 0) {
+    const std::string qpath = [&]() {
+        auto qm = target.find('?');
+        return (qm == std::string::npos) ? target : target.substr(0, qm);
+    }();
+    if (method == "GET" && qpath == "/api/clippings") {
         std::lock_guard<std::mutex> lk(companion_mu_);
         std::unordered_map<std::string, std::pair<std::string, std::string>> fb;
         for (const auto& kv : library_index_.entries()) {
@@ -575,6 +649,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         }
         auto all = progress_store_.list_all_highlights(fb);
         const std::string bdir = paths_.books_dir() + "/";
+        const std::string ldir = paths_.legacy_books_dir() + "/";
         std::ostringstream ss;
         ss << "[";
         for (size_t i = 0; i < all.size(); ++i) {
@@ -582,7 +657,9 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             const auto& h = all[i];
             std::string rel = (h.book_path.rfind(bdir, 0) == 0)
                                   ? h.book_path.substr(bdir.size())
-                                  : fs::path(h.book_path).filename().string();
+                                  : ((h.book_path.rfind(ldir, 0) == 0)
+                                         ? h.book_path.substr(ldir.size())
+                                         : fs::path(h.book_path).filename().string());
             ss << "{\"book_path\":\"" << esc(h.book_path) << "\""
                << ",\"rel_path\":\"" << esc(rel) << "\""
                << ",\"book_title\":\"" << esc(h.book_title) << "\""
@@ -667,6 +744,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         if (saved) {
             progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
             BookProgressStore::export_koreader_sdr(full, bp);
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
             incoming_fs_changed_.store(true, std::memory_order_release);
         } else {
             out_code = 500;
@@ -681,6 +759,21 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::string idx_s = WebDropServer::query_param(target, "idx");
         std::string ch_s = WebDropServer::query_param(target, "ch");
         std::string htext = WebDropServer::query_param(target, "text");
+        if (!body.empty()) {
+            std::istringstream iss(body);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                auto eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = line.substr(0, eq);
+                std::string v = line.substr(eq + 1);
+                if (k == "book" && !v.empty()) bparam = v;
+                else if (k == "idx" && !v.empty()) idx_s = v;
+                else if ((k == "ch" || k == "chapter_idx") && !v.empty()) ch_s = v;
+                else if (k == "text" && !v.empty()) htext = v;
+            }
+        }
         std::string full = resolve_book_full(bparam);
         size_t idx = idx_s.empty() ? static_cast<size_t>(-1) : static_cast<size_t>(std::strtoull(idx_s.c_str(), nullptr, 10));
         int ch = ch_s.empty() ? -1 : std::atoi(ch_s.c_str());
@@ -694,6 +787,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         if (progress_store_.load(full, bp)) {
             BookProgressStore::export_koreader_sdr(full, bp);
         }
+        sync_rev_.fetch_add(1, std::memory_order_relaxed);
         incoming_fs_changed_.store(true, std::memory_order_release);
         out_body = "{\"ok\":true}";
         return true;
@@ -781,6 +875,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         bp.updated_ts = (ts > 0) ? ts : rtc_epoch_sec();
         bool saved = progress_store_.save(full, bp);
         BookProgressStore::export_koreader_sdr(full, bp);
+        if (saved) sync_rev_.fetch_add(1, std::memory_order_relaxed);
         incoming_fs_changed_.store(true, std::memory_order_release);
         if (!saved) {
             out_code = 500;
@@ -950,6 +1045,45 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         return true;
     }
 
+    if (method == "POST" && target.rfind("/api/pair/forget", 0) == 0) {
+        {
+            std::lock_guard<std::mutex> lk(companion_mu_);
+            companion_cfg_snapshot_.paired_devices.clear();
+        }
+        {
+            std::lock_guard<std::mutex> ilk(incoming_mu_);
+            incoming_cfg_.emplace_back("__forget_paired__", "1");
+        }
+        web_drop_.set_trusted_tokens({});
+        out_body = "{\"ok\":true}";
+        return true;
+    }
+
+    if (method == "POST" && target.rfind("/api/pair", 0) == 0) {
+        auto clean_pair_part = [](std::string s, const char* fallback) {
+            for (char& ch : s) {
+                if (ch == '|' || ch == ';' || ch == '\n' || ch == '\r') ch = ' ';
+            }
+            while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            return s.empty() ? std::string(fallback) : s;
+        };
+        std::string dev_id = clean_pair_part(WebDropServer::query_param(target, "id"), "companion_default");
+        std::string dev_name = clean_pair_part(WebDropServer::query_param(target, "name"), "Avocado Companion");
+        std::string tok = WebDropServer::mint_device_token();
+        {
+            std::lock_guard<std::mutex> lk(companion_mu_);
+            companion_cfg_snapshot_.add_paired_device(dev_id, dev_name, tok);
+            web_drop_.set_trusted_tokens(companion_cfg_snapshot_.paired_tokens());
+        }
+        {
+            std::lock_guard<std::mutex> ilk(incoming_mu_);
+            incoming_cfg_.emplace_back("__pair_device__", dev_id + "|" + dev_name + "|" + tok);
+        }
+        out_body = "{\"ok\":true,\"paired\":true,\"token\":\"" + esc(tok) + "\"}";
+        return true;
+    }
+
     if (method == "POST" && target.rfind("/api/plugins/remove", 0) == 0) {
         const std::string id = WebDropServer::query_param(target, "id");
         const bool ok = PluginManager::remove_plugin(paths_.apps_dir(), id);
@@ -977,10 +1111,16 @@ bool AvocadoApp::start_web_drop_server() {
         }
     };
     auto on_status = [this]() -> std::string {
-        std::lock_guard<std::mutex> lk(incoming_mu_);
-        return web_status_json_.empty()
-                   ? "{\"mode\":\"Full Mode\",\"battery\":84,\"books\":0,\"today_min\":0,\"streak\":0,\"cache_queue\":0}"
-                   : web_status_json_;
+        std::string base;
+        {
+            std::lock_guard<std::mutex> lk(incoming_mu_);
+            base = web_status_json_;
+        }
+        if (base.empty()) {
+            base = "{\"mode\":\"Full Mode\",\"battery\":84,\"books\":0,\"audio\":0,\"today_min\":0,\"streak\":0,\"cache_queue\":0";
+        }
+        return base + ",\"sync_rev\":" + std::to_string(sync_rev_.load(std::memory_order_relaxed)) +
+               ",\"boot_id\":" + std::to_string(boot_session_id_) + "}";
     };
     auto on_precache = [this]() {
         std::lock_guard<std::mutex> lk(incoming_mu_);
@@ -1011,6 +1151,7 @@ bool AvocadoApp::start_web_drop_server() {
                          std::string& out_ctype, std::string& out_body) -> bool {
         return handle_companion_api(method, target, body, out_code, out_ctype, out_body);
     };
+    web_drop_.set_trusted_tokens(cfg_.paired_tokens());
     if (web_drop_.start(hal_.sd_root(), 8080, on_cfg, on_upload, on_status, on_precache, on_ota, on_fs_changed, on_api)) {
         hal_.log("transfer", "Avocado Web Manager live at " + web_drop_.url());
         return true;

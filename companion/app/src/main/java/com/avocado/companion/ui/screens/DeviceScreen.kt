@@ -80,7 +80,7 @@ fun DeviceScreen(
     val wifiToken by vm.wifiToken.collectAsState()
     val localFolderLabel by vm.localFolderLabel.collectAsState()
     var urlInput by remember(wifiUrl) { mutableStateOf(wifiUrl) }
-    var tokenInput by remember(wifiToken) { mutableStateOf(wifiToken) }
+    var tokenInput by remember(wifiToken) { mutableStateOf(if (wifiToken.length >= 16) "" else wifiToken) }
     var activeWorkspace by remember { mutableStateOf("Transfer") }
 
     val usbFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -176,6 +176,7 @@ fun DeviceScreen(
                     )
 
                     if (transportMode == TransportMode.WIFI) {
+                        val isPaired = wifiToken.length >= 16
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
                             FolioTextField(
                                 value = urlInput,
@@ -187,20 +188,32 @@ fun DeviceScreen(
                             FolioTextField(
                                 value = tokenInput,
                                 onValueChange = { tokenInput = it },
-                                label = "6-Digit PIN",
-                                placeholder = "123456",
+                                label = if (isPaired) "Remembered (PIN optional)" else "6-Digit PIN",
+                                placeholder = if (isPaired) "Auto-paired" else "123456",
                                 keyboardType = KeyboardType.Number,
                                 modifier = Modifier.weight(1f)
                             )
                         }
-                        FolioButton(
-                            text = "Connect & Sync",
-                            onClick = {
-                                vm.setWifiToken(tokenInput)
-                                vm.setWifiUrl(urlInput)
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                            FolioButton(
+                                text = "Connect & Sync",
+                                onClick = {
+                                    if (tokenInput.isNotBlank()) vm.setWifiToken(tokenInput)
+                                    vm.setWifiUrl(urlInput)
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isPaired) {
+                                FolioButton(
+                                    text = "Forget",
+                                    style = ButtonStyle.Secondary,
+                                    onClick = {
+                                        tokenInput = ""
+                                        vm.forgetDevicePairing()
+                                    }
+                                )
+                            }
+                        }
                     } else {
                         if (usbHardware.detected) {
                             Notice("USB Mass Storage detected: ${usbHardware.label}")

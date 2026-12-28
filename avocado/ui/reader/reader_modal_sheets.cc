@@ -263,7 +263,7 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                     lv_obj_add_event_cb(row, [](lv_event_t* e) {
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.bookmarks.size()) {
                             auto b = a->book_prog_.bookmarks[idx];
                             a->jump_to_chapter(b.chapter_idx, b.page_idx);
@@ -273,10 +273,14 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                         lv_event_stop_bubbling(e);
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.bookmarks.size()) {
                             a->book_prog_.bookmarks.erase(a->book_prog_.bookmarks.begin() + static_cast<ptrdiff_t>(idx));
+                            a->clippings_dirty_ = true;
+                            a->clippings_dirty_ms_ = a->last_tick_ms_;
                             a->save_current_progress();
+                            BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                            a->reader_marks_page_dirty_ = true;
                             a->open_reader_marks(0);
                         }
                     });
@@ -303,7 +307,7 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                     lv_obj_add_event_cb(row, [](lv_event_t* e) {
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.highlights.size()) {
                             auto h = a->book_prog_.highlights[idx];
                             a->jump_to_clipping_in_reader(h.chapter_idx, h.page_idx);
@@ -315,14 +319,21 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                         size_t idx = reinterpret_cast<size_t>(
                             lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.highlights.size()) {
+                            const int rm_ch = a->book_prog_.highlights[idx].chapter_idx;
                             a->book_prog_.highlights.erase(a->book_prog_.highlights.begin() + static_cast<ptrdiff_t>(idx));
+                            for (auto& slot : a->page_cache_) {
+                                if (slot.chapter == rm_ch) {
+                                    slot.chapter = -1;
+                                    slot.page = -1;
+                                    slot.pixels.clear();
+                                    slot.words.clear();
+                                }
+                            }
                             a->clippings_dirty_ = true;
                             a->clippings_dirty_ms_ = a->last_tick_ms_;
+                            a->reader_marks_page_dirty_ = true;
                             a->save_current_progress();
-                            a->progress_store_.sync_book_clippings_files(
-                                a->hal_.sd_root(), a->book_.meta().path, a->book_prog_);
-                            lv_obj_clean(a->root_);
-                            a->render_reader();
+                            BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
                             a->open_reader_marks(1);
                         }
                     });
@@ -350,7 +361,7 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                     lv_obj_add_event_cb(row, [](lv_event_t* e) {
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         const auto& vs = a->vocab_store_.entries();
                         if (idx < vs.size()) a->show_dictionary_lookup(vs[idx].word);
                     }, LV_EVENT_CLICKED, this);
@@ -358,7 +369,7 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                         lv_event_stop_bubbling(e);
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         const auto& vs = a->vocab_store_.entries();
                         if (idx < vs.size()) {
                             std::string w = vs[idx].word;
