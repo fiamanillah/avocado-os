@@ -1,0 +1,482 @@
+#include "avocado/ui/apps/apps_internal.h"
+
+namespace avocado {
+
+void AvocadoApp::open_flashcards_app(bool practice_all) {
+    vocab_store_.load();
+    flashcard_practice_all_ = practice_all;
+    flashcard_revealed_ = false;
+    flashcard_reviewed_session_ = 0;
+    flashcard_queue_.clear();
+
+    const auto today = hal_.get_time();
+    const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
+    const auto& entries = vocab_store_.entries();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (practice_all || entries[i].due_serial <= today_ser) {
+            flashcard_queue_.push_back(i);
+        }
+    }
+    // Sort: brand-new / most overdue first
+    std::stable_sort(flashcard_queue_.begin(), flashcard_queue_.end(),
+                     [&](size_t a, size_t b) {
+                         return entries[a].due_serial < entries[b].due_serial;
+                     });
+    flashcard_total_session_ = static_cast<uint16_t>(flashcard_queue_.size());
+    show_screen(ScreenId::Flashcards);
+}
+
+void AvocadoApp::flashcard_flip() {
+    if (flashcard_queue_.empty()) return;
+    flashcard_revealed_ = !flashcard_revealed_;
+    haptic(HapticEvent::Tap, HapticSource::Touch);
+    if (screen_ == ScreenId::Flashcards) {
+        lv_obj_clean(root_);
+        render_flashcards_app();
+    }
+}
+
+void AvocadoApp::flashcard_rate(uint8_t quality) {
+    if (flashcard_queue_.empty()) return;
+    vocab_store_.load();
+    const auto& entries = vocab_store_.entries();
+    const size_t idx = flashcard_queue_.front();
+    flashcard_queue_.erase(flashcard_queue_.begin());
+    if (idx < entries.size()) {
+        const auto today = hal_.get_time();
+        const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
+        const std::string word = entries[idx].word;
+        vocab_store_.review_word(word, quality, today_ser);
+        if (quality == 0) {
+            // Re-queue "Again" cards at the back so they are retried in the same session
+            flashcard_queue_.push_back(idx);
+        } else {
+            ++flashcard_reviewed_session_;
+        }
+    }
+    flashcard_revealed_ = false;
+    haptic(quality == 0 ? HapticEvent::Tap : HapticEvent::Confirm, HapticSource::Touch);
+    if (screen_ == ScreenId::Flashcards) {
+        lv_obj_clean(root_);
+        render_flashcards_app();
+    }
+}
+
+void AvocadoApp::render_flashcards_app() {
+    vocab_store_.load();
+    const auto today = hal_.get_time();
+    const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
+    const auto& entries = vocab_store_.entries();
+    const size_t total = entries.size();
+    const size_t due_now = vocab_store_.due_count(today_ser);
+    const size_t mastered = vocab_store_.mastered_count();
+
+    char meta[32];
+    if (total == 0) std::snprintf(meta, sizeof(meta), "0 cards");
+    else if (flashcard_queue_.empty()) std::snprintf(meta, sizeof(meta), "Done");
+    else std::snprintf(meta, sizeof(meta), "%zu due", flashcard_queue_.size());
+    build_title_bar(root_, "Flashcards", meta);
+
+    lv_obj_t* body = lv_obj_create(root_);
+    lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 44);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop + 6);
+    lv_obj_add_style(body, &st_flat_, 0);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 22, 0);
+
+    // Case A: Empty vocabulary deck
+    if (total == 0) {
+        lv_obj_t* card = lv_obj_create(body);
+        lv_obj_set_size(card, kContentW, 420);
+        lv_obj_add_style(card, &st_card_, 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_pad_all(card, 32, 0);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(card, 18, 0);
+        if (font_icon_lg_) a_icon(card, icons::ICON_ZAP, font_icon_lg_, ac_ink());
+        a_label(card, "No Flashcards Yet", f_lg(), ac_ink());
+        lv_obj_t* hint = a_label(card,
+                                 "Long-press any word while reading\nand tap + Vocab in the Dictionary\nto build your review deck.",
+                                 f_sm(), ac_muted());
+        lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t* btn = lv_button_create(body);
+        lv_obj_set_size(btn, kContentW, 68);
+        lv_obj_add_style(btn, &st_btn_solid_, 0);
+        lv_obj_set_style_radius(btn, 14, 0);
+        lv_obj_set_style_pad_ver(btn, 0, 0);
+        lv_obj_center(a_label(btn, "Open Dictionary", f_md(), ac_paper()));
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->open_dictionary_app();
+        }, LV_EVENT_CLICKED, this);
+        return;
+    }
+
+    // Drop any stale indices (e.g. if a word was deleted externally)
+    while (!flashcard_queue_.empty() && flashcard_queue_.front() >= total) {
+        flashcard_queue_.erase(flashcard_queue_.begin());
+    }
+
+    // Case B: All caught up / session finished
+    if (flashcard_queue_.empty()) {
+        int64_t next_days = -1;
+        for (const auto& e : entries) {
+            int64_t diff = e.due_serial - today_ser;
+            if (diff > 0 && (next_days < 0 || diff < next_days)) next_days = diff;
+        }
+        lv_obj_t* card = lv_obj_create(body);
+        lv_obj_set_size(card, kContentW, 440);
+        lv_obj_add_style(card, &st_card_, 0);
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_pad_all(card, 32, 0);
+        lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(card, 16, 0);
+        if (font_icon_lg_) a_icon(card, icons::ICON_CIRCLE_CHECK, font_icon_lg_, ac_ink());
+        a_label(card, "All Caught Up!", f_title(), ac_ink());
+
+        char s1[96];
+        std::snprintf(s1, sizeof(s1), "Reviewed this session: %u  ·  Mastered: %zu / %zu",
+                      static_cast<unsigned>(flashcard_reviewed_session_), mastered, total);
+        a_label(card, s1, f_sm(), ac_muted());
+
+        char s2[64];
+        if (next_days > 0) std::snprintf(s2, sizeof(s2), "Next review due in %lld day%s",
+                                         static_cast<long long>(next_days), next_days == 1 ? "" : "s");
+        else std::snprintf(s2, sizeof(s2), "Great work keeping your vocabulary sharp.");
+        a_label(card, s2, f_xs(), ac_muted());
+
+        lv_obj_t* btn = lv_button_create(body);
+        lv_obj_set_size(btn, kContentW, 68);
+        lv_obj_add_style(btn, &st_btn_solid_, 0);
+        lv_obj_set_style_radius(btn, 14, 0);
+        lv_obj_set_style_pad_ver(btn, 0, 0);
+        lv_obj_center(a_label(btn, "Practice All Cards", f_md(), ac_paper()));
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->open_flashcards_app(true);
+        }, LV_EVENT_CLICKED, this);
+
+        lv_obj_t* vbtn = lv_button_create(body);
+        lv_obj_set_size(vbtn, kContentW, 60);
+        lv_obj_add_style(vbtn, &st_row_, 0);
+        lv_obj_set_style_border_width(vbtn, 2, 0);
+        lv_obj_set_style_border_color(vbtn, ac_ink(), 0);
+        lv_obj_set_style_radius(vbtn, 14, 0);
+        lv_obj_set_style_pad_ver(vbtn, 0, 0);
+        lv_obj_center(a_label(vbtn, "Browse Vocabulary List", f_sm(), ac_ink()));
+        lv_obj_add_event_cb(vbtn, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->open_highlights_app(1);
+        }, LV_EVENT_CLICKED, this);
+        return;
+    }
+
+    // Case C: Active Flashcard Review
+    const VocabEntry& entry = entries[flashcard_queue_.front()];
+    const uint16_t sess_total = std::max<uint16_t>(1, flashcard_total_session_);
+    const uint32_t pct = std::min<uint32_t>(100, (static_cast<uint32_t>(flashcard_reviewed_session_) * 100u) / sess_total);
+
+    // 1. Progress Strip (62 px)
+    lv_obj_t* pstrip = lv_obj_create(body);
+    lv_obj_set_size(pstrip, kContentW, 62);
+    lv_obj_add_style(pstrip, &st_flat_, 0);
+    lv_obj_clear_flag(pstrip, LV_OBJ_FLAG_SCROLLABLE);
+
+    char pleft[48];
+    std::snprintf(pleft, sizeof(pleft), "Card %u of %u",
+                  static_cast<unsigned>(std::min<uint16_t>(flashcard_reviewed_session_ + 1, sess_total)),
+                  static_cast<unsigned>(sess_total));
+    lv_obj_align(a_label(pstrip, pleft, f_sm(), ac_ink()), LV_ALIGN_TOP_LEFT, 0, 0);
+
+    char pright[64];
+    std::snprintf(pright, sizeof(pright), "Due: %zu  ·  Mastered: %zu", due_now, mastered);
+    lv_obj_align(a_label(pstrip, pright, f_xs(), ac_muted()), LV_ALIGN_TOP_RIGHT, 0, 4);
+
+    lv_obj_t* pbar = lv_bar_create(pstrip);
+    lv_obj_set_size(pbar, kContentW, 12);
+    lv_bar_set_range(pbar, 0, 100);
+    lv_bar_set_value(pbar, static_cast<int32_t>(pct), LV_ANIM_OFF);
+    lv_obj_align(pbar, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_set_style_bg_color(pbar, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(pbar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(pbar, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(pbar, lv_color_hex(0x888888), LV_PART_MAIN);
+    lv_obj_set_style_border_opa(pbar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(pbar, ac_ink(), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(pbar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(pbar, 6, LV_PART_MAIN);
+    lv_obj_set_style_radius(pbar, 6, LV_PART_INDICATOR);
+
+    // 2. Main Flashcard (680 px)
+    lv_obj_t* card = lv_button_create(body);
+    lv_obj_set_size(card, kContentW, 680);
+    lv_obj_add_style(card, &st_card_, 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_border_color(card, ac_ink(), 0);
+    lv_obj_set_style_radius(card, 16, 0);
+    lv_obj_set_style_pad_all(card, 24, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Status pill top-left
+    const bool is_new = (entry.reps == 0);
+    lv_obj_t* pill = lv_obj_create(card);
+    lv_obj_set_size(pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_align(pill, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(pill, is_new ? ac_ink() : ac_paper(), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(pill, 2, 0);
+    lv_obj_set_style_border_color(pill, ac_ink(), 0);
+    lv_obj_set_style_radius(pill, 12, 0);
+    lv_obj_set_style_pad_hor(pill, 12, 0);
+    lv_obj_set_style_pad_ver(pill, 3, 0);
+    char btxt[32];
+    if (is_new) std::snprintf(btxt, sizeof(btxt), "NEW");
+    else std::snprintf(btxt, sizeof(btxt), "REVIEW · %ud", static_cast<unsigned>(entry.interval_days));
+    a_label(pill, btxt, f_xs(), is_new ? ac_paper() : ac_ink());
+
+    if (!flashcard_revealed_) {
+        // Front Face
+        lv_obj_t* hw = make_ui_text(card, entry.word.c_str(), f_title(), ac_ink(),
+                                    kContentW - 60, 2, LV_TEXT_ALIGN_CENTER);
+        lv_obj_align(hw, LV_ALIGN_CENTER, 0, -16);
+        lv_obj_clear_flag(hw, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t* tap_hint = a_label(card, "Tap card to reveal meaning", f_sm(), ac_muted());
+        lv_obj_align(tap_hint, LV_ALIGN_BOTTOM_MID, 0, -12);
+        lv_obj_clear_flag(tap_hint, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_add_event_cb(card, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->flashcard_flip();
+        }, LV_EVENT_CLICKED, this);
+    } else {
+        // Back Face: Headword + Divider + Shaped Bangla/English Definition Canvas
+        lv_obj_clear_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t* hw = make_ui_text(card, entry.word.c_str(), f_lg(), ac_ink(),
+                                    kContentW - 60, 1, LV_TEXT_ALIGN_LEFT);
+        lv_obj_align(hw, LV_ALIGN_TOP_LEFT, 0, 42);
+
+        lv_obj_t* div = lv_obj_create(card);
+        lv_obj_set_size(div, kContentW - 52, 2);
+        lv_obj_align(div, LV_ALIGN_TOP_MID, 0, 90);
+        lv_obj_set_style_bg_color(div, ac_rule(), 0);
+        lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(div, 0, 0);
+
+        std::string def_txt = entry.definition;
+        if (def_txt.empty() && ensure_dict_open()) {
+            DictEntry de;
+            if (dict_.lookup(entry.word, de)) def_txt = de.definition;
+        }
+        if (def_txt.empty()) def_txt = "No saved definition for this word.";
+
+        lv_obj_t* cwrap = lv_obj_create(card);
+        lv_obj_set_size(cwrap, kContentW - 52, 520);
+        lv_obj_align(cwrap, LV_ALIGN_TOP_MID, 0, 108);
+        lv_obj_add_style(cwrap, &st_flat_, 0);
+        lv_obj_clear_flag(cwrap, LV_OBJ_FLAG_SCROLLABLE);
+        render_shaped_text_canvas(cwrap, def_txt, kContentW - 52, 514, 24);
+    }
+
+    // 3. Bottom Action Bar
+    if (!flashcard_revealed_) {
+        lv_obj_t* show_btn = lv_button_create(body);
+        lv_obj_set_size(show_btn, kContentW, 74);
+        lv_obj_add_style(show_btn, &st_btn_solid_, 0);
+        lv_obj_set_style_radius(show_btn, 14, 0);
+        lv_obj_set_style_pad_ver(show_btn, 0, 0);
+        lv_obj_set_ext_click_area(show_btn, 8);
+        lv_obj_center(a_label(show_btn, "Show Answer", f_md(), ac_paper()));
+        lv_obj_add_event_cb(show_btn, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->flashcard_flip();
+        }, LV_EVENT_CLICKED, this);
+    } else {
+        lv_obj_t* row = lv_obj_create(body);
+        lv_obj_set_size(row, kContentW, 88);
+        lv_obj_add_style(row, &st_flat_, 0);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        const int bw = (kContentW - 24) / 3;
+        const uint16_t iv_good = VocabularyStore::preview_next_interval(entry, 1);
+        const uint16_t iv_easy = VocabularyStore::preview_next_interval(entry, 2);
+        char sub_good[24], sub_easy[24];
+        std::snprintf(sub_good, sizeof(sub_good), "%ud", static_cast<unsigned>(iv_good));
+        std::snprintf(sub_easy, sizeof(sub_easy), "%ud", static_cast<unsigned>(iv_easy));
+
+        auto add_rate_btn = [&](const char* title, const char* sub, uint8_t q, bool solid) {
+            lv_obj_t* b = lv_button_create(row);
+            lv_obj_set_size(b, bw, 84);
+            lv_obj_add_style(b, solid ? &st_btn_solid_ : &st_row_, 0);
+            lv_obj_set_style_border_width(b, 2, 0);
+            lv_obj_set_style_border_color(b, ac_ink(), 0);
+            lv_obj_set_style_radius(b, 14, 0);
+            lv_obj_set_style_pad_ver(b, 0, 0);
+            lv_obj_set_ext_click_area(b, 8);
+            lv_obj_set_flex_flow(b, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_row(b, 2, 0);
+            lv_color_t fg = solid ? ac_paper() : ac_ink();
+            lv_color_t sfg = solid ? lv_color_hex(0xDCDCDC) : ac_muted();
+            a_label(b, title, f_md(), fg);
+            a_label(b, sub, f_xs(), sfg);
+            lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<uintptr_t>(q)));
+            lv_obj_add_event_cb(b, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                uint8_t rq = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(
+                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+                a->flashcard_rate(rq);
+            }, LV_EVENT_CLICKED, this);
+        };
+
+        add_rate_btn("Again", "Now", 0, false);
+        add_rate_btn("Good", sub_good, 1, true);
+        add_rate_btn("Easy", sub_easy, 2, false);
+    }
+}
+
+// ============================================================================
+// SD-CARD PLUGIN HOST & GITHUB PLUGIN INSTALLER
+// ============================================================================
+void AvocadoApp::render_plugin_host() {
+    if (!active_plugin_id_.empty()) {
+        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+        const PluginInfo* found = nullptr;
+        for (const auto& p : installed_plugins_) {
+            if (p.id == active_plugin_id_) {
+                found = &p;
+                break;
+            }
+        }
+        if (found) {
+            build_title_bar(root_, found->name.c_str(), ("v" + found->version).c_str());
+            lv_obj_t* body = lv_obj_create(root_);
+            lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 16);
+            lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop);
+            lv_obj_add_style(body, &st_flat_, 0);
+            lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+
+            std::string err;
+            if (!hal_.launch_plugin(found->elf_path, body, kContentW, kDisplayHeight - kBodyTop - 16, &err)) {
+                lv_obj_t* card = lv_obj_create(body);
+                lv_obj_set_size(card, kContentW, LV_SIZE_CONTENT);
+                lv_obj_add_style(card, &st_card_, 0);
+                lv_obj_set_style_pad_all(card, 20, 0);
+                lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+                lv_obj_set_style_pad_row(card, 10, 0);
+                a_label(card, found->name.c_str(), f_md(), ac_ink());
+                lv_obj_t* msg = a_label(card, err.empty() ? "Failed to launch plugin." : err.c_str(), f_sm(), ac_muted());
+                lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+                lv_obj_set_width(msg, kContentW - 44);
+            }
+            return;
+        }
+        active_plugin_id_.clear();
+    }
+
+    // Plugin Store / Manager (GitHub catalog + installed SD plugins)
+    installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+    build_title_bar(root_, "SD Plugins", (std::to_string(installed_plugins_.size()) + " installed").c_str());
+
+    lv_obj_t* body = lv_obj_create(root_);
+    lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 16);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop);
+    lv_obj_add_style(body, &st_flat_, 0);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 12, 0);
+
+    lv_obj_t* fetch_b = lv_button_create(body);
+    lv_obj_set_size(fetch_b, kContentW, 56);
+    lv_obj_add_style(fetch_b, &st_btn_solid_, 0);
+    lv_obj_set_style_pad_ver(fetch_b, 0, 0);
+    lv_obj_center(a_label(fetch_b, is_power_saver() ? "Switch to Full Mode for GitHub" : "Fetch Plugins from GitHub",
+                          f_sm(), ac_paper()));
+    lv_obj_add_event_cb(fetch_b, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->is_power_saver()) a->set_power_mode(CpuPowerMode::Normal);
+        if (!a->hal_.wifi_enabled()) a->hal_.set_wifi_enabled(true);
+        auto r = a->hal_.http_request("GET",
+            "https://raw.githubusercontent.com/fiamanillah/avocado-os/main/plugins/plugins.json",
+            {{"User-Agent: AvocadoOS"}}, "");
+        if (r.status_code >= 200 && r.status_code < 300) {
+            a->remote_plugins_ = PluginManager::parse_catalog_json(r.body);
+            a->plugin_status_ = "Found " + std::to_string(a->remote_plugins_.size()) + " plugin(s) on GitHub.";
+        } else {
+            a->plugin_status_ = "GitHub fetch failed (" + std::to_string(r.status_code) + ").";
+        }
+        a->show_screen(ScreenId::Calculator, -1, false);
+    }, LV_EVENT_CLICKED, this);
+
+    if (!plugin_status_.empty()) {
+        a_label(body, plugin_status_.c_str(), f_xs(), ac_ink());
+    }
+
+    for (size_t i = 0; i < remote_plugins_.size(); ++i) {
+        const auto& rp = remote_plugins_[i];
+        bool inst = false;
+        for (const auto& ip : installed_plugins_) {
+            if (ip.id == rp.id) { inst = true; break; }
+        }
+        lv_obj_t* row = lv_button_create(body);
+        lv_obj_set_size(row, kContentW, 74);
+        lv_obj_add_style(row, &st_row_, 0);
+        lv_obj_set_style_border_color(row, ac_ink(), 0);
+        lv_obj_set_style_pad_hor(row, 16, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_align(a_label(row, (rp.name + " v" + rp.version).c_str(), f_sm(), ac_ink()), LV_ALIGN_TOP_LEFT, 0, 12);
+        lv_obj_align(a_label(row, rp.description.c_str(), f_xs(), ac_muted()), LV_ALIGN_BOTTOM_LEFT, 0, -12);
+        lv_obj_align(a_label(row, inst ? "Installed" : "Install", f_xs(), ac_ink()), LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
+        lv_obj_add_event_cb(row, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+            if (idx >= a->remote_plugins_.size()) return;
+            const auto& p = a->remote_plugins_[idx];
+            std::string mj = "{\"id\":\"" + p.id + "\",\"name\":\"" + p.name + "\",\"version\":\"" +
+                             p.version + "\",\"description\":\"" + p.description + "\",\"entry\":\"app.elf\"}";
+            if (!p.manifest_url.empty()) {
+                auto mr = a->hal_.http_request("GET", p.manifest_url, {{"User-Agent: AvocadoOS"}}, "");
+                if (mr.status_code >= 200 && mr.status_code < 300 && !mr.body.empty()) mj = mr.body;
+            }
+            const std::string tmp_elf = a->paths_.cache_dir() + "/plugin_dl.elf";
+            std::string err;
+            if (a->hal_.http_download_file(p.elf_url, {{"User-Agent: AvocadoOS"}}, tmp_elf, &err)) {
+                std::ifstream ef(tmp_elf, std::ios::binary);
+                std::ostringstream ss;
+                ss << ef.rdbuf();
+                if (PluginManager::install_files(a->paths_.apps_dir(), p.id, mj, ss.str(), &err)) {
+                    a->plugin_status_ = "Installed " + p.name + " to /apps/" + p.id;
+                } else {
+                    a->plugin_status_ = err;
+                }
+            } else {
+                a->plugin_status_ = "Download failed: " + err;
+            }
+            a->show_screen(ScreenId::Calculator, -1, false);
+        }, LV_EVENT_CLICKED, this);
+    }
+
+    for (size_t i = 0; i < installed_plugins_.size(); ++i) {
+        const auto& ip = installed_plugins_[i];
+        lv_obj_t* row = lv_button_create(body);
+        lv_obj_set_size(row, kContentW, 64);
+        lv_obj_add_style(row, &st_row_, 0);
+        lv_obj_set_style_border_color(row, ac_ink(), 0);
+        lv_obj_set_style_pad_hor(row, 16, 0);
+        lv_obj_set_style_pad_ver(row, 0, 0);
+        lv_obj_align(a_label(row, (ip.name + " (SD)").c_str(), f_sm(), ac_ink()), LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_align(a_label(row, "Launch >", f_xs(), ac_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
+        lv_obj_add_event_cb(row, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+            if (idx < a->installed_plugins_.size()) a->open_plugin_app(a->installed_plugins_[idx].id);
+        }, LV_EVENT_CLICKED, this);
+    }
+}
+
+}  // namespace avocado

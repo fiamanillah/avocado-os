@@ -1,0 +1,692 @@
+#include "avocado/ui/settings/settings_internal.h"
+#include "avocado/core/avocado_util.h"
+
+namespace avocado {
+
+void AvocadoApp::render_datetime_settings() {
+    auto tz_city = [](int8_t h) -> const char* {
+        switch (h) {
+            case 6:  return "Dhaka";
+            case 5:  return "Karachi";
+            case 0:  return "UTC / London";
+            case 8:  return "Beijing / SG";
+            case 9:  return "Tokyo";
+            case -5: return "New York";
+            case -8: return "Los Angeles";
+            case 1:  return "Paris / Berlin";
+            case 4:  return "Dubai";
+            default: return "";
+        }
+    };
+    auto fmt_tz = [&](int8_t h) -> std::string {
+        std::string s = "UTC" + std::string(h >= 0 ? "+" : "") + std::to_string(h);
+        const char* city = tz_city(h);
+        if (city[0] != '\0') s += std::string(" (") + city + ")";
+        return s;
+    };
+    auto days_in_month = [](int y, int m) -> int {
+        static const int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        if (m < 1 || m > 12) return 30;
+        if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+        return kDays[m - 1];
+    };
+
+    const auto now = hal_.get_time();
+    build_title_bar(root_, "Date & Time", format_clock().c_str());
+
+    lv_obj_t* body = lv_obj_create(root_);
+    lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 20);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop);
+    lv_obj_add_style(body, &st_flat_, 0);
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 12, 0);
+
+    // 1. Live Clock Hero Card
+    lv_obj_t* card = lv_obj_create(body);
+    lv_obj_set_size(card, kContentW, 124);
+    lv_obj_add_style(card, &st_card_, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(card, 20, 0);
+
+    if (font_icon_md_) lv_obj_align(s_icon(card, icons::ICON_CLOCK, font_icon_md_, sc_ink()), LV_ALIGN_TOP_LEFT, 0, 8);
+    lv_obj_align(s_label(card, format_clock().c_str(), f_count_big(), sc_ink()),
+                 LV_ALIGN_TOP_LEFT, 40, -6);
+
+    char date_buf[48];
+    std::snprintf(date_buf, sizeof(date_buf), "%04d-%02d-%02d  ·  %s",
+                  now.year, now.month, now.day, fmt_tz(cfg_.timezone_offset_hours).c_str());
+    lv_obj_align(s_label(card, date_buf, f_sm(), sc_muted()), LV_ALIGN_BOTTOM_LEFT, 40, 0);
+
+    auto mk_row = [&](const char* title, const char* right, lv_event_cb_t cb) {
+        lv_obj_t* r = lv_button_create(body);
+        lv_obj_set_size(r, kContentW, 64);
+        lv_obj_add_style(r, &st_row_, 0);
+        lv_obj_set_style_border_color(r, sc_ink(), 0);
+        lv_obj_set_style_pad_hor(r, 18, 0);
+        lv_obj_align(s_label(r, title, f_sm(), sc_ink()), LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_align(s_label(r, right, f_sm(), sc_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, this);
+    };
+
+    auto mk_stepper_row = [&](const char* title, const std::string& val_str, int field_id) {
+        lv_obj_t* r = lv_obj_create(body);
+        lv_obj_set_size(r, kContentW, 64);
+        lv_obj_add_style(r, &st_row_, 0);
+        lv_obj_set_style_border_color(r, sc_ink(), 0);
+        lv_obj_set_style_pad_hor(r, 18, 0);
+        lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_align(s_label(r, title, f_sm(), sc_ink()), LV_ALIGN_LEFT_MID, 0, 0);
+
+        lv_obj_t* grp = lv_obj_create(r);
+        lv_obj_set_size(grp, 250, 46);
+        lv_obj_align(grp, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_style(grp, &st_flat_, 0);
+        lv_obj_set_style_bg_opa(grp, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(grp, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(grp, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(grp, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(grp, 10, 0);
+
+        auto mk_btn = [&](const char* lbl, int dir) {
+            lv_obj_t* b = lv_button_create(grp);
+            lv_obj_set_size(b, 50, 44);
+            lv_obj_add_style(b, &st_btn_, 0);
+            lv_obj_set_style_radius(b, 10, 0);
+            lv_obj_set_style_pad_all(b, 0, 0);
+            lv_obj_center(s_label(b, lbl, f_md(), sc_ink()));
+            uintptr_t pk = static_cast<uintptr_t>((field_id << 2) | (dir > 0 ? 1 : 0));
+            lv_obj_set_user_data(b, reinterpret_cast<void*>(pk));
+            lv_obj_add_event_cb(b, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                uintptr_t pk_v = reinterpret_cast<uintptr_t>(
+                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                int fid = static_cast<int>(pk_v >> 2);
+                int delta = (pk_v & 1) ? +1 : -1;
+                auto dim = [](int y, int m) -> int {
+                    static const int kD[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+                    if (m < 1 || m > 12) return 30;
+                    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+                    return kD[m - 1];
+                };
+                if (fid == 0) {
+                    int next = std::clamp(static_cast<int>(a->cfg_.timezone_offset_hours) + delta, -12, 14);
+                    a->cfg_.timezone_offset_hours = static_cast<int8_t>(next);
+                    a->hal_.set_timezone_offset(a->cfg_.timezone_offset_hours);
+                    a->save_config();
+                } else {
+                    auto t = a->hal_.get_time();
+                    if (fid == 1) t.hour = (t.hour + delta + 24) % 24;
+                    else if (fid == 2) t.minute = (t.minute + delta + 60) % 60;
+                    else if (fid == 3) {
+                        int maxd = dim(t.year, t.month);
+                        t.day = ((t.day - 1 + delta + maxd) % maxd) + 1;
+                    } else if (fid == 4) {
+                        t.month = ((t.month - 1 + delta + 12) % 12) + 1;
+                        t.day = std::min<int>(t.day, dim(t.year, t.month));
+                    } else if (fid == 5) {
+                        t.year = std::clamp<int>(t.year + delta, 2024, 2099);
+                        t.day = std::min<int>(t.day, dim(t.year, t.month));
+                    }
+                    a->hal_.set_time(t);
+                }
+                a->refresh_status_bar();
+                // Update Date & Time controls in place (zero full-screen rebuild lag on +/- taps).
+                auto t_now = a->hal_.get_time();
+                std::string clk_now = a->format_clock();
+                lv_obj_t* grp_o = lv_obj_get_parent(static_cast<lv_obj_t*>(lv_event_get_target(e)));
+                lv_obj_t* step_row = lv_obj_get_parent(grp_o);
+                lv_obj_t* body_o = lv_obj_get_parent(step_row);
+                auto set_step_val = [&](uint32_t row_idx, const char* s) {
+                    if (lv_obj_t* r = lv_obj_get_child(body_o, row_idx)) {
+                        if (lv_obj_t* g = lv_obj_get_child(r, 1)) {
+                            if (lv_obj_t* v = lv_obj_get_child(g, 1)) lv_label_set_text(v, s);
+                        }
+                    }
+                };
+                if (fid == 0) {
+                    auto city_for = [](int8_t h) -> const char* {
+                        switch (h) {
+                            case 6: return "Dhaka";
+                            case 5: return "Karachi";
+                            case 0: return "UTC / London";
+                            case 8: return "Beijing / SG";
+                            case 9: return "Tokyo";
+                            case -5: return "New York";
+                            case -8: return "Los Angeles";
+                            case 1: return "Paris / Berlin";
+                            case 4: return "Dubai";
+                            default: return "";
+                        }
+                    };
+                    std::string tz_s = "UTC" + std::string(a->cfg_.timezone_offset_hours >= 0 ? "+" : "") +
+                                       std::to_string(a->cfg_.timezone_offset_hours);
+                    const char* city = city_for(a->cfg_.timezone_offset_hours);
+                    if (city[0] != '\0') tz_s += std::string(" (") + city + ")";
+                    if (lv_obj_t* vl = lv_obj_get_child(grp_o, 1)) lv_label_set_text(vl, tz_s.c_str());
+                }
+                if (lv_obj_t* card_o = lv_obj_get_child(body_o, 0)) {
+                    lv_label_set_text(lv_obj_get_child(card_o, a->font_icon_md_ ? 1 : 0), clk_now.c_str());
+                    char dbuf[48];
+                    std::string tz_s = "UTC" + std::string(a->cfg_.timezone_offset_hours >= 0 ? "+" : "") +
+                                       std::to_string(a->cfg_.timezone_offset_hours);
+                    std::snprintf(dbuf, sizeof(dbuf), "%04d-%02d-%02d  ·  %s",
+                                  t_now.year, t_now.month, t_now.day, tz_s.c_str());
+                    lv_label_set_text(lv_obj_get_child(card_o, a->font_icon_md_ ? 2 : 1), dbuf);
+                }
+                // Keep manual Date & Time stepper values synced (e.g. TZ change shifts local Hour/Day too)
+                char sb[16];
+                std::snprintf(sb, sizeof(sb), "%02d", t_now.hour);
+                set_step_val(6, sb);
+                std::snprintf(sb, sizeof(sb), "%02d", t_now.minute);
+                set_step_val(7, sb);
+                std::snprintf(sb, sizeof(sb), "%02d / %02d", t_now.day, dim(t_now.year, t_now.month));
+                set_step_val(8, sb);
+                std::snprintf(sb, sizeof(sb), "%02d", t_now.month);
+                set_step_val(9, sb);
+                std::snprintf(sb, sizeof(sb), "%04d", t_now.year);
+                set_step_val(10, sb);
+            }, LV_EVENT_CLICKED, this);
+        };
+
+        mk_btn("-", -1);
+        lv_obj_t* vl = s_label(grp, val_str.c_str(), f_sm(), sc_ink());
+        lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(vl, 118);
+        mk_btn("+", +1);
+    };
+
+    // 2. Clock Format, Timezone & NTP
+    mk_row("Clock Format", cfg_.clock_24h ? "24-Hour" : "12-Hour (AM/PM)", [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        a->cfg_.clock_24h = !a->cfg_.clock_24h;
+        a->save_config();
+        a->refresh_status_bar();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+            lv_label_set_text(rl, a->cfg_.clock_24h ? "24-Hour" : "12-Hour (AM/PM)");
+        }
+        if (lv_obj_t* card_o = lv_obj_get_child(lv_obj_get_parent(row), 0)) {
+            lv_label_set_text(lv_obj_get_child(card_o, a->font_icon_md_ ? 1 : 0), a->format_clock().c_str());
+        }
+    });
+    mk_stepper_row("Timezone", fmt_tz(cfg_.timezone_offset_hours), 0);
+    mk_row("NTP Wi-Fi Auto Sync", cfg_.ntp_auto_sync ? "ON" : "OFF", [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        a->cfg_.ntp_auto_sync = !a->cfg_.ntp_auto_sync;
+        a->hal_.set_ntp_auto_sync(a->cfg_.ntp_auto_sync);
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+            lv_label_set_text(rl, a->cfg_.ntp_auto_sync ? "ON" : "OFF");
+        }
+    });
+
+    // Manual Wi-Fi NTP Sync button (async, never blocks UI!)
+    const char* sync_right = ntp_status_.empty()
+                                 ? (hal_.wifi_enabled() ? "Sync Now" : "Wi-Fi Off")
+                                 : ntp_status_.c_str();
+    mk_row("Sync Time Now (Wi-Fi NTP)", sync_right, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (!a->hal_.wifi_enabled()) {
+            a->ntp_status_ = "Connect Wi-Fi";
+        } else {
+            a->start_ntp_sync_async();
+        }
+        a->refresh_status_bar();
+        a->show_screen(ScreenId::SettingsDetail, 7, false);
+    });
+
+    // 3. Manual Date & Time Steppers (writes directly to PCF8563 RTC)
+    make_section_hdr(body, "MANUAL DATE & TIME", f_xs(), kContentW);
+    char tb[16];
+    std::snprintf(tb, sizeof(tb), "%02d", now.hour);
+    mk_stepper_row("Hour (24h)", tb, 1);
+    std::snprintf(tb, sizeof(tb), "%02d", now.minute);
+    mk_stepper_row("Minute", tb, 2);
+    std::snprintf(tb, sizeof(tb), "%02d / %02d", now.day, days_in_month(now.year, now.month));
+    mk_stepper_row("Day", tb, 3);
+    std::snprintf(tb, sizeof(tb), "%02d", now.month);
+    mk_stepper_row("Month", tb, 4);
+    std::snprintf(tb, sizeof(tb), "%04d", now.year);
+    mk_stepper_row("Year", tb, 5);
+}
+
+void AvocadoApp::render_power_settings() {
+    hal_.invalidate_battery_cache();
+    auto bat = hal_.get_battery();
+    last_bat_poll_ms_ = last_tick_ms_;
+    const bool light_mode = is_power_saver();
+    char bmeta[24];
+    std::snprintf(bmeta, sizeof(bmeta), "%u%%", bat.percent);
+    build_title_bar(root_, "Power & Sleep", bmeta);
+
+    lv_obj_t* body = lv_obj_create(root_);
+    lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 16);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop);
+    lv_obj_add_style(body, &st_flat_, 0);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 12, 0);
+
+    // Battery Hero Card
+    lv_obj_t* card = lv_obj_create(body);
+    lv_obj_set_size(card, kContentW, 96);
+    lv_obj_add_style(card, &st_card_, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_hor(card, 18, 0);
+    lv_obj_set_style_pad_ver(card, 14, 0);
+    char bbuf[112];
+    if (bat.current_ma != 0) {
+        std::snprintf(bbuf, sizeof(bbuf), "Battery · %u%% (%.2f V) · %+d mA%s",
+                      bat.percent, static_cast<double>(bat.millivolts) / 1000.0,
+                      static_cast<int>(bat.current_ma),
+                      bat.charging ? " · Charging" : "");
+    } else {
+        std::snprintf(bbuf, sizeof(bbuf), "Battery · %u%% (%.2f V)%s",
+                      bat.percent, static_cast<double>(bat.millivolts) / 1000.0,
+                      bat.charging ? " · Charging" : "");
+    }
+    lv_obj_align(s_label(card, bbuf, f_md(), sc_ink()), LV_ALIGN_TOP_LEFT, 0, 0);
+    std::string stby_s = (cfg_.standby_timeout_sec == 0)
+                             ? "Never"
+                             : (std::to_string(cfg_.standby_timeout_sec / 60) + " min");
+    std::string poff_s = (cfg_.poweroff_timeout_min == 0)
+                             ? "Never"
+                             : (cfg_.poweroff_timeout_min >= 60
+                                    ? (std::to_string(cfg_.poweroff_timeout_min / 60) + " hr")
+                                    : (std::to_string(cfg_.poweroff_timeout_min) + " min"));
+    std::string pol = std::string(light_mode ? "Light Mode" : "Full Mode") +
+                      " · Sleep " + stby_s + " · Off " + poff_s + " · " +
+                      std::to_string(cfg_.charge_limit_ma) + " mA";
+    lv_obj_align(s_label(card, pol.c_str(), f_xs(), sc_muted()), LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+    // 2-Column Mode Picker: Light Mode (Power Saver) vs Full Mode
+    lv_obj_t* mrow = lv_obj_create(body);
+    lv_obj_set_size(mrow, kContentW, 166);
+    lv_obj_add_style(mrow, &st_flat_, 0);
+    lv_obj_clear_flag(mrow, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(mrow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(mrow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    auto mk_mode_card = [&](const char* icon, const char* title, const char* badge, const char* desc,
+                            bool active, CpuPowerMode mode) {
+        lv_obj_t* mc = lv_button_create(mrow);
+        lv_obj_set_size(mc, (kContentW - 14) / 2, 162);
+        lv_obj_add_style(mc, active ? &st_btn_solid_ : &st_row_, 0);
+        lv_obj_set_style_border_color(mc, sc_ink(), 0);
+        lv_obj_set_style_radius(mc, 12, 0);
+        lv_obj_set_style_pad_all(mc, 16, 0);
+        lv_obj_clear_flag(mc, LV_OBJ_FLAG_SCROLLABLE);
+        lv_color_t fg = active ? sc_paper() : sc_ink();
+        lv_color_t sub_fg = active ? lv_color_hex(0xDCDCDC) : sc_muted();
+
+        if (font_icon_sm_) lv_obj_align(s_icon(mc, icon, font_icon_sm_, fg), LV_ALIGN_TOP_RIGHT, 0, 2);
+        lv_obj_align(s_label(mc, title, f_md(), fg), LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_align(s_label(mc, badge, f_xs(), sub_fg), LV_ALIGN_TOP_LEFT, 0, 32);
+        lv_obj_t* dl = s_label(mc, desc, f_xs(), sub_fg);
+        lv_label_set_long_mode(dl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(dl, (kContentW - 14) / 2 - 34);
+        lv_obj_align(dl, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+        lv_obj_set_user_data(mc, reinterpret_cast<void*>(static_cast<uintptr_t>(mode)));
+        lv_obj_add_event_cb(mc, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            auto m = static_cast<CpuPowerMode>(reinterpret_cast<uintptr_t>(
+                lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+            a->set_power_mode(m);
+            a->show_screen(ScreenId::SettingsDetail, 8, false);
+        }, LV_EVENT_CLICKED, this);
+    };
+
+    mk_mode_card(icons::ICON_LEAF, "Light Mode", "Power Saver · Full Speed",
+                 "Disables Wi-Fi, BT/BLE, Sync & wireless drop. Reading stays full speed.",
+                 light_mode, CpuPowerMode::PowerSaving);
+    mk_mode_card(icons::ICON_ZAP, "Full Mode", "All Features Ready",
+                 "Enables Wi-Fi, Bluetooth/BLE, KOReader Sync & Web Manager.",
+                 !light_mode, CpuPowerMode::Normal);
+
+    make_section_hdr(body, "SLEEP & POWER SCHEDULE", f_xs(), kContentW);
+
+    auto mk_row = [&](const char* title, const char* val, lv_event_cb_t cb) {
+        lv_obj_t* r = lv_button_create(body);
+        lv_obj_set_size(r, kContentW, 56);
+        lv_obj_add_style(r, &st_row_, 0);
+        lv_obj_set_style_border_color(r, sc_ink(), 0);
+        lv_obj_set_style_pad_hor(r, 18, 0);
+        lv_obj_set_style_pad_ver(r, 0, 0);
+        lv_obj_align(s_label(r, title, f_sm(), sc_ink()), LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_align(s_label(r, val, f_sm(), sc_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_event_cb(r, cb, LV_EVENT_CLICKED, this);
+    };
+
+    struct HeroSync {
+        static void apply(AvocadoApp* a, lv_obj_t* any_child) {
+            lv_obj_t* b = lv_obj_get_parent(any_child);
+            lv_obj_t* hero = b ? lv_obj_get_child(b, 0) : nullptr;
+            if (!hero || lv_obj_get_child_count(hero) < 2) return;
+            std::string st = (a->cfg_.standby_timeout_sec == 0)
+                                 ? "Never"
+                                 : (std::to_string(a->cfg_.standby_timeout_sec / 60) + " min");
+            std::string po = (a->cfg_.poweroff_timeout_min == 0)
+                                 ? "Never"
+                                 : (a->cfg_.poweroff_timeout_min >= 60
+                                        ? (std::to_string(a->cfg_.poweroff_timeout_min / 60) + " hr")
+                                        : (std::to_string(a->cfg_.poweroff_timeout_min) + " min"));
+            std::string pl = std::string(a->is_power_saver() ? "Light Mode" : "Full Mode") +
+                             " · Sleep " + st + " · Off " + po + " · " +
+                             std::to_string(a->cfg_.charge_limit_ma) + " mA";
+            lv_label_set_text(lv_obj_get_child(hero, 1), pl.c_str());
+        }
+    };
+    mk_row("Auto-Sleep (Standby)", stby_s.c_str(), [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        static constexpr uint16_t kOpts[] = {120, 300, 600, 900, 1800, 0};
+        uint16_t next = kOpts[0];
+        for (size_t i = 0; i < 6; ++i) {
+            if (a->cfg_.standby_timeout_sec == kOpts[i]) {
+                next = kOpts[(i + 1) % 6];
+                break;
+            }
+        }
+        a->cfg_.standby_timeout_sec = next;
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        std::string s = (next == 0) ? "Never" : (std::to_string(next / 60) + " min");
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) lv_label_set_text(rl, s.c_str());
+        HeroSync::apply(a, row);
+    });
+    mk_row("Auto Power-Off (Deep Sleep)", poff_s.c_str(), [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        static constexpr uint16_t kOpts[] = {30, 60, 120, 240, 0};
+        uint16_t next = kOpts[0];
+        for (size_t i = 0; i < 5; ++i) {
+            if (a->cfg_.poweroff_timeout_min == kOpts[i]) {
+                next = kOpts[(i + 1) % 5];
+                break;
+            }
+        }
+        a->cfg_.poweroff_timeout_min = next;
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        std::string s = (next == 0) ? "Never"
+                                    : (next >= 60 ? (std::to_string(next / 60) + " hr") : (std::to_string(next) + " min"));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) lv_label_set_text(rl, s.c_str());
+        HeroSync::apply(a, row);
+    });
+    std::string fl_to_s = !cfg_.fl_auto_off
+                              ? "OFF"
+                              : (cfg_.fl_timeout_sec == 0
+                                     ? "At Auto-Sleep"
+                                     : (std::to_string(cfg_.fl_timeout_sec / 60) + " min"));
+    mk_row("Frontlight Auto-Off", fl_to_s.c_str(), [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        // Cycle: At Auto-Sleep (0) -> 1m -> 2m -> 3m -> 5m -> 10m -> 15m -> OFF
+        static constexpr int kOpts[] = {0, 60, 120, 180, 300, 600, 900, -1};
+        const bool was_row_visible = (a->cfg_.fl_auto_off && a->cfg_.fl_timeout_sec > 0);
+        int cur = a->cfg_.fl_auto_off ? static_cast<int>(a->cfg_.fl_timeout_sec) : -1;
+        int next = kOpts[0];
+        for (size_t i = 0; i < 8; ++i) {
+            if (cur == kOpts[i]) {
+                next = kOpts[(i + 1) % 8];
+                break;
+            }
+        }
+        if (next < 0) {
+            a->cfg_.fl_auto_off = false;
+        } else {
+            a->cfg_.fl_auto_off = true;
+            a->cfg_.fl_timeout_sec = static_cast<uint16_t>(next);
+        }
+        a->fl_idle_dimmed_ = false;
+        a->save_config();
+        const bool now_row_visible = (a->cfg_.fl_auto_off && a->cfg_.fl_timeout_sec > 0);
+        if (now_row_visible != was_row_visible) {
+            a->show_screen(ScreenId::SettingsDetail, 8, false);
+        } else {
+            lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            std::string s = !a->cfg_.fl_auto_off
+                                ? "OFF"
+                                : (a->cfg_.fl_timeout_sec == 0 ? "At Auto-Sleep"
+                                                               : (std::to_string(a->cfg_.fl_timeout_sec / 60) + " min"));
+            if (lv_obj_t* rl = lv_obj_get_child(row, 1)) lv_label_set_text(rl, s.c_str());
+        }
+    });
+    if (cfg_.fl_auto_off && cfg_.fl_timeout_sec > 0) {
+        mk_row("Light While Reading", cfg_.fl_keep_on_reading ? "Delay to Sleep" : "Use Timer", [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            a->cfg_.fl_keep_on_reading = !a->cfg_.fl_keep_on_reading;
+            a->fl_idle_dimmed_ = false;
+            a->save_config();
+            lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+                lv_label_set_text(rl, a->cfg_.fl_keep_on_reading ? "Delay to Sleep" : "Use Timer");
+            }
+        });
+    }
+    mk_row("Screen Power Saver", "Always ON (hw)", [](lv_event_t*) {});
+    mk_row("Face-Down Auto-Sleep", cfg_.face_down_sleep ? "ON" : "OFF", [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        a->cfg_.face_down_sleep = !a->cfg_.face_down_sleep;
+        a->face_down_since_ms_ = 0;
+        a->sync_accel_power();
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+            lv_label_set_text(rl, a->cfg_.face_down_sleep ? "ON" : "OFF");
+        }
+    });
+    mk_row("Wi-Fi Auto-Off on Sleep", cfg_.wifi_auto_off_sleep ? "ON" : "OFF", [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        a->cfg_.wifi_auto_off_sleep = !a->cfg_.wifi_auto_off_sleep;
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+            lv_label_set_text(rl, a->cfg_.wifi_auto_off_sleep ? "ON" : "OFF");
+        }
+    });
+    mk_row("USB Charge Current Limit", (std::to_string(cfg_.charge_limit_ma) + " mA").c_str(), [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        a->cfg_.charge_limit_ma = (a->cfg_.charge_limit_ma == 1000) ? 500 : 1000;
+        a->hal_.set_charge_limit_ma(a->cfg_.charge_limit_ma);
+        a->save_config();
+        lv_obj_t* row = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        if (lv_obj_t* rl = lv_obj_get_child(row, 1)) {
+            lv_label_set_text(rl, (std::to_string(a->cfg_.charge_limit_ma) + " mA").c_str());
+        }
+        HeroSync::apply(a, row);
+    });
+
+    // Battery Health Card (plain human-readable summary)
+    {
+        auto b = hal_.get_battery();
+        lv_obj_t* hc = lv_obj_create(body);
+        lv_obj_set_size(hc, kContentW, LV_SIZE_CONTENT);
+        lv_obj_add_style(hc, &st_card_, 0);
+        lv_obj_set_style_pad_all(hc, 16, 0);
+        lv_obj_set_flex_flow(hc, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(hc, 6, 0);
+        lv_obj_clear_flag(hc, LV_OBJ_FLAG_SCROLLABLE);
+
+        s_label(hc, "BATTERY HEALTH", f_xs(), sc_muted());
+        char hmain[96];
+        char hsub[128];
+        const unsigned sw_cycles = (bat_sw_cycles_x100_ + 50u) / 100u;
+        if (b.full_mah > 0 && b.design_mah > 0) {
+            const uint8_t soh = b.soh_pct;
+            const char* cond = (soh >= 90) ? "Excellent"
+                             : (soh >= 80) ? "Good"
+                             : (soh >= 70) ? "Fair" : "Low";
+            const unsigned cycles = (b.cycle_count > 0) ? b.cycle_count : sw_cycles;
+            std::snprintf(hmain, sizeof(hmain), "Condition: %s (%u%%)", cond, static_cast<unsigned>(soh));
+            std::snprintf(hsub, sizeof(hsub), "Charge cycles: %u  ·  Capacity: %u of %u mAh",
+                          cycles, b.full_mah, b.design_mah);
+        } else {
+            std::snprintf(hmain, sizeof(hmain), "Battery: %u%%  ·  Healthy", static_cast<unsigned>(b.percent));
+            std::snprintf(hsub, sizeof(hsub), "Recorded charge cycles: %u", sw_cycles);
+        }
+        lv_obj_t* hl = s_label(hc, hmain, f_sm(), sc_ink());
+        lv_label_set_long_mode(hl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(hl, kContentW - 36);
+        lv_obj_t* hs = s_label(hc, hsub, f_xs(), sc_muted());
+        lv_label_set_long_mode(hs, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(hs, kContentW - 36);
+    }
+
+    // Bottom Actions: Lock Screen Style + Enter Sleep Now
+    lv_obj_t* brow = lv_obj_create(body);
+    lv_obj_set_size(brow, kContentW, 56);
+    lv_obj_add_style(brow, &st_flat_, 0);
+    lv_obj_clear_flag(brow, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(brow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* lsb = lv_button_create(brow);
+    lv_obj_set_size(lsb, (kContentW - 14) / 2, 54);
+    lv_obj_add_style(lsb, &st_btn_, 0);
+    lv_obj_set_style_pad_ver(lsb, 0, 0);
+    lv_obj_center(s_label(lsb, "Lock Screen Style", f_sm(), sc_ink()));
+    lv_obj_add_event_cb(lsb, [](lv_event_t* e) {
+        static_cast<AvocadoApp*>(lv_event_get_user_data(e))->open_lockscreen_settings();
+    }, LV_EVENT_CLICKED, this);
+
+    lv_obj_t* slp = lv_button_create(brow);
+    lv_obj_set_size(slp, (kContentW - 14) / 2, 54);
+    lv_obj_add_style(slp, &st_btn_solid_, 0);
+    lv_obj_set_style_pad_ver(slp, 0, 0);
+    lv_obj_center(s_label(slp, "Sleep Now", f_sm(), sc_paper()));
+    lv_obj_add_event_cb(slp, [](lv_event_t* e) {
+        static_cast<AvocadoApp*>(lv_event_get_user_data(e))->execute_key_action(KeyAction::SleepWake);
+    }, LV_EVENT_CLICKED, this);
+}
+
+void AvocadoApp::render_about_settings() {
+    auto ota = hal_.get_ota_info();
+    std::string ver_tag = "v" + ota.running_version;
+    build_title_bar(root_, "System & About", ver_tag.c_str());
+
+    lv_obj_t* body = lv_obj_create(root_);
+    lv_obj_set_size(body, kContentW, kDisplayHeight - kBodyTop - 20);
+    lv_obj_align(body, LV_ALIGN_TOP_MID, 0, kBodyTop);
+    lv_obj_add_style(body, &st_flat_, 0);
+    lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(body, 14, 0);
+
+    lv_obj_t* card = lv_obj_create(body);
+    lv_obj_set_size(card, kContentW, LV_SIZE_CONTENT);
+    lv_obj_add_style(card, &st_card_, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(card, 20, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(card, 8, 0);
+
+    s_label(card, ("Avocado OS v" + ota.running_version).c_str(), f_lg(), sc_ink());
+    s_label(card, "Metalio E-Ink 4 Plus · 4.7\" E-Ink 684x1216 (297 PPI)", f_xs(), sc_muted());
+    s_label(card, "Power: Auto-Cut Display · Smart Battery Monitor · Real-Time Clock", f_xs(), sc_muted());
+    s_label(card, "Motion: Tilt Page-Turn Sensor · Scripts: English, Bangla, Arabic", f_xs(), sc_muted());
+    s_label(card, ("SD Root: " + hal_.sd_root()).c_str(), f_xs(), sc_muted());
+    if (!cfg_.formatted_owner_line().empty()) {
+        s_label(card, ("Owner: " + cfg_.formatted_owner_line()).c_str(), f_xs(), sc_ink());
+    }
+    if (dict_.is_open()) {
+        s_label(card, ("Dictionary: " + dict_.name() + " (" + std::to_string(dict_.word_count()) + " words)").c_str(),
+                f_xs(), sc_muted());
+    }
+
+    // Passive debug log location note (zero-overhead SD files for offline / AI debugging)
+    std::string log_note = diag_.has_crash_report()
+                               ? "Crash report saved: /settings/crash_report.txt"
+                               : "Debug logs: /settings/avocado.log & crash_report.txt";
+    s_label(card, log_note.c_str(), f_xs(), diag_.has_crash_report() ? sc_ink() : sc_muted());
+
+    // Firmware Update (OTA) Card
+    lv_obj_t* ocard = lv_obj_create(body);
+    lv_obj_set_size(ocard, kContentW, LV_SIZE_CONTENT);
+    lv_obj_add_style(ocard, &st_row_, 0);
+    lv_obj_set_style_border_color(ocard, sc_ink(), 0);
+    lv_obj_set_style_radius(ocard, 14, 0);
+    lv_obj_set_style_pad_all(ocard, 18, 0);
+    lv_obj_clear_flag(ocard, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(ocard, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(ocard, 10, 0);
+
+    s_label(ocard, "FIRMWARE UPDATE (WEB OTA)", f_xs(), sc_muted());
+    std::string slot_info = "Active slot: " + ota.running_partition + "  ·  Dual " +
+                            std::to_string(ota.max_ota_bytes / (1024u * 1024u)) +
+                            " MB OTA with auto-rollback";
+    s_label(ocard, slot_info.c_str(), f_sm(), sc_ink());
+
+    lv_obj_t* obtn = lv_button_create(ocard);
+    lv_obj_set_size(obtn, kContentW - 40, 50);
+    lv_obj_add_style(obtn, &st_btn_solid_, 0);
+    lv_obj_set_style_pad_ver(obtn, 0, 0);
+    lv_obj_center(s_label(obtn, is_power_saver() ? "Switch to Full Mode for Web OTA" : "Push Update via Web App",
+                          f_sm(), sc_paper()));
+    lv_obj_add_event_cb(obtn, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->is_power_saver()) {
+            a->set_power_mode(CpuPowerMode::Normal);
+        }
+        a->open_transfer_mode(2);  // Opens Same-Wi-Fi Phone Web Manager (Settings -> Firmware Update)
+    }, LV_EVENT_CLICKED, this);
+
+    lv_obj_t* gbtn = lv_button_create(ocard);
+    lv_obj_set_size(gbtn, kContentW - 40, 50);
+    lv_obj_add_style(gbtn, &st_btn_, 0);
+    lv_obj_set_style_pad_ver(gbtn, 0, 0);
+    const char* glbl = ota_github_bin_url_.empty()
+                           ? "Check GitHub Wi-Fi Update"
+                           : ("Install " + ota_github_tag_ + " via Wi-Fi").c_str();
+    lv_obj_center(s_label(gbtn, glbl, f_sm(), sc_ink()));
+    lv_obj_add_event_cb(gbtn, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->is_power_saver()) a->set_power_mode(CpuPowerMode::Normal);
+        if (!a->hal_.wifi_enabled()) a->hal_.set_wifi_enabled(true);
+        if (a->ota_github_bin_url_.empty()) {
+            auto r = a->hal_.http_request(
+                "GET", "https://api.github.com/repos/fiamanillah/avocado-os/releases/latest",
+                {{"User-Agent: AvocadoOS"}, {"Accept: application/vnd.github+json"}}, "");
+            if (r.status_code >= 200 && r.status_code < 300) {
+                std::string tag;
+                json_extract_str(r.body, "tag_name", tag);
+                std::string dl_url;
+                size_t p = r.body.find("avocado-app-");
+                if (p != std::string::npos) {
+                    size_t u = r.body.rfind("\"browser_download_url\"", p);
+                    if (u != std::string::npos) json_extract_str(r.body.substr(u, 512), "browser_download_url", dl_url);
+                }
+                if (!tag.empty() && !dl_url.empty()) {
+                    a->ota_github_tag_ = tag;
+                    a->ota_github_bin_url_ = dl_url;
+                    a->ota_github_status_ = "Found " + tag + " — tap again to download & flash.";
+                } else {
+                    a->ota_github_status_ = "No OTA .bin asset in latest release.";
+                }
+            } else {
+                a->ota_github_status_ = "GitHub check failed (" + std::to_string(r.status_code) + ").";
+            }
+            a->show_screen(ScreenId::SettingsDetail, 9, false);
+        } else {
+            const std::string tmp_bin = a->paths_.cache_dir() + "/github_ota.bin";
+            std::string err;
+            if (a->hal_.http_download_file(a->ota_github_bin_url_, {{"User-Agent: AvocadoOS"}}, tmp_bin, &err) &&
+                a->hal_.ota_apply_file(tmp_bin, &err)) {
+                a->ota_github_status_ = "OTA staged! Rebooting…";
+                a->hal_.reboot();
+            } else {
+                a->ota_github_status_ = "OTA failed: " + (err.empty() ? "download/verify error" : err);
+                a->ota_github_bin_url_.clear();
+                a->show_screen(ScreenId::SettingsDetail, 9, false);
+            }
+        }
+    }, LV_EVENT_CLICKED, this);
+
+    if (!ota_github_status_.empty()) {
+        s_label(ocard, ota_github_status_.c_str(), f_xs(), sc_muted());
+    }
+}
+
+
+}  // namespace avocado

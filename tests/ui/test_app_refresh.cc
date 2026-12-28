@@ -1,0 +1,534 @@
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "lvgl.h"
+#include "avocado/core/avocado_config.h"
+#include "avocado/ui/avocado_app.h"
+#include "tests/test_common.h"
+
+namespace {
+
+class CountingHal final : public avocado::test::StubHal {
+public:
+    explicit CountingHal(std::string root) : sd_root_(std::move(root)) {}
+
+    std::string sd_root() const override { return sd_root_; }
+
+    void request_full_refresh() override { ++full_refresh_calls; }
+
+    void request_screen_change(bool full_gc, int direction, bool effect) override {
+        ++screen_change_calls;
+        last_screen_full_gc = full_gc;
+        last_screen_dir = direction;
+        last_screen_wave = effect;
+    }
+
+    void request_ui_page_turn(int direction, bool effect) override {
+        ++ui_page_turn_calls;
+        last_ui_turn_dir = direction;
+        last_ui_turn_wave = effect;
+    }
+
+    void request_page_turn(int direction, bool wipe_effect) override {
+        ++page_turn_calls;
+        last_page_turn_dir = direction;
+        last_page_turn_wipe = wipe_effect;
+    }
+
+    void set_full_refresh_interval(uint8_t n) override {
+        ++set_interval_calls;
+        last_full_refresh_interval = n;
+    }
+
+    void set_reader_aa_mode(bool on) override {
+        ++set_reader_aa_calls;
+        last_reader_aa = on;
+    }
+
+    avocado::BatteryState get_battery() const override {
+        ++battery_poll_calls;
+        return bat_state;
+    }
+
+    void trigger_haptic(uint16_t ms) override {
+        haptic_ms.push_back(ms);
+    }
+
+    void set_face_down_sleep(bool on) override { face_down_enabled = on; }
+    bool poll_face_down() override { return face_down_enabled && sim_face_down; }
+    bool epd_busy() const override { return sim_epd_busy; }
+    void set_touch_locked(bool locked) override { sim_touch_locked = locked; }
+    bool touch_locked() const override { return sim_touch_locked; }
+
+    bool set_usb_msc_enabled(bool on) override {
+        ++usb_msc_calls;
+        usb_state = on ? avocado::UsbMscState::ConnectedHost : avocado::UsbMscState::Off;
+        return true;
+    }
+    avocado::UsbMscState usb_msc_state() const override { return usb_state; }
+
+    void reset_counters() {
+        full_refresh_calls = 0;
+        screen_change_calls = 0;
+        ui_page_turn_calls = 0;
+        page_turn_calls = 0;
+        last_screen_dir = 0;
+        last_ui_turn_dir = 0;
+        last_page_turn_dir = 0;
+        haptic_ms.clear();
+    }
+
+    int full_refresh_calls = 0;
+    int screen_change_calls = 0;
+    bool last_screen_full_gc = false;
+    int last_screen_dir = 0;
+    bool last_screen_wave = false;
+    int ui_page_turn_calls = 0;
+    int last_ui_turn_dir = 0;
+    bool last_ui_turn_wave = false;
+    int page_turn_calls = 0;
+    int last_page_turn_dir = 0;
+    bool last_page_turn_wipe = false;
+    int set_interval_calls = 0;
+    uint8_t last_full_refresh_interval = 255;
+    int set_reader_aa_calls = 0;
+    bool last_reader_aa = true;
+    mutable int battery_poll_calls = 0;
+    avocado::BatteryState bat_state{};
+    std::vector<uint16_t> haptic_ms;
+    bool face_down_enabled = false;
+    bool sim_face_down = false;
+    bool sim_epd_busy = false;
+    bool sim_touch_locked = false;
+    int usb_msc_calls = 0;
+    avocado::UsbMscState usb_state = avocado::UsbMscState::Off;
+
+private:
+    std::string sd_root_;
+};
+
+void reset_lvgl_layers() {
+    if (lv_obj_t* scr = lv_screen_active()) lv_obj_clean(scr);
+    if (lv_obj_t* top = lv_layer_top()) lv_obj_clean(top);
+}
+
+std::string make_sample_txt_book(avocado::test::TempDir& tmp, const std::string& rel) {
+    std::string body;
+    body.reserve(220000);
+    for (int i = 0; i < 1200; ++i) {
+        body += "Paragraph " + std::to_string(i + 1) +
+                ": The quick brown fox jumps over the lazy dog across crisp monochrome paper. "
+                "Every page turn stays sharp and fast when grayscale chrome does not sneak in.\n\n";
+    }
+    tmp.write_file(rel, body);
+    return (tmp.path() / rel).string();
+}
+
+}  // namespace
+
+static void test_aa_defaults_and_scope_sync() {
+    avocado::DeviceConfig fresh;
+    TEST_CHECK(fresh.aa_scope == 1);
+    TEST_CHECK(fresh.anti_aliasing == false);
+
+    // Legacy contradictory config (aa_scope=0, anti_aliasing=false) normalizes on init to (1, false).
+    avocado::test::TempDir tmp("avocado_test_aa");
+    tmp.write_file("metalio/e-ink/settings/sys_config.json",
+                   "{\n  \"version\": 2,\n  \"aa_scope\": 0,\n  \"anti_aliasing\": false\n}\n");
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    TEST_CHECK(app.config().aa_scope == 1);
+    TEST_CHECK(app.config().anti_aliasing == false);
+    TEST_CHECK(app.ui_aa_enabled() == true);
+    TEST_CHECK(app.reader_aa_enabled() == false);
+    TEST_CHECK(hal.last_reader_aa == false);
+
+    // Turning Reader AA On from Home (1) -> Everywhere (0).
+    app.set_reader_aa(true);
+    TEST_CHECK(app.config().aa_scope == 0);
+    TEST_CHECK(app.config().anti_aliasing == true);
+    TEST_CHECK(app.ui_aa_enabled() == true);
+    TEST_CHECK(app.reader_aa_enabled() == true);
+    TEST_CHECK(hal.last_reader_aa == true);
+
+    // Setting global scope Off (3) disables both; turning Reader AA On -> Reader-only (2).
+    app.set_aa_scope(3);
+    TEST_CHECK(app.config().aa_scope == 3);
+    TEST_CHECK(app.config().anti_aliasing == false);
+    TEST_CHECK(app.ui_aa_enabled() == false);
+    TEST_CHECK(app.reader_aa_enabled() == false);
+    TEST_CHECK(hal.last_reader_aa == false);
+
+    app.set_reader_aa(true);
+    TEST_CHECK(app.config().aa_scope == 2);
+    TEST_CHECK(app.config().anti_aliasing == true);
+    TEST_CHECK(app.ui_aa_enabled() == false);
+    TEST_CHECK(app.reader_aa_enabled() == true);
+    TEST_CHECK(hal.last_reader_aa == true);
+
+    app.set_reader_aa(false);
+    TEST_CHECK(app.config().aa_scope == 3);
+    TEST_CHECK(app.config().anti_aliasing == false);
+    TEST_CHECK(app.reader_aa_enabled() == false);
+}
+
+static void test_cached_library_open_and_nav_direction() {
+    avocado::test::TempDir tmp("avocado_test_lib_nav");
+    make_sample_txt_book(tmp, "books/Sample.txt");
+
+    reset_lvgl_layers();
+    {
+        CountingHal hal(tmp.str());
+        avocado::AvocadoApp app(hal);
+        app.init();
+        app.tick(100);
+        app.tick(2500);  // Exit boot -> Home
+        TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+        hal.reset_counters();
+        app.request_open_library();
+        // Cached Library opens directly without ScreenId::Loading or double refresh, with global wave enabled by default.
+        TEST_CHECK(app.current_screen() == avocado::ScreenId::Library);
+        TEST_CHECK(hal.screen_change_calls == 1);
+        TEST_CHECK(hal.last_screen_dir == +1);
+        TEST_CHECK(hal.last_screen_wave == true);
+        TEST_CHECK(hal.full_refresh_calls == 0);
+
+        // Navigating back passes -1 direction to request_screen_change.
+        hal.reset_counters();
+        app.go_back();
+        TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+        TEST_CHECK(hal.screen_change_calls == 1);
+        TEST_CHECK(hal.last_screen_dir == -1);
+        TEST_CHECK(hal.last_screen_wave == true);
+    }
+
+    // Separate global & reader wave toggles load from config and gate HAL flags independently.
+    tmp.write_file("metalio/e-ink/settings/sys_config.json",
+                   "{\n  \"version\": 3,\n  \"ui_wave_anim\": false,\n  \"reader_wave_anim\": false\n}\n");
+    reset_lvgl_layers();
+    {
+        CountingHal hal_off(tmp.str());
+        avocado::AvocadoApp app_off(hal_off);
+        app_off.init();
+        app_off.tick(100);
+        app_off.tick(2500);
+        hal_off.reset_counters();
+        app_off.request_open_library();
+        TEST_CHECK(hal_off.screen_change_calls == 1 && !hal_off.last_screen_wave);
+        TEST_CHECK(app_off.open_book_path((tmp.path() / "books/Sample.txt").string(), false));
+        hal_off.reset_counters();
+        app_off.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+        TEST_CHECK(hal_off.page_turn_calls == 1 && !hal_off.last_page_turn_wipe);
+    }
+}
+
+static void test_modal_switches_and_toc_bounds() {
+    avocado::test::TempDir tmp("avocado_test_modals");
+    std::string book_path = make_sample_txt_book(tmp, "books/ModalBook.txt");
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    // Library filter sheet replacement should NOT fire full refresh; dismiss SHOULD fire exactly 1.
+    app.request_open_library();
+    hal.reset_counters();
+    app.open_library_sheet();
+    app.open_library_sheet();  // Replace sheet in place
+    TEST_CHECK(hal.full_refresh_calls == 0);
+    app.close_library_sheet();
+    TEST_CHECK(hal.full_refresh_calls == 1);
+
+    // Open book -> Reader modal switches must NOT fire full refresh; dismissing fires exactly 1.
+    TEST_CHECK(app.open_book_path(book_path, false));
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    hal.reset_counters();
+    app.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+    TEST_CHECK(hal.page_turn_calls == 1 && hal.last_page_turn_wipe == true);
+
+    hal.reset_counters();
+    app.open_reader_controls();
+    app.open_reader_display(0);
+    app.open_reader_display(2);
+    app.open_reader_status_lines();
+    app.open_reader_toc();
+    TEST_CHECK(hal.full_refresh_calls == 0);
+
+    // Pressing NextPage on a 1-page TOC must be a complete no-op (no redraw / flash / turn).
+    app.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+    TEST_CHECK(hal.full_refresh_calls == 0);
+    TEST_CHECK(hal.ui_page_turn_calls == 0);
+
+    // Dismissing TOC back to bare Reader fires exactly 1 clean full refresh.
+    app.go_back();
+    TEST_CHECK(hal.full_refresh_calls == 1);
+
+    // Opening Quickbar then switching screens must NOT fire extra close_quickbar full refresh.
+    hal.reset_counters();
+    app.toggle_quickbar();
+    TEST_CHECK(app.quickbar_open());
+    app.open_settings();
+    TEST_CHECK(!app.quickbar_open());
+    TEST_CHECK(hal.full_refresh_calls == 0);
+    TEST_CHECK(hal.screen_change_calls == 1);
+}
+
+static void test_interval_zero_and_reader_battery_poll() {
+    avocado::test::TempDir tmp("avocado_test_interval");
+    std::string book_path = make_sample_txt_book(tmp, "books/LongBook.txt");
+    tmp.write_file("metalio/e-ink/settings/sys_config.json",
+                   "{\n  \"version\": 2,\n  \"full_refresh_interval\": 0\n}\n");
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    TEST_CHECK(hal.last_full_refresh_interval == 0);
+    TEST_CHECK(app.open_book_path(book_path, false));
+    // Finish incremental chapter pagination so 12 turns stay well below the 95% finish prompt.
+    for (uint32_t t = 100; t <= 2000; t += 50) app.tick(t);
+
+    hal.reset_counters();
+    for (int i = 0; i < 12; ++i) {
+        app.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+    }
+    TEST_CHECK(hal.page_turn_calls == 12);
+    TEST_CHECK(hal.full_refresh_calls == 0);
+
+    // Verify 60s battery polling runs while reading on ScreenId::Reader.
+    const int polls_before = hal.battery_poll_calls;
+    hal.bat_state.percent = 71;
+    app.tick(65000);
+    TEST_CHECK(hal.battery_poll_calls > polls_before);
+}
+
+static void test_companion_settings_thread_safety() {
+    avocado::test::TempDir tmp("avocado_test_companion_ts");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ok_count{0};
+    std::atomic<bool> bad_resp{false};
+
+    std::thread reader([&]() {
+        for (int i = 0; i < 200 && !stop.load(std::memory_order_relaxed); ++i) {
+            int code = 0;
+            std::string ctype, body;
+            const bool handled = app.companion_api_request("GET", "/api/settings", "", code, ctype, body);
+            if (!handled || code != 200 || body.find("\"selected_wallpaper\":") == std::string::npos ||
+                body.find("\"ui_font\":") == std::string::npos) {
+                bad_resp.store(true, std::memory_order_relaxed);
+                break;
+            }
+            ok_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    for (int i = 0; i < 200; ++i) {
+        app.select_wallpaper("wallpaper_long_name_" + std::to_string(i) + "_padding_reallocation.jpg", 1);
+        app.set_aa_scope(static_cast<uint8_t>(i & 3));
+    }
+    reader.join();
+    stop.store(true, std::memory_order_relaxed);
+
+    TEST_CHECK(!bad_resp.load());
+    TEST_CHECK(ok_count.load() == 200);
+}
+
+static void test_separate_button_and_touch_haptics() {
+    avocado::test::TempDir tmp("avocado_test_haptics");
+    reset_lvgl_layers();
+    lv_indev_t* ptr = lv_indev_create();
+    lv_indev_set_type(ptr, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(ptr, [](lv_indev_t*, lv_indev_data_t* d) {
+        d->state = LV_INDEV_STATE_RELEASED;
+    });
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    hal.reset_counters();
+    // 1. Both ON at Medium strength: Touch Tap uses smooth lighter pulse (35ms), Button uses 50ms.
+    app.trigger_haptic_for_test(0 /*Tap*/, 1 /*Touch*/);
+    app.trigger_haptic_for_test(1 /*PageTurn*/, 0 /*Button*/);
+    TEST_CHECK(hal.haptic_ms.size() == 2);
+    TEST_CHECK(hal.haptic_ms[0] == 35);
+    TEST_CHECK(hal.haptic_ms[1] == 50);
+
+    // 2. Touch OFF, Button ON: Screen Tap suppressed, Button still fires.
+    hal.reset_counters();
+    app.set_haptics_config(true, false, 2);
+    app.trigger_haptic_for_test(0 /*Tap*/, 1 /*Touch*/);
+    app.trigger_haptic_for_test(1 /*PageTurn*/, 0 /*Button*/);
+    TEST_CHECK(hal.haptic_ms.size() == 1 && hal.haptic_ms[0] == 50);
+
+    // 3. Button OFF, Touch ON + real LVGL button LV_EVENT_PRESSED via lv_indev_send_event (lv_event_get_param check).
+    app.tick(2600);
+    hal.reset_counters();
+    app.set_haptics_config(false, true, 2);
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Short);
+    TEST_CHECK(hal.haptic_ms.empty());
+
+    // Tapping empty root background must NOT buzz; tapping clickable button MUST buzz immediately.
+    lv_indev_send_event(ptr, LV_EVENT_PRESSED, lv_screen_active());
+    app.flush_pending_haptic();
+    TEST_CHECK(hal.haptic_ms.empty());
+
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_size(btn, 120, 48);
+    lv_indev_send_event(ptr, LV_EVENT_PRESSED, btn);
+    app.flush_pending_haptic();
+    TEST_CHECK(hal.haptic_ms.size() == 1 && hal.haptic_ms[0] == 35);
+    lv_indev_delete(ptr);
+}
+
+static void test_reader_exit_requests_clean_gc() {
+    avocado::test::TempDir tmp("avocado_test_reader_exit_gc");
+    const std::string book_path = make_sample_txt_book(tmp, "books/Sample.txt");
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    // Home -> Library uses fast/wave transition (full_gc == false).
+    hal.reset_counters();
+    app.request_open_library();
+    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc);
+
+    // Opening Reader uses fast/wave transition, whereas holding BezelHome to exit Reader requests clean GC16.
+    hal.reset_counters();
+    TEST_CHECK(app.open_book_path(book_path, false));
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc);
+
+    hal.reset_counters();
+    app.on_key(avocado::HardwareKey::BezelHome, avocado::KeyPressType::Long);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+    TEST_CHECK(hal.screen_change_calls == 1);
+    TEST_CHECK(hal.last_screen_full_gc == true);
+}
+
+static void test_face_down_auto_sleep_and_usb_eject_loading() {
+    avocado::test::TempDir tmp("avocado_test_facedown_usb");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+    TEST_CHECK(hal.face_down_enabled == true);
+
+    // Brief face-down (<1.2s) or while EPD is busy must NOT trigger sleep
+    hal.sim_face_down = true;
+    hal.sim_epd_busy = true;
+    app.tick(3000);
+    app.tick(4500);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    hal.sim_epd_busy = false;
+    app.tick(5000);  // starts face_down_since_ms_ = 5000
+    app.tick(5800);  // +800ms < 1200ms
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    // Sustained >=1200ms triggers Sleep and powers down face-down tracking
+    app.tick(6250);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
+    TEST_CHECK(hal.face_down_enabled == false);
+
+    // Waking up resets debounce so it does not immediately re-sleep
+    app.tick(6700);
+    hal.sim_face_down = false;
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+    TEST_CHECK(hal.face_down_enabled == true);
+
+    // USB Drive Mode eject shows Loading screen immediately, then ejects on tick()
+    TEST_CHECK(app.enable_usb_msc(true));
+    TEST_CHECK(hal.usb_state == avocado::UsbMscState::ConnectedHost);
+    app.eject_usb_msc_async(avocado::ScreenId::Transfer);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Loading);
+    TEST_CHECK(hal.usb_state == avocado::UsbMscState::ConnectedHost);
+    app.tick(6800);
+    app.tick(6860);
+    TEST_CHECK(hal.usb_state == avocado::UsbMscState::Off);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Transfer);
+}
+
+static void test_touch_lock_and_plugin_manager() {
+    avocado::test::TempDir tmp("avocado_test_tlock_plugins");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    // Long Boot toggles Touch Lock ON, Sleep wake clears it
+    TEST_CHECK(!hal.touch_locked());
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Long);
+    TEST_CHECK(hal.touch_locked());
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    app.tick(3000);
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(!hal.touch_locked());
+
+    // PluginManager install, path-traversal rejection, list, catalog parse, remove
+    const std::string apps_dir = tmp.str() + "/apps";
+    std::string fake_elf(128, '\0');
+    fake_elf[0] = '\x7f'; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
+    const std::string manifest = R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf"})";
+    TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "../bad", manifest, fake_elf));
+    TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "calculator", manifest, "not-elf"));
+    TEST_CHECK(avocado::PluginManager::install_files(apps_dir, "calculator", manifest, fake_elf));
+    auto list = avocado::PluginManager::list_installed(apps_dir);
+    TEST_CHECK(list.size() == 1 && list[0].id == "calculator" && list[0].name == "Calculator");
+    auto cat = avocado::PluginManager::parse_catalog_json(R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","elf_url":"https://example.com/app.elf"}]})");
+    TEST_CHECK(cat.size() == 1 && cat[0].id == "calculator");
+    TEST_CHECK(avocado::PluginManager::remove_plugin(apps_dir, "calculator"));
+    TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
+}
+
+int main() {
+    lv_init();
+    lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
+    static std::vector<uint8_t> draw_buf(avocado::kDisplayWidth * 64 * 4, 0);
+    lv_display_set_buffers(disp, draw_buf.data(), nullptr, draw_buf.size(), LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(disp, [](lv_display_t* d, const lv_area_t*, uint8_t*) {
+        lv_display_flush_ready(d);
+    });
+
+    TEST_CASE("aa_defaults_and_scope_sync", test_aa_defaults_and_scope_sync);
+    TEST_CASE("cached_library_open_and_nav_direction", test_cached_library_open_and_nav_direction);
+    TEST_CASE("modal_switches_and_toc_bounds", test_modal_switches_and_toc_bounds);
+    TEST_CASE("interval_zero_and_reader_battery_poll", test_interval_zero_and_reader_battery_poll);
+    TEST_CASE("companion_settings_thread_safety", test_companion_settings_thread_safety);
+    TEST_CASE("separate_button_and_touch_haptics", test_separate_button_and_touch_haptics);
+    TEST_CASE("reader_exit_requests_clean_gc", test_reader_exit_requests_clean_gc);
+    TEST_CASE("face_down_auto_sleep_and_usb_eject_loading", test_face_down_auto_sleep_and_usb_eject_loading);
+    TEST_CASE("touch_lock_and_plugin_manager", test_touch_lock_and_plugin_manager);
+
+    reset_lvgl_layers();
+    lv_deinit();
+    return avocado::test::finish("test_app_refresh");
+}

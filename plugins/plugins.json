@@ -1,0 +1,12 @@
+{
+  "plugins": [
+    {
+      "id": "calculator",
+      "name": "Calculator",
+      "version": "1.0.0",
+      "description": "12-digit sequential calculator",
+      "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-app.elf",
+      "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-manifest.json"
+    }
+  ]
+}

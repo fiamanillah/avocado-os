@@ -1,0 +1,416 @@
+#include "hal/esp_hal_internal.h"
+
+namespace avocado {
+
+using namespace esp_hal_internal;
+
+// ============================================================================
+// Portable HTTPS Client & Real-Time Streaming Download (Google Drive / KoSync)
+// ============================================================================
+
+namespace {
+
+void apply_http_headers(esp_http_client_handle_t client, const std::vector<std::string>& headers) {
+    for (const auto& h : headers) {
+        auto col = h.find(':');
+        if (col == std::string::npos) continue;
+        std::string k = h.substr(0, col);
+        size_t vs = col + 1;
+        while (vs < h.size() && h[vs] == ' ') ++vs;
+        esp_http_client_set_header(client, k.c_str(), h.substr(vs).c_str());
+    }
+}
+
+std::string url_origin_host(const std::string& url) {
+    auto scheme = url.find("://");
+    size_t start = (scheme == std::string::npos) ? 0 : scheme + 3;
+    size_t end = url.find_first_of(":/?#", start);
+    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return host;
+}
+
+}  // namespace
+
+HttpResponse EspHal::http_request(const std::string& method, const std::string& url,
+                                  const std::vector<std::string>& headers,
+                                  const std::string& body) {
+    HttpResponse out;
+    PowerNeedHold net_hold(PowerNeed::OtaDownload);
+
+    esp_http_client_config_t cfg{};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = 20000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = 4096;
+    cfg.buffer_size_tx = 2048;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        out.error = "http init failed";
+        return out;
+    }
+    if (method == "POST") esp_http_client_set_method(client, HTTP_METHOD_POST);
+    else if (method == "PUT") esp_http_client_set_method(client, HTTP_METHOD_PUT);
+    else esp_http_client_set_method(client, HTTP_METHOD_GET);
+
+    apply_http_headers(client, headers);
+
+    esp_err_t err = esp_http_client_open(client, static_cast<int>(body.size()));
+    if (err != ESP_OK) {
+        out.error = esp_err_to_name(err);
+        esp_http_client_cleanup(client);
+        return out;
+    }
+    if (!body.empty()) {
+        int wr = esp_http_client_write(client, body.data(), static_cast<int>(body.size()));
+        if (wr < 0) {
+            out.error = "http write failed";
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return out;
+        }
+    }
+    int64_t content_len = esp_http_client_fetch_headers(client);
+    out.status_code = esp_http_client_get_status_code(client);
+
+    std::vector<char> buf(4096);
+    constexpr size_t kMaxRespBytes = 512 * 1024;
+    if (content_len > static_cast<int64_t>(kMaxRespBytes)) {
+        out.error = "Response exceeded 512 KB limit";
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return out;
+    }
+    while (out.body.size() < kMaxRespBytes) {
+        int n = esp_http_client_read(client, buf.data(), static_cast<int>(buf.size()));
+        if (n < 0) {
+            out.error = "http read failed";
+            break;
+        }
+        if (n == 0) break;
+        out.body.append(buf.data(), static_cast<size_t>(n));
+    }
+    if (out.error.empty() && out.body.size() >= kMaxRespBytes &&
+        !esp_http_client_is_complete_data_received(client)) {
+        out.error = "Response truncated at 512 KB limit";
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return out;
+}
+
+bool EspHal::http_download_file(const std::string& url,
+                                const std::vector<std::string>& headers,
+                                const std::string& dest_path,
+                                std::string* err_out,
+                                TransferProgressCb progress_cb,
+                                const std::atomic<bool>* cancel_flag) {
+    PowerNeedHold net_hold(PowerNeed::OtaDownload);
+    FILE* fp = std::fopen(dest_path.c_str(), "wb");
+    if (!fp) {
+        if (err_out) *err_out = "Cannot open SD destination";
+        return false;
+    }
+
+    esp_http_client_config_t cfg{};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = 30000;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = kHttpDownloadChunkBytes;
+    cfg.disable_auto_redirect = true;
+    cfg.max_redirection_count = 0;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        std::fclose(fp);
+        if (err_out) *err_out = "HTTP client init failed";
+        return false;
+    }
+    apply_http_headers(client, headers);
+    const std::string orig_host = url_origin_host(url);
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        if (err_out) *err_out = esp_err_to_name(err);
+        esp_http_client_cleanup(client);
+        std::fclose(fp);
+        std::remove(dest_path.c_str());
+        return false;
+    }
+
+    int64_t content_len = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    // Handle HTTP 301/302/303/307/308 redirects explicitly and drop Authorization on cross-host hops
+    int redirs = 0;
+    while ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && redirs < 5) {
+        ++redirs;
+        esp_err_t rerr = esp_http_client_set_redirection(client);
+        if (rerr != ESP_OK) {
+            if (err_out) *err_out = esp_err_to_name(rerr);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            std::fclose(fp);
+            std::remove(dest_path.c_str());
+            return false;
+        }
+        char url_buf[2048]{};
+        if (esp_http_client_get_url(client, url_buf, sizeof(url_buf)) != ESP_OK ||
+            url_origin_host(url_buf) != orig_host) {
+            esp_http_client_delete_header(client, "Authorization");
+        }
+        esp_http_client_close(client);
+        rerr = esp_http_client_open(client, 0);
+        if (rerr != ESP_OK) {
+            if (err_out) *err_out = esp_err_to_name(rerr);
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            std::fclose(fp);
+            std::remove(dest_path.c_str());
+            return false;
+        }
+        content_len = esp_http_client_fetch_headers(client);
+        status = esp_http_client_get_status_code(client);
+    }
+
+    if (status < 200 || status >= 300) {
+        if (err_out) *err_out = "HTTP " + std::to_string(status);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        std::fclose(fp);
+        std::remove(dest_path.c_str());
+        return false;
+    }
+
+    std::vector<uint8_t> buf(kHttpDownloadChunkBytes);
+    uint64_t total_u = content_len > 0 ? static_cast<uint64_t>(content_len) : 0;
+    uint64_t dl = 0;
+    uint64_t last_cb_dl = 0;
+    bool ok = true;
+
+    while (true) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            if (err_out) *err_out = "Cancelled";
+            ok = false;
+            break;
+        }
+        int n = esp_http_client_read(client, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()));
+        if (n < 0) {
+            if (err_out) *err_out = "Network read error";
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            if (!esp_http_client_is_complete_data_received(client) ||
+                (total_u > 0 && dl < total_u)) {
+                if (err_out) *err_out = "Incomplete download";
+                ok = false;
+            }
+            break;
+        }
+        if (std::fwrite(buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+            if (err_out) *err_out = "SD card write error";
+            ok = false;
+            break;
+        }
+        dl += static_cast<uint64_t>(n);
+        if (progress_cb && (dl >= last_cb_dl + 8192 || (total_u > 0 && dl >= total_u))) {
+            last_cb_dl = dl;
+            progress_cb(dl, total_u);
+        }
+    }
+
+    if (ok && progress_cb && dl > 0) {
+        progress_cb(dl, total_u > 0 ? total_u : dl);
+    }
+    std::fflush(fp);
+    std::fclose(fp);
+    if (!ok) {
+        std::remove(dest_path.c_str());
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return ok;
+}
+
+// ============================================================================
+// SC7A20H Accelerometer (Strictly Tilt Page-Turn / Shake Refresh; Pedometer OFF)
+// ============================================================================
+
+void EspHal::set_accel_mode(AccelMode mode) {
+    if (accel_mode_ == mode) return;
+    accel_mode_ = mode;
+    accel_armed_ = false;
+    last_accel_gesture_us_ = esp_timer_get_time();
+    sync_accel_tracking();
+}
+
+AccelMode EspHal::accel_mode() const { return accel_mode_; }
+
+AccelGesture EspHal::poll_accel_gesture() {
+    if (accel_mode_ != AccelMode::TiltPageTurn || !Accelerometer_Ok()) return AccelGesture::None;
+    const int64_t now_us = esp_timer_get_time();
+
+    int x = 0, y = 0, z = 0;
+    if (!Accelerometer_GetReadingGravity(&x, &y, &z)) return AccelGesture::None;
+
+    // Euclidean squared magnitude for shake-to-refresh (~2.4g)
+    const int64_t mag_sq = static_cast<int64_t>(x) * x +
+                           static_cast<int64_t>(y) * y +
+                           static_cast<int64_t>(z) * z;
+    if (mag_sq > 2400LL * 2400LL && now_us - last_accel_gesture_us_ >= 1200000LL) {
+        last_accel_gesture_us_ = now_us;
+        accel_armed_ = false;
+        return AccelGesture::ShakeRefresh;
+    }
+
+    // On Metalio E-Ink 4 Plus SC7A20H: X is portrait vertical gravity (~±1000 mg upright);
+    // Y is left/right lateral tilt (y > 0 left, y < 0 right). Require return-to-neutral arming!
+    if (!accel_armed_) {
+        if (std::abs(y) < 280) {
+            accel_armed_ = true;
+        }
+        return AccelGesture::None;
+    }
+
+    if (now_us - last_accel_gesture_us_ < 900000LL) return AccelGesture::None;
+
+    if (y < -620) {
+        accel_armed_ = false;
+        last_accel_gesture_us_ = now_us;
+        return AccelGesture::TiltNext;
+    }
+    if (y > 620) {
+        accel_armed_ = false;
+        last_accel_gesture_us_ = now_us;
+        return AccelGesture::TiltPrev;
+    }
+    return AccelGesture::None;
+}
+
+// ============================================================================
+// Dual 5 MB OTA Firmware Update (esp_ota_ops + Rollback Safety)
+// ============================================================================
+
+OtaInfo EspHal::get_ota_info() const {
+    OtaInfo info;
+    if (const esp_app_desc_t* desc = esp_app_get_description()) {
+        if (desc->version[0] != '\0') info.running_version = desc->version;
+    }
+    if (const esp_partition_t* part = esp_ota_get_running_partition()) {
+        info.running_partition = part->label;
+        info.max_ota_bytes = part->size;
+    }
+    info.ota_supported = (esp_ota_get_next_update_partition(nullptr) != nullptr);
+    return info;
+}
+
+bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
+    PowerNeedHold hold(PowerNeed::OtaDownload);
+    FILE* fp = std::fopen(bin_path.c_str(), "rb");
+    if (!fp) {
+        if (err_out) *err_out = "OTA image file not found";
+        return false;
+    }
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+
+    const esp_partition_t* update = esp_ota_get_next_update_partition(nullptr);
+    if (!update) {
+        std::fclose(fp);
+        if (err_out) *err_out = "No target OTA partition";
+        return false;
+    }
+    if (sz < 4096 || static_cast<uint32_t>(sz) > update->size) {
+        std::fclose(fp);
+        if (err_out) *err_out = "Invalid OTA image size";
+        return false;
+    }
+
+    uint8_t magic = 0;
+    if (std::fread(&magic, 1, 1, fp) != 1 || magic != 0xE9) {
+        std::fclose(fp);
+        if (err_out) *err_out = "Invalid ESP32-S31 image header (missing 0xE9)";
+        return false;
+    }
+    // Validate esp_app_desc_t BEFORE esp_ota_begin() erases target partition flash
+    esp_app_desc_t running_desc{};
+    esp_app_desc_t new_desc{};
+    const bool have_running = (esp_ota_get_partition_description(esp_ota_get_running_partition(), &running_desc) == ESP_OK);
+    constexpr size_t kDescOffset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    std::fseek(fp, 0, SEEK_SET);
+    std::vector<uint8_t> buf(8192);
+    if (static_cast<size_t>(sz) < kDescOffset + sizeof(esp_app_desc_t) ||
+        std::fread(buf.data(), 1, kDescOffset + sizeof(esp_app_desc_t), fp) != kDescOffset + sizeof(esp_app_desc_t)) {
+        std::fclose(fp);
+        if (err_out) *err_out = "Invalid OTA image (truncated app descriptor)";
+        return false;
+    }
+    std::memcpy(&new_desc, buf.data() + kDescOffset, sizeof(esp_app_desc_t));
+    if (new_desc.magic_word != ESP_APP_DESC_MAGIC_WORD ||
+        (have_running && std::strncmp(new_desc.project_name, running_desc.project_name,
+                                      sizeof(running_desc.project_name)) != 0)) {
+        std::fclose(fp);
+        if (err_out) *err_out = "OTA image project mismatch or invalid app descriptor";
+        return false;
+    }
+    std::fseek(fp, 0, SEEK_SET);
+
+    esp_ota_handle_t ota_handle = 0;
+    esp_err_t err = esp_ota_begin(update, static_cast<size_t>(sz), &ota_handle);
+    if (err != ESP_OK) {
+        std::fclose(fp);
+        if (err_out) *err_out = std::string("esp_ota_begin: ") + esp_err_to_name(err);
+        return false;
+    }
+
+    size_t read_total = 0;
+    while (true) {
+        size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        if (n == 0) break;
+        read_total += n;
+        err = esp_ota_write(ota_handle, buf.data(), n);
+        if (err != ESP_OK) {
+            esp_ota_abort(ota_handle);
+            std::fclose(fp);
+            if (err_out) *err_out = std::string("esp_ota_write: ") + esp_err_to_name(err);
+            return false;
+        }
+    }
+    if (std::ferror(fp) || read_total != static_cast<size_t>(sz)) {
+        esp_ota_abort(ota_handle);
+        std::fclose(fp);
+        if (err_out) *err_out = "OTA image read error";
+        return false;
+    }
+    std::fclose(fp);
+
+    err = esp_ota_end(ota_handle);
+    if (err != ESP_OK) {
+        if (err_out) *err_out = std::string("esp_ota_end: ") + esp_err_to_name(err);
+        return false;
+    }
+    err = esp_ota_set_boot_partition(update);
+    if (err != ESP_OK) {
+        if (err_out) *err_out = std::string("esp_ota_set_boot_partition: ") + esp_err_to_name(err);
+        return false;
+    }
+
+    std::remove(bin_path.c_str());
+    ESP_LOGI(kTag, "OTA staged into %s (%ld bytes). Caller will reboot after HTTP response.", update->label, sz);
+    return true;
+}
+
+void EspHal::reboot() {
+    ESP_LOGI(kTag, "Rebooting into new Avocado OS firmware...");
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
+void EspHal::log(const char* tag, const std::string& msg) {
+    ESP_LOGI(kTag, "[%s] %s", tag ? tag : "app", msg.c_str());
+}
+
+
+}  // namespace avocado

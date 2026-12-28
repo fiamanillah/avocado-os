@@ -1,0 +1,9 @@
+build-sim/
+build-fw/
+upstream/
+simulator/sim_sdcard/
+*.o
+*.d
+*.bin
+*.bmp
+.DS_Store

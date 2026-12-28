@@ -1,0 +1,863 @@
+#include "avocado/engine/epub/cover_cache.h"
+
+#ifdef AVOCADO_TARGET_ESP32S31
+#include <esp_heap_caps.h>
+#include "esp_jpeg_dec.h"
+#else
+#include <jpeglib.h>
+#endif
+#include <png.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <csetjmp>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
+#include "avocado/engine/epub/epub_book.h"
+
+namespace fs = std::filesystem;
+
+namespace avocado {
+
+namespace {
+
+std::string fnv1a_hex(const std::string& s) {
+    return fnv1a_64_hex(s);
+}
+
+#ifdef AVOCADO_TARGET_ESP32S31
+uint16_t align_down_8(uint16_t v) { return static_cast<uint16_t>(v & ~0x7u); }
+uint16_t align_up_8(uint16_t v) { return static_cast<uint16_t>((v + 7u) & ~0x7u); }
+
+void compute_jpeg_fit_scale(uint16_t src_w, uint16_t src_h, int max_w, int max_h,
+                            uint16_t& out_w, uint16_t& out_h) {
+    out_w = src_w;
+    out_h = src_h;
+    if (max_w <= 0 || max_h <= 0 || src_w == 0 || src_h == 0) return;
+    if (src_w <= static_cast<uint16_t>(max_w) && src_h <= static_cast<uint16_t>(max_h)) return;
+
+    const float s = std::min(static_cast<float>(max_w) / static_cast<float>(src_w),
+                             static_cast<float>(max_h) / static_cast<float>(src_h));
+    uint16_t tw = std::max<uint16_t>(8u, align_down_8(static_cast<uint16_t>(src_w * s)));
+    uint16_t th = std::max<uint16_t>(8u, align_down_8(static_cast<uint16_t>(src_h * s)));
+
+    // esp_new_jpeg requires scale target to be a multiple of 8 and >= ceil(src / 8)
+    uint16_t min_w = align_up_8(static_cast<uint16_t>((src_w + 7u) / 8u));
+    uint16_t min_h = align_up_8(static_cast<uint16_t>((src_h + 7u) / 8u));
+    if (min_w > src_w) min_w = std::max<uint16_t>(8u, align_down_8(src_w));
+    if (min_h > src_h) min_h = std::max<uint16_t>(8u, align_down_8(src_h));
+    out_w = std::max(tw, min_w);
+    out_h = std::max(th, min_h);
+    if (out_w > src_w) out_w = src_w;
+    if (out_h > src_h) out_h = src_h;
+}
+
+bool decode_jpeg_gray(const uint8_t* data, size_t len,
+                      std::vector<uint8_t>& out, int& w, int& h,
+                      int hint_w = 0, int hint_h = 0, bool* out_full_res = nullptr) {
+    if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    cfg.rotate = JPEG_ROTATE_0D;
+
+    jpeg_dec_handle_t dec = nullptr;
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
+
+    jpeg_dec_io_t io{};
+    io.inbuf = const_cast<uint8_t*>(data);
+    io.inbuf_len = static_cast<int>(len);
+    jpeg_dec_header_info_t info{};
+    if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK ||
+        info.width == 0 || info.height == 0 || info.width > 4096 || info.height > 4096) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+
+    const int max_w = (hint_w > 0) ? std::min(std::max(hint_w, 256), 684) : 684;
+    const int max_h = (hint_h > 0) ? std::min(std::max(hint_h, 256), 1216) : 1216;
+    uint16_t sw = info.width, sh = info.height;
+    compute_jpeg_fit_scale(info.width, info.height, max_w, max_h, sw, sh);
+    const bool scaled = (sw != info.width || sh != info.height);
+    if (scaled) {
+        jpeg_dec_close(dec);
+        dec = nullptr;
+        cfg.scale.width = sw;
+        cfg.scale.height = sh;
+        if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
+        io = jpeg_dec_io_t{};
+        io.inbuf = const_cast<uint8_t*>(data);
+        io.inbuf_len = static_cast<int>(len);
+        if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK) {
+            jpeg_dec_close(dec);
+            return false;
+        }
+    }
+
+    int out_len = 0;
+    if (jpeg_dec_get_outbuf_len(dec, &out_len) != JPEG_ERR_OK || out_len <= 0) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+    w = static_cast<int>(info.width);
+    h = static_cast<int>(info.height);
+    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (w <= 0 || h <= 0 || static_cast<size_t>(out_len) < n * 2u) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+    uint8_t* rgb_buf = static_cast<uint8_t*>(
+        heap_caps_aligned_calloc(16, 1, static_cast<size_t>(out_len), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!rgb_buf) {
+        jpeg_dec_close(dec);
+        return false;
+    }
+    io.outbuf = rgb_buf;
+    bool ok = (jpeg_dec_process(dec, &io) == JPEG_ERR_OK);
+    jpeg_dec_close(dec);
+    if (!ok) {
+        heap_caps_free(rgb_buf);
+        return false;
+    }
+
+    out.resize(n);
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(rgb_buf);
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t v = p16[i];
+        uint32_t r = ((v >> 11) & 0x1F) * 255u / 31u;
+        uint32_t g = ((v >> 5) & 0x3F) * 255u / 63u;
+        uint32_t b = (v & 0x1F) * 255u / 31u;
+        out[i] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+    }
+    heap_caps_free(rgb_buf);
+    if (out_full_res) *out_full_res = !scaled;
+    return true;
+}
+#else
+struct JpegErrMgr {
+    jpeg_error_mgr pub;
+    jmp_buf jmp;
+};
+
+void jpeg_err_exit(j_common_ptr cinfo) {
+    auto* mgr = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+    longjmp(mgr->jmp, 1);
+}
+
+bool decode_jpeg_gray(const uint8_t* data, size_t len,
+                      std::vector<uint8_t>& out, int& w, int& h,
+                      int hint_w = 0, int hint_h = 0, bool* out_full_res = nullptr) {
+    jpeg_decompress_struct cinfo{};
+    JpegErrMgr jerr{};
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpeg_err_exit;
+    if (setjmp(jerr.jmp)) {
+        jpeg_destroy_decompress(&cinfo);
+        out.clear();
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    cinfo.out_color_space = JCS_GRAYSCALE;
+    if (hint_w > 0 && hint_h > 0) {
+        // Choose highest safe IDCT downscale ratio (cuts peak RAM 4x-16x on large MP3 covers)
+        if (cinfo.image_width >= static_cast<JDIMENSION>(hint_w * 8) &&
+            cinfo.image_height >= static_cast<JDIMENSION>(hint_h * 8)) {
+            cinfo.scale_num = 1;
+            cinfo.scale_denom = 8;
+        } else if (cinfo.image_width >= static_cast<JDIMENSION>(hint_w * 4) &&
+                   cinfo.image_height >= static_cast<JDIMENSION>(hint_h * 4)) {
+            cinfo.scale_num = 1;
+            cinfo.scale_denom = 4;
+        } else if (cinfo.image_width >= static_cast<JDIMENSION>(hint_w * 2) &&
+                   cinfo.image_height >= static_cast<JDIMENSION>(hint_h * 2)) {
+            cinfo.scale_num = 1;
+            cinfo.scale_denom = 2;
+        }
+    } else if (cinfo.image_width > 900 || cinfo.image_height > 1200) {
+        cinfo.scale_num = 1;
+        cinfo.scale_denom = 2;
+    }
+    jpeg_start_decompress(&cinfo);
+    w = static_cast<int>(cinfo.output_width);
+    h = static_cast<int>(cinfo.output_height);
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    out.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = &out[static_cast<size_t>(cinfo.output_scanline) * static_cast<size_t>(w)];
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    const bool full_res = (cinfo.scale_denom == 1);
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    if (out_full_res) *out_full_res = full_res;
+    return true;
+}
+#endif
+
+struct PngMemReader {
+    const uint8_t* data;
+    size_t len;
+    size_t pos;
+};
+
+void png_read_mem(png_structp png_ptr, png_bytep out_bytes, png_size_t count) {
+    auto* r = static_cast<PngMemReader*>(png_get_io_ptr(png_ptr));
+    if (r->pos + count > r->len) {
+        png_error(png_ptr, "PNG EOF");
+        return;
+    }
+    std::memcpy(out_bytes, r->data + r->pos, count);
+    r->pos += count;
+}
+
+bool decode_png_gray(const uint8_t* data, size_t len,
+                     std::vector<uint8_t>& out, int& w, int& h) {
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_read_struct(&png, nullptr, nullptr);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        out.clear();
+        return false;
+    }
+    PngMemReader reader{data, len, 0};
+    png_set_read_fn(png, &reader, png_read_mem);
+    png_read_info(png, info);
+
+    w = static_cast<int>(png_get_image_width(png, info));
+    h = static_cast<int>(png_get_image_height(png, info));
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+
+    int color_type = png_get_color_type(png, info);
+    int bit_depth = png_get_bit_depth(png, info);
+    if (bit_depth == 16) png_set_strip_16(png);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (color_type & PNG_COLOR_MASK_ALPHA) {
+        png_color_16 white{0, 255, 255, 255, 255};
+        png_set_background(png, &white, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
+    }
+    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+        color_type == PNG_COLOR_TYPE_PALETTE) {
+        png_set_rgb_to_gray_fixed(png, 1, -1, -1);
+    }
+    png_read_update_info(png, info);
+
+    out.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    std::vector<png_bytep> rows(static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y) {
+        rows[static_cast<size_t>(y)] = &out[static_cast<size_t>(y) * static_cast<size_t>(w)];
+    }
+    png_read_image(png, rows.data());
+    png_destroy_read_struct(&png, &info, nullptr);
+    return true;
+}
+
+void init_dsc(CachedCover& cov) {
+    cov.dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    cov.dsc.header.cf = LV_COLOR_FORMAT_L8;
+    cov.dsc.header.flags = 0;
+    cov.dsc.header.w = static_cast<uint32_t>(cov.width);
+    cov.dsc.header.h = static_cast<uint32_t>(cov.height);
+    cov.dsc.header.stride = static_cast<uint32_t>(cov.width);
+    cov.dsc.header.reserved_2 = 0;
+    cov.dsc.data_size = static_cast<uint32_t>(cov.pixels.size());
+    cov.dsc.data = cov.pixels.data();
+    cov.dsc.reserved = nullptr;
+    cov.dsc.reserved_2 = nullptr;
+}
+
+}  // namespace
+
+CoverCache::CoverCache(std::string cache_dir, size_t max_mem_entries)
+    : cache_dir_(std::move(cache_dir)),
+      max_mem_entries_(std::max<size_t>(1, max_mem_entries)) {}
+
+bool CoverCache::decode_to_gray(const std::vector<uint8_t>& encoded,
+                                std::vector<uint8_t>& out_gray, int& out_w, int& out_h,
+                                int hint_w, int hint_h, bool* out_full_res) {
+    if (out_full_res) *out_full_res = false;
+    if (encoded.size() < 8) return false;
+    if (encoded[0] == 0xFF && encoded[1] == 0xD8) {
+        return decode_jpeg_gray(encoded.data(), encoded.size(), out_gray, out_w, out_h,
+                                hint_w, hint_h, out_full_res);
+    }
+    if (encoded[0] == 0x89 && encoded[1] == 0x50 && encoded[2] == 0x4E && encoded[3] == 0x47) {
+        bool ok = decode_png_gray(encoded.data(), encoded.size(), out_gray, out_w, out_h);
+        if (ok && out_full_res) *out_full_res = true;
+        return ok;
+    }
+    return false;
+}
+
+bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<uint8_t>& out_img) {
+    out_img.clear();
+    std::ifstream f(mp3_path, std::ios::binary);
+    if (!f.good()) return false;
+
+    uint8_t hdr[10];
+    if (!f.read(reinterpret_cast<char*>(hdr), 10)) return false;
+    if (hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3') return false;
+
+    const uint8_t ver = hdr[3];
+    if (ver < 2 || ver > 4) return false;
+    const uint8_t flags = hdr[5];
+    const bool tag_unsync = (flags & 0x80) != 0;
+    const uint32_t tag_size = (static_cast<uint32_t>(hdr[6] & 0x7F) << 21) |
+                              (static_cast<uint32_t>(hdr[7] & 0x7F) << 14) |
+                              (static_cast<uint32_t>(hdr[8] & 0x7F) << 7) |
+                              static_cast<uint32_t>(hdr[9] & 0x7F);
+    constexpr uint32_t kMaxTagScan = 4u * 1024u * 1024u;
+    constexpr uint32_t kMaxArtBytes = 2u * 1024u * 1024u;
+    if (tag_size == 0 || tag_size > kMaxTagScan) return false;
+
+    uint64_t pos = 10;
+    const uint64_t tag_end = 10ull + tag_size;
+
+    // Skip optional ID3v2.3 / v2.4 extended header
+    if ((flags & 0x40) && ver >= 3 && pos + 4 <= tag_end) {
+        uint8_t ext_sz[4];
+        if (!f.read(reinterpret_cast<char*>(ext_sz), 4)) return false;
+        uint32_t esz = (ver == 4)
+                           ? ((static_cast<uint32_t>(ext_sz[0] & 0x7F) << 21) |
+                              (static_cast<uint32_t>(ext_sz[1] & 0x7F) << 14) |
+                              (static_cast<uint32_t>(ext_sz[2] & 0x7F) << 7) |
+                              static_cast<uint32_t>(ext_sz[3] & 0x7F))
+                           : ((static_cast<uint32_t>(ext_sz[0]) << 24) |
+                              (static_cast<uint32_t>(ext_sz[1]) << 16) |
+                              (static_cast<uint32_t>(ext_sz[2]) << 8) |
+                              static_cast<uint32_t>(ext_sz[3]));
+        uint64_t skip = (ver == 4) ? (esz >= 4 ? esz - 4 : 0) : esz;
+        pos += 4 + skip;
+        if (pos >= tag_end) return false;
+        f.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+    }
+
+    auto undo_unsync = [](std::vector<uint8_t>& buf) {
+        size_t w = 0;
+        for (size_t r = 0; r < buf.size(); ++r) {
+            buf[w++] = buf[r];
+            if (buf[r] == 0xFF && r + 1 < buf.size() && buf[r + 1] == 0x00) ++r;
+        }
+        buf.resize(w);
+    };
+
+    const uint32_t fhdr_len = (ver == 2) ? 6u : 10u;
+    while (pos + fhdr_len <= tag_end) {
+        uint8_t fh[10]{};
+        if (!f.read(reinterpret_cast<char*>(fh), fhdr_len)) return false;
+        if (fh[0] == 0) break;  // Padding reached
+
+        uint32_t fsz = 0;
+        bool is_pic = false;
+        bool frame_unsync = tag_unsync;
+        if (ver == 2) {
+            is_pic = (fh[0] == 'P' && fh[1] == 'I' && fh[2] == 'C');
+            fsz = (static_cast<uint32_t>(fh[3]) << 16) | (static_cast<uint32_t>(fh[4]) << 8) |
+                  static_cast<uint32_t>(fh[5]);
+        } else {
+            is_pic = (fh[0] == 'A' && fh[1] == 'P' && fh[2] == 'I' && fh[3] == 'C');
+            if (ver == 4) {
+                bool synchsafe_ok = ((fh[4] | fh[5] | fh[6] | fh[7]) & 0x80) == 0;
+                fsz = synchsafe_ok
+                          ? ((static_cast<uint32_t>(fh[4] & 0x7F) << 21) |
+                             (static_cast<uint32_t>(fh[5] & 0x7F) << 14) |
+                             (static_cast<uint32_t>(fh[6] & 0x7F) << 7) |
+                             static_cast<uint32_t>(fh[7] & 0x7F))
+                          : ((static_cast<uint32_t>(fh[4]) << 24) |
+                             (static_cast<uint32_t>(fh[5]) << 16) |
+                             (static_cast<uint32_t>(fh[6]) << 8) |
+                             static_cast<uint32_t>(fh[7]));
+                if ((fh[9] & 0x02) != 0) frame_unsync = true;
+            } else {
+                fsz = (static_cast<uint32_t>(fh[4]) << 24) | (static_cast<uint32_t>(fh[5]) << 16) |
+                      (static_cast<uint32_t>(fh[6]) << 8) | static_cast<uint32_t>(fh[7]);
+            }
+        }
+
+        pos += fhdr_len;
+        if (fsz == 0 || pos + fsz > tag_end) break;
+
+        if (!is_pic) {
+            // Stream-skip non-artwork frames without allocating RAM
+            pos += fsz;
+            f.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+            continue;
+        }
+        if (fsz > kMaxArtBytes) return false;
+
+        std::vector<uint8_t> payload(fsz);
+        if (!f.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(fsz))) {
+            return false;
+        }
+        if (frame_unsync) undo_unsync(payload);
+        if (payload.size() < 16) return false;
+
+        size_t off = 0;
+        const uint8_t enc = payload[off++];
+        if (ver == 2) {
+            if (off + 4 > payload.size()) return false;
+            off += 3;  // 3-char image format ("JPG" / "PNG")
+            off += 1;  // picture type
+        } else {
+            while (off < payload.size() && payload[off] != 0) ++off;  // MIME string
+            if (off + 2 >= payload.size()) return false;
+            ++off;  // skip NUL
+            ++off;  // skip picture type
+        }
+        // Skip description string (UTF-16 uses 2-byte NUL terminator)
+        if (enc == 1 || enc == 2) {
+            while (off + 1 < payload.size()) {
+                if (payload[off] == 0 && payload[off + 1] == 0) {
+                    off += 2;
+                    break;
+                }
+                off += 2;
+            }
+        } else {
+            while (off < payload.size() && payload[off] != 0) ++off;
+            if (off < payload.size()) ++off;
+        }
+
+        // Verify JPEG or PNG magic (also allow scanning a few padding bytes if encoder added extra NUL)
+        size_t img_start = off;
+        for (size_t scan = off; scan + 4 <= payload.size() && scan <= off + 16; ++scan) {
+            bool is_jpg = (payload[scan] == 0xFF && payload[scan + 1] == 0xD8);
+            bool is_png = (payload[scan] == 0x89 && payload[scan + 1] == 0x50 &&
+                           payload[scan + 2] == 0x4E && payload[scan + 3] == 0x47);
+            if (is_jpg || is_png) {
+                img_start = scan;
+                break;
+            }
+        }
+        if (img_start + 8 >= payload.size()) return false;
+        out_img.assign(payload.begin() + static_cast<std::ptrdiff_t>(img_start), payload.end());
+        return true;
+    }
+    return false;
+}
+
+void CoverCache::set_contrast_level(uint8_t level_0_to_10) {
+    uint8_t clamped = std::min<uint8_t>(level_0_to_10, 10);
+    if (clamped == contrast_level_) return;
+    contrast_level_ = clamped;
+    // Evict unpinned entries so new contrast is immediately picked up cleanly
+    for (auto it = mem_.begin(); it != mem_.end();) {
+        if (pinned_.count(it->first) == 0) {
+            lru_.erase(it->second.lru_it);
+            it = mem_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void CoverCache::scale_and_dither(const std::vector<uint8_t>& src, int sw, int sh,
+                                  int dw, int dh, std::vector<uint8_t>& dst,
+                                  uint8_t contrast_level, bool preserve_aspect) {
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        src.size() < static_cast<size_t>(sw) * static_cast<size_t>(sh)) {
+        dst.clear();
+        return;
+    }
+    static const int8_t kBayer[4][4] = {
+        {-8,  0, -6,  2},
+        { 4, -4,  6, -2},
+        {-5,  3, -7,  1},
+        { 7, -1,  5, -3},
+    };
+    dst.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh));
+    const int gain_q8 = 166 + (static_cast<int>(std::min<uint8_t>(contrast_level, 10)) * 90) / 5;
+    // level 0 -> 166/256 (~0.65), level 5 -> 256/256 (1.00), level 10 -> 346/256 (~1.35)
+
+    int64_t crop_w_q16 = static_cast<int64_t>(sw) << 16;
+    int64_t crop_h_q16 = static_cast<int64_t>(sh) << 16;
+    int64_t ox_q16 = 0, oy_q16 = 0;
+    if (!preserve_aspect) {
+        if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(sh) * dw) {
+            crop_w_q16 = (static_cast<int64_t>(sh) * dw << 16) / dh;
+            ox_q16 = ((static_cast<int64_t>(sw) << 16) - crop_w_q16) >> 1;
+        } else {
+            crop_h_q16 = (static_cast<int64_t>(sw) * dh << 16) / dw;
+            oy_q16 = ((static_cast<int64_t>(sh) << 16) - crop_h_q16) >> 1;
+        }
+    }
+
+    const int64_t step_x = crop_w_q16 / dw;
+    const int64_t step_y = crop_h_q16 / dh;
+    const int64_t max_x_q16 = static_cast<int64_t>(sw - 1) << 16;
+    const int64_t max_y_q16 = static_cast<int64_t>(sh - 1) << 16;
+
+    for (int y = 0; y < dh; ++y) {
+        int64_t fy = std::clamp<int64_t>(oy_q16 + (y * step_y) + (step_y >> 1) - 32768, 0, max_y_q16);
+        int y0 = static_cast<int>(fy >> 16);
+        int y1 = std::min(y0 + 1, sh - 1);
+        int wy = static_cast<int>((fy & 0xFFFF) >> 8);  // 0..255
+        int iwy = 256 - wy;
+        const uint8_t* row0 = src.data() + static_cast<size_t>(y0) * static_cast<size_t>(sw);
+        const uint8_t* row1 = src.data() + static_cast<size_t>(y1) * static_cast<size_t>(sw);
+        uint8_t* drow = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(dw);
+        const int8_t* bayer_row = kBayer[y & 3];
+
+        for (int x = 0; x < dw; ++x) {
+            int64_t fx = std::clamp<int64_t>(ox_q16 + (x * step_x) + (step_x >> 1) - 32768, 0, max_x_q16);
+            int x0 = static_cast<int>(fx >> 16);
+            int x1 = std::min(x0 + 1, sw - 1);
+            int wx = static_cast<int>((fx & 0xFFFF) >> 8);
+            int iwx = 256 - wx;
+
+            int top = row0[x0] * iwx + row0[x1] * wx;
+            int bot = row1[x0] * iwx + row1[x1] * wx;
+            int v = (top * iwy + bot * wy + 32768) >> 16;
+            if (contrast_level != 5) {
+                v = 128 + (((v - 128) * gain_q8) >> 8);
+            }
+
+            int dithered = std::clamp(v + bayer_row[x & 3], 0, 255);
+            drow[x] = static_cast<uint8_t>(((dithered + 8) / 17) * 17);
+        }
+    }
+}
+
+std::string CoverCache::cached_signature(const std::string& book_path) const {
+    auto it = sig_cache_.find(book_path);
+    if (it != sig_cache_.end()) return it->second;
+    std::string sig = file_signature(book_path);
+    if (sig_cache_.size() > 512) sig_cache_.clear();
+    sig_cache_[book_path] = sig;
+    return sig;
+}
+
+std::string CoverCache::file_signature(const std::string& book_path) {
+    struct stat st{};
+    if (::stat(book_path.c_str(), &st) != 0) return "0:0";
+    uint64_t sz = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    uint64_t mt = st.st_mtime > 0 ? static_cast<uint64_t>(st.st_mtime) : 0;
+    return std::to_string(sz) + ":" + std::to_string(mt);
+}
+
+std::string CoverCache::make_mem_key(const std::string& book_path, const std::string& sig,
+                                     int w, int h, bool preserve_aspect) const {
+    return book_path + "|" + sig + (preserve_aspect ? "#fit_" : "#") +
+           std::to_string(w) + "x" + std::to_string(h) + "_c" + std::to_string(contrast_level_);
+}
+
+std::string CoverCache::disk_path(const std::string& book_path, const std::string& sig,
+                                  int w, int h, bool preserve_aspect) const {
+    std::string key = book_path + "|" + sig + "|c" + std::to_string(contrast_level_);
+    return cache_dir_ + "/" + fnv1a_hex(key) + (preserve_aspect ? "_fit_" : "_") +
+           std::to_string(w) + "x" + std::to_string(h) + ".athm";
+}
+
+bool CoverCache::load_disk(const std::string& path, CachedCover& out) const {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[8];
+    if (std::fread(hdr, 1, 8, f) != 8 || std::memcmp(hdr, "ATH2", 4) != 0) {
+        std::fclose(f);
+        return false;
+    }
+    uint16_t w = static_cast<uint16_t>(hdr[4] | (hdr[5] << 8));
+    uint16_t h = static_cast<uint16_t>(hdr[6] | (hdr[7] << 8));
+    if (w == 0 || h == 0 || w > 684 || h > 1216) {
+        std::fclose(f);
+        return false;
+    }
+    out.width = w;
+    out.height = h;
+    out.pixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    const bool ok = (std::fread(out.pixels.data(), 1, out.pixels.size(), f) == out.pixels.size());
+    std::fclose(f);
+    if (!ok) {
+        out.pixels.clear();
+        return false;
+    }
+    init_dsc(out);
+    return true;
+}
+
+bool CoverCache::save_disk(const std::string& path, const CachedCover& cov) const {
+    std::error_code ec;
+    fs::create_directories(cache_dir_, ec);
+    std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    uint8_t hdr[8] = {
+        'A', 'T', 'H', '2',
+        static_cast<uint8_t>(cov.width & 0xFF), static_cast<uint8_t>((cov.width >> 8) & 0xFF),
+        static_cast<uint8_t>(cov.height & 0xFF), static_cast<uint8_t>((cov.height >> 8) & 0xFF),
+    };
+    const bool ok = (std::fwrite(hdr, 1, 8, f) == 8) &&
+                    (std::fwrite(cov.pixels.data(), 1, cov.pixels.size(), f) == cov.pixels.size());
+    std::fclose(f);
+    if (!ok) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    if (!atomic_replace_file(tmp, path)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+void CoverCache::touch_lru(const std::string& key) {
+    auto it = mem_.find(key);
+    if (it == mem_.end()) return;
+    lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+    it->second.lru_it = lru_.begin();
+}
+
+void CoverCache::evict_if_needed() {
+    constexpr size_t kLargePixels = 200000;
+    constexpr size_t kMaxLargeUnpinned = 2;
+    size_t large_unpinned = 0;
+    for (const auto& k : lru_) {
+        auto it = mem_.find(k);
+        if (it == mem_.end() || pinned_.count(k) > 0) continue;
+        if (static_cast<size_t>(it->second.cov->width) * static_cast<size_t>(it->second.cov->height) > kLargePixels) {
+            ++large_unpinned;
+        }
+    }
+    auto rit = lru_.end();
+    while (rit != lru_.begin() && (mem_.size() > max_mem_entries_ || large_unpinned > kMaxLargeUnpinned)) {
+        --rit;
+        if (pinned_.count(*rit) > 0) continue;
+        auto it = mem_.find(*rit);
+        if (it == mem_.end()) {
+            rit = lru_.erase(rit);
+            continue;
+        }
+        const bool is_large =
+            static_cast<size_t>(it->second.cov->width) * static_cast<size_t>(it->second.cov->height) > kLargePixels;
+        if (mem_.size() <= max_mem_entries_ && !is_large) continue;
+        std::string victim = *rit;
+        if (is_large && large_unpinned > 0) --large_unpinned;
+        auto next_it = lru_.erase(rit);
+        mem_.erase(victim);
+        rit = next_it;
+    }
+}
+
+void CoverCache::clear_pins() {
+    pinned_.clear();
+    evict_if_needed();
+}
+
+void CoverCache::clear_memory_cache() {
+    pinned_.clear();
+    lru_.clear();
+    mem_.clear();
+    no_cover_.clear();
+    sig_cache_.clear();
+}
+
+void CoverCache::invalidate(const std::string& book_path) {
+    sig_cache_.erase(book_path);
+    std::string prefix = book_path + "|";
+    for (auto it = no_cover_.begin(); it != no_cover_.end();) {
+        if (it->rfind(prefix, 0) == 0) it = no_cover_.erase(it);
+        else ++it;
+    }
+    for (auto it = mem_.begin(); it != mem_.end();) {
+        if (it->first.rfind(prefix, 0) == 0 && pinned_.count(it->first) == 0) {
+            lru_.erase(it->second.lru_it);
+            it = mem_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool CoverCache::is_known_missing(const std::string& book_path) const {
+    if (book_path.empty()) return true;
+    std::string sig = cached_signature(book_path);
+    return no_cover_.count(book_path + "|" + sig) > 0;
+}
+
+bool CoverCache::has_disk_cache(const std::string& book_path, int target_w, int target_h,
+                                bool preserve_aspect) const {
+    if (book_path.empty() || target_w <= 0 || target_h <= 0) return false;
+    std::string sig = cached_signature(book_path);
+    if (sig.empty()) return false;
+    std::error_code ec;
+    return fs::exists(disk_path(book_path, sig, target_w, target_h, preserve_aspect), ec);
+}
+
+const lv_image_dsc_t* CoverCache::get_cached_only(const std::string& book_path,
+                                                  int target_w, int target_h,
+                                                  bool preserve_aspect) {
+    if (book_path.empty() || target_w <= 0 || target_h <= 0) return nullptr;
+    std::string sig = cached_signature(book_path);
+    std::string mem_key = make_mem_key(book_path, sig, target_w, target_h, preserve_aspect);
+
+    auto it = mem_.find(mem_key);
+    if (it != mem_.end()) {
+        touch_lru(mem_key);
+        pinned_.insert(mem_key);
+        return &it->second.cov->dsc;
+    }
+
+    if (no_cover_.count(book_path + "|" + sig) > 0) return nullptr;
+
+    std::string dpath = disk_path(book_path, sig, target_w, target_h, preserve_aspect);
+    auto cov = std::make_unique<CachedCover>();
+    if (!load_disk(dpath, *cov)) return nullptr;
+    if (preserve_aspect) {
+        if (cov->width <= 0 || cov->height <= 0 || cov->width > target_w || cov->height > target_h) {
+            return nullptr;
+        }
+    } else if (cov->width != target_w || cov->height != target_h) {
+        return nullptr;
+    }
+
+    const lv_image_dsc_t* ptr = &cov->dsc;
+    lru_.push_front(mem_key);
+    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
+    pinned_.insert(mem_key);
+    evict_if_needed();
+    return ptr;
+}
+
+bool CoverCache::decode_cover_pixels(const std::string& book_path, const std::string& miss_key,
+                                     int target_w, int target_h, bool preserve_aspect,
+                                     CachedCover& out) {
+    std::vector<uint8_t> raw_img;
+    std::string ext = lower_ext(book_path);
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") {
+        std::ifstream f(book_path, std::ios::binary | std::ios::ate);
+        if (!f.good()) {
+            no_cover_.insert(miss_key);
+            return false;
+        }
+        auto sz = f.tellg();
+        if (sz <= 0 || sz > 16 * 1024 * 1024) {
+            no_cover_.insert(miss_key);
+            return false;
+        }
+        raw_img.resize(static_cast<size_t>(sz));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(raw_img.data()), sz)) {
+            no_cover_.insert(miss_key);
+            return false;
+        }
+    } else if (ext == ".mp3") {
+        if (!extract_mp3_artwork(book_path, raw_img)) {
+            no_cover_.insert(miss_key);
+            return false;
+        }
+    } else {
+        BookDocument doc;
+        if (!doc.open(book_path) || !doc.read_cover(raw_img)) {
+            no_cover_.insert(miss_key);
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> gray;
+    int sw = 0, sh = 0;
+    if (!decode_to_gray(raw_img, gray, sw, sh, target_w, target_h)) {
+        no_cover_.insert(miss_key);
+        return false;
+    }
+
+    int dw = target_w;
+    int dh = target_h;
+    if (preserve_aspect && sw > 0 && sh > 0) {
+        if (static_cast<int64_t>(sw) * target_h >= static_cast<int64_t>(sh) * target_w) {
+            dw = target_w;
+            dh = std::max(1, std::min(target_h,
+                                      static_cast<int>((static_cast<int64_t>(sh) * target_w + sw / 2) / sw)));
+        } else {
+            dh = target_h;
+            dw = std::max(1, std::min(target_w,
+                                      static_cast<int>((static_cast<int64_t>(sw) * target_h + sh / 2) / sh)));
+        }
+    }
+    out.width = dw;
+    out.height = dh;
+    scale_and_dither(gray, sw, sh, dw, dh, out.pixels, contrast_level_, preserve_aspect);
+    return true;
+}
+
+bool CoverCache::warm_cover(const std::string& book_path, int target_w, int target_h,
+                            bool preserve_aspect) {
+    if (book_path.empty() || target_w <= 0 || target_h <= 0) return false;
+    std::string sig = cached_signature(book_path);
+    std::string miss_key = book_path + "|" + sig;
+    if (no_cover_.count(miss_key) > 0) return false;
+
+    std::string dpath = disk_path(book_path, sig, target_w, target_h, preserve_aspect);
+    {
+        std::ifstream chk(dpath, std::ios::binary | std::ios::ate);
+        if (chk.good()) {
+            auto fsz = chk.tellg();
+            if (fsz > 8) {
+                chk.seekg(0);
+                uint8_t hdr[8] = {};
+                if (chk.read(reinterpret_cast<char*>(hdr), 8) && std::memcmp(hdr, "ATH2", 4) == 0) {
+                    uint16_t w = static_cast<uint16_t>(hdr[4] | (hdr[5] << 8));
+                    uint16_t h = static_cast<uint16_t>(hdr[6] | (hdr[7] << 8));
+                    const bool dims_ok = preserve_aspect
+                                             ? (w > 0 && h > 0 && w <= target_w && h <= target_h)
+                                             : (w == target_w && h == target_h);
+                    if (dims_ok &&
+                        static_cast<uint64_t>(fsz) == 8ull + static_cast<uint64_t>(w) * static_cast<uint64_t>(h)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    CachedCover cov;
+    if (!decode_cover_pixels(book_path, miss_key, target_w, target_h, preserve_aspect, cov)) return false;
+    return save_disk(dpath, cov);
+}
+
+const lv_image_dsc_t* CoverCache::get_cover(const std::string& book_path,
+                                            int target_w, int target_h,
+                                            bool preserve_aspect) {
+    if (const auto* dsc = get_cached_only(book_path, target_w, target_h, preserve_aspect)) {
+        return dsc;
+    }
+    if (book_path.empty() || target_w <= 0 || target_h <= 0) return nullptr;
+    std::string sig = cached_signature(book_path);
+    std::string miss_key = book_path + "|" + sig;
+    if (no_cover_.count(miss_key) > 0) return nullptr;
+
+    auto cov = std::make_unique<CachedCover>();
+    if (!decode_cover_pixels(book_path, miss_key, target_w, target_h, preserve_aspect, *cov)) return nullptr;
+    save_disk(disk_path(book_path, sig, target_w, target_h, preserve_aspect), *cov);
+    init_dsc(*cov);
+
+    std::string mem_key = make_mem_key(book_path, sig, target_w, target_h, preserve_aspect);
+    const lv_image_dsc_t* ptr = &cov->dsc;
+    lru_.push_front(mem_key);
+    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
+    pinned_.insert(mem_key);
+    evict_if_needed();
+    return ptr;
+}
+
+}  // namespace avocado

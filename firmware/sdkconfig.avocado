@@ -1,0 +1,79 @@
+# avocado. OS — Trimmed ESP-IDF v6.1 configuration for Metalio E-Ink 4 Plus (470-global)
+# Layered on top of upstream/cloudzao/main/boards/metalio-e-ink4-plus/sdkconfig.defaults
+
+CONFIG_IDF_TARGET="esp32s31"
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_SAVE_RESTORE_LIBCALLS=y
+
+# Size: zero RTTI is used by Avocado OS or the Metalio board drivers; silent asserts keep crash safety without 37 KB of text
+CONFIG_COMPILER_CXX_RTTI=n
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
+
+# Size: disable unused FreeRTOS profiling/trace hooks (saves flash & RAM)
+CONFIG_FREERTOS_USE_TRACE_FACILITY=n
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=n
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=n
+
+# Size: FatFS UTF-8 LFN works with codepage 437; drops 174 KB ffunicode CP936 + 49 KB CloudZao CP936 copy!
+CONFIG_FATFS_CODEPAGE_437=y
+CONFIG_FATFS_CODEPAGE=437
+
+# Octal PSRAM @ 200 MHz (holds EPUB pages, FreeType cache, StarDict sparse index, lwIP)
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# Power Saving (aligned with upstream CloudZao Metalio E-Ink 4 Plus defaults)
+CONFIG_PM_ENABLE=y
+CONFIG_PM_RTOS_IDLE_OPT=y
+CONFIG_PM_SLP_DISABLE_GPIO=y
+
+# Keep BLE nimble lean (de-initialized whenever Page Turner is OFF)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_LOG_LEVEL_NONE=y
+CONFIG_BT_NIMBLE_PRINT_ERR_NAME=n
+
+# Enable TLS bundle for KoSync & Google Drive HTTPS
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
+
+# TinyUSB HS MSC (USB Disk Mode)
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_MSC_MOUNT_PATH="/sdcard"
+
+# SD-Card RISC-V ELF Plugins
+CONFIG_ELF_LOADER=y
+CONFIG_ELF_LOADER_LOAD_PSRAM=y
+
+# LVGL 9.5 minimal e-ink features + BiDi / Arabic & HarfBuzz Bangla UI shaping
+CONFIG_LV_USE_FREETYPE=y
+CONFIG_LV_FREETYPE_CACHE_FT_GLYPH_CNT=4096
+CONFIG_LV_DEF_REFR_PERIOD=33
+CONFIG_LV_USE_BIDI=y
+CONFIG_LV_USE_ARABIC_PERSIAN_CHARS=y
+CONFIG_LV_USE_QRCODE=y
+CONFIG_LV_USE_ASSERT_NULL=n
+CONFIG_LV_USE_ASSERT_MALLOC=n
+CONFIG_LV_FONT_MONTSERRAT_28=n
+CONFIG_LV_USE_DEMO_WIDGETS=n
+CONFIG_LV_USE_DEMO_BENCHMARK=n
+
+# Adequate default pthread stack for WebDropServer & HTTPS download threads (prevents 3 KB stack overflow)
+CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=16384
+
+# Dual 5 MB OTA safety: automatic rollback if a flashed update fails to boot
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Allow enough concurrent FatFS file handles for FreeType fonts + EPUB + StarDict + covers
+CONFIG_FATFS_FS_LOCK=64
+
+# Keep I2S DMA ISR in IRAM so NVS/flash writes never stall audio playback
+CONFIG_I2S_ISR_IRAM_SAFE=y
+
+# Quiet release serial logs (ERROR only) to save flash strings & CPU/UART energy
+CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+CONFIG_LOG_DEFAULT_LEVEL=1

@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace avocado {
+
+struct ZipEntry {
+    uint16_t method = 0;
+    uint32_t comp_size = 0;
+    uint32_t uncomp_size = 0;
+    uint32_t local_hdr_offset = 0;
+};
+
+// Lightweight streaming ZIP reader (zlib only, zero disk extraction).
+class ZipReader {
+public:
+    ZipReader() = default;
+    ~ZipReader();
+
+    ZipReader(const ZipReader&) = delete;
+    ZipReader& operator=(const ZipReader&) = delete;
+
+    bool open(const std::string& path);
+    // Fast-path open using pre-computed chapter/resource offsets (skips EOCD + full CD scan).
+    bool open_indexed(const std::string& path,
+                      const std::vector<std::pair<std::string, ZipEntry>>& entries);
+    void close();
+    bool is_open() const { return fp_ != nullptr; }
+
+    bool has_entry(const std::string& name) const;
+    bool get_entry(const std::string& name, ZipEntry& out) const;
+    uint32_t entry_uncomp_size(const std::string& name) const;
+    bool read_entry(const std::string& name, std::string& out) const;
+    bool read_entry(const std::string& name, std::vector<uint8_t>& out) const;
+    std::vector<std::string> list_entries() const;
+
+private:
+    FILE* fp_ = nullptr;
+    uint64_t file_size_ = 0;
+    std::unordered_map<std::string, ZipEntry> entries_;
+};
+
+}  // namespace avocado

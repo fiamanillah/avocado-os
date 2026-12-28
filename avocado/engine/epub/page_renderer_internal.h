@@ -1,0 +1,618 @@
+#pragma once
+
+#include "avocado/engine/epub/page_renderer.h"
+#include "avocado/engine/epub/cover_cache.h"
+
+#include <ft2build.h>
+#include <freetype/freetype.h>
+#include <freetype/ftoutln.h>
+#include <hb-ft.h>
+#include <hb-ot.h>
+#include <hb.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <list>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace avocado {
+
+enum class ScriptKind : uint8_t {
+    Latin = 0,
+    Bengali,
+    Arabic,
+    PreShaped,
+};
+
+struct ScriptRun {
+    std::string text;
+    ScriptKind script = ScriptKind::Latin;
+};
+
+struct DecodedGrayImage {
+    int w = 0;
+    int h = 0;
+    bool full_res = false;
+    std::vector<uint8_t> gray;
+};
+
+struct CachedGlyph {
+    uint16_t w = 0;
+    uint16_t h = 0;
+    int16_t left = 0;
+    int16_t top = 0;
+    std::vector<uint8_t> pixels;
+};
+
+struct ShapedGlyph {
+    FT_UInt gid = 0;
+    FT_Pos x_offset = 0;
+    FT_Pos y_offset = 0;
+    FT_Pos x_advance = 0;
+    FT_Pos y_advance = 0;
+};
+
+struct ShapedRun {
+    uint8_t slot_idx = 0;
+    int16_t extra_sp = 0;
+    std::vector<ShapedGlyph> glyphs;
+};
+
+struct CachedShapedWord {
+    int advance_px = 0;
+    std::vector<ShapedRun> runs;
+};
+
+namespace pr_internal {
+
+bool is_pure_ascii_word(const std::string& s);
+bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& out_h);
+uint32_t next_utf8(const std::string& s, size_t& i);
+bool is_unicode_arabic(uint32_t cp);
+bool is_bengali_letter(uint32_t cp);
+bool is_preshaped_script(uint32_t cp);
+uint32_t first_meaningful_cp(const std::string& word);
+std::vector<ScriptRun> split_script_runs(const std::string& word);
+std::vector<std::string> split_words(const std::string& text);
+void draw_hline(std::vector<uint8_t>& px, int w, int h, int x0, int x1, int y,
+                uint8_t col, bool dither);
+void draw_hline_dashed(std::vector<uint8_t>& px, int w, int h, int x0, int x1, int y,
+                       uint8_t col, int period = 8, int dash = 5);
+void draw_rect_outline(std::vector<uint8_t>& px, int w, int h, int x0, int y0, int x1, int y1,
+                       uint8_t col, int thickness = 1);
+bool decode_image_to_gray(const std::vector<uint8_t>& bytes, DecodedGrayImage& out,
+                          int max_w = 684, int max_h = 1216);
+
+}  // namespace pr_internal
+struct FontSlot {
+    FT_Face ft = nullptr;
+    hb_font_t* hb = nullptr;
+    int px_size = 0;
+    bool has_latin = false;
+    bool has_bengali = false;
+    bool has_bengali_ot = false;
+    bool has_arabic = false;
+    bool has_arabic_ot = false;
+    bool has_preshaped = false;
+    bool has_kerning = false;
+    FT_Int32 load_flags = FT_LOAD_DEFAULT;
+    // Fast ASCII Latin metrics table (refreshed on size/flag change)
+    int ascii_cache_px = 0;
+    FT_Int32 ascii_cache_flags = 0;
+    FT_UInt ascii_gid[128] = {};
+    int32_t ascii_adv_26_6[128] = {};
+};
+
+using namespace pr_internal;
+
+struct PageRenderer::Impl {
+    static constexpr size_t kMaxCachedImages = 6;
+    static constexpr size_t kMaxCachedImageBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxCachedGlyphs = 1536;
+    static constexpr size_t kMaxCachedWords = 2048;
+
+    FT_Library ft_lib = nullptr;
+    std::vector<FontSlot> slots;
+    hb_buffer_t* hb_buf = nullptr;
+
+    // O(1) script -> slot indices computed once in add_font()
+    int ot_bn_slot = -1;
+    int dedicated_bn_slot = -1;
+    int any_bn_slot = -1;
+    int ot_ar_slot = -1;
+    int dedicated_ar_slot = -1;
+    int any_ar_slot = -1;
+    int preshaped_slot = -1;
+
+    // Bounded glyph bitmap cache keyed by (slot_idx, px_size, weight_level, no_hint, glyph_id)
+    std::unordered_map<uint64_t, CachedGlyph> glyph_cache;
+    std::list<uint64_t> glyph_order;
+
+    // Cached E-Ink contrast alpha LUT keyed by (weight_level, contrast, anti_aliasing)
+    int lut_wl = -1;
+    int lut_cl = -1;
+    bool lut_aa = true;
+    uint8_t alpha_lut[256]{};
+
+    // Bounded shaped-glyph-run cache keyed by (word, px_size, lsp): eliminates double HarfBuzz shaping!
+    int word_cache_px = 0;
+    int word_cache_lsp = 0;
+    std::unordered_map<std::string, CachedShapedWord> shaped_word_cache;
+    std::list<std::string> shaped_word_order;
+
+    // Incremental pagination state
+    struct PaginateState {
+        const std::vector<Paragraph>* paragraphs = nullptr;
+        size_t next_para_idx = 0;
+        bool active = false;
+        bool complete = true;
+        int eff_mx = 0;
+        int eff_my = 0;
+        int max_w = 0;
+        int max_y = 0;
+        int base_line_h = 0;
+        int head_size = 0;
+        int head_line_h = 0;
+        int space_w = 0;
+        int para_gap = 0;
+        int indent_w = 0;
+        int y = 0;
+        RenderedPage cur_page;
+    } pag, preloaded_pag;
+    bool preloaded_pag_valid = false;
+
+    ImageLoader image_loader;
+    std::list<std::string> img_lru;
+    std::unordered_map<std::string, DecodedGrayImage> img_cache;
+    std::unordered_map<std::string, std::pair<int, int>> img_dim_cache;
+    size_t img_cache_bytes = 0;
+
+    void clear_fonts() {
+        glyph_cache.clear();
+        glyph_order.clear();
+        shaped_word_cache.clear();
+        shaped_word_order.clear();
+        ot_bn_slot = -1;
+        dedicated_bn_slot = -1;
+        any_bn_slot = -1;
+        ot_ar_slot = -1;
+        dedicated_ar_slot = -1;
+        any_ar_slot = -1;
+        preshaped_slot = -1;
+        for (auto& s : slots) {
+            if (s.hb) hb_font_destroy(s.hb);
+            if (s.ft) FT_Done_Face(s.ft);
+        }
+        slots.clear();
+    }
+
+    void clear_images() {
+        img_lru.clear();
+        img_cache.clear();
+        img_dim_cache.clear();
+        img_cache_bytes = 0;
+    }
+
+    void clear_glyphs() {
+        glyph_cache.clear();
+        glyph_order.clear();
+        shaped_word_cache.clear();
+        shaped_word_order.clear();
+    }
+
+    uint8_t slot_index(const FontSlot* slot) const {
+        if (!slot || slots.empty()) return 0;
+        const ptrdiff_t d = slot - slots.data();
+        return (d >= 0 && static_cast<size_t>(d) < slots.size()) ? static_cast<uint8_t>(d) : 0;
+    }
+
+    void ensure_ascii_metrics(FontSlot& s, int px_size) {
+        // Never mutate s.load_flags here — flipping flags destroys HarfBuzz's cache on unified fonts!
+        const FT_Int32 want_flags = s.load_flags;
+        if (s.px_size != px_size) {
+            FT_Set_Pixel_Sizes(s.ft, 0, static_cast<FT_UInt>(px_size));
+            s.px_size = px_size;
+            hb_ft_font_changed(s.hb);
+        }
+        if (s.ascii_cache_px == px_size && s.ascii_cache_flags == want_flags) return;
+        for (int c = 0; c < 128; ++c) {
+            s.ascii_gid[c] = 0;
+            s.ascii_adv_26_6[c] = 0;
+        }
+        for (int c = 0x20; c <= 0x7E; ++c) {
+            FT_UInt gid = FT_Get_Char_Index(s.ft, static_cast<FT_ULong>(c));
+            s.ascii_gid[c] = gid;
+            if (gid != 0 && FT_Load_Glyph(s.ft, gid, want_flags) == 0) {
+                s.ascii_adv_26_6[c] = static_cast<int32_t>(s.ft->glyph->advance.x);
+            }
+        }
+        s.ascii_cache_px = px_size;
+        s.ascii_cache_flags = want_flags;
+    }
+
+    const CachedGlyph* get_cached_glyph(FontSlot* slot, FT_UInt gid, int px_size,
+                                        int weight_level, FT_Pos embolden_str) {
+        if (!slot) return nullptr;
+        const bool no_hint = (slot->load_flags == FT_LOAD_NO_HINTING);
+        const uint64_t key = (static_cast<uint64_t>(slot_index(slot)) << 56) |
+                             (static_cast<uint64_t>(px_size & 0xFF) << 48) |
+                             (static_cast<uint64_t>(weight_level & 0xF) << 44) |
+                             (static_cast<uint64_t>(no_hint ? 1 : 0) << 43) |
+                             static_cast<uint64_t>(gid);
+        auto it = glyph_cache.find(key);
+        if (it != glyph_cache.end()) return &it->second;
+
+        if (slot->px_size != px_size) {
+            FT_Set_Pixel_Sizes(slot->ft, 0, static_cast<FT_UInt>(px_size));
+            slot->px_size = px_size;
+            hb_ft_font_changed(slot->hb);
+        }
+        if (FT_Load_Glyph(slot->ft, gid, slot->load_flags) != 0) return nullptr;
+        FT_GlyphSlot gs = slot->ft->glyph;
+        if (embolden_str > 0 && gs->format == FT_GLYPH_FORMAT_OUTLINE) {
+            FT_Outline_Embolden(&gs->outline, embolden_str);
+        }
+        if (gs->format != FT_GLYPH_FORMAT_BITMAP) {
+            if (FT_Render_Glyph(gs, FT_RENDER_MODE_NORMAL) != 0) return nullptr;
+        }
+        const FT_Bitmap& bm = gs->bitmap;
+        CachedGlyph cg;
+        cg.w = static_cast<uint16_t>(bm.width);
+        cg.h = static_cast<uint16_t>(bm.rows);
+        cg.left = static_cast<int16_t>(gs->bitmap_left);
+        cg.top = static_cast<int16_t>(gs->bitmap_top);
+        if (cg.w > 0 && cg.h > 0 && bm.buffer) {
+            cg.pixels.resize(static_cast<size_t>(cg.w) * static_cast<size_t>(cg.h));
+            const int pitch = bm.pitch;
+            for (unsigned int r = 0; r < bm.rows; ++r) {
+                const uint8_t* src = (pitch >= 0)
+                                         ? (bm.buffer + r * static_cast<unsigned int>(pitch))
+                                         : (bm.buffer + (bm.rows - 1 - r) * static_cast<unsigned int>(-pitch));
+                std::memcpy(&cg.pixels[static_cast<size_t>(r) * cg.w], src, cg.w);
+            }
+        }
+        if (glyph_cache.size() >= kMaxCachedGlyphs) {
+            for (size_t k = 0; k < 256 && !glyph_order.empty(); ++k) {
+                glyph_cache.erase(glyph_order.front());
+                glyph_order.pop_front();
+            }
+        }
+        glyph_order.push_back(key);
+        auto res = glyph_cache.emplace(key, std::move(cg));
+        return &res.first->second;
+    }
+
+    bool get_image_dimensions(const std::string& href, int& out_w, int& out_h) {
+        out_w = 0;
+        out_h = 0;
+        if (href.empty() || !image_loader) return false;
+        auto dit = img_dim_cache.find(href);
+        if (dit != img_dim_cache.end()) {
+            out_w = dit->second.first;
+            out_h = dit->second.second;
+            return out_w > 0 && out_h > 0;
+        }
+        auto iit = img_cache.find(href);
+        if (iit != img_cache.end()) {
+            out_w = iit->second.w;
+            out_h = iit->second.h;
+            img_dim_cache[href] = {out_w, out_h};
+            return out_w > 0 && out_h > 0;
+        }
+        std::vector<uint8_t> raw;
+        if (!image_loader(href, raw) || raw.empty()) return false;
+        if (probe_image_dimensions(raw, out_w, out_h)) {
+            img_dim_cache[href] = {out_w, out_h};
+            return true;
+        }
+        // Fallback only for exotic headers that didn't match PNG/JPEG SOF
+        const DecodedGrayImage* img = get_image(href);
+        if (img && img->w > 0 && img->h > 0) {
+            out_w = img->w;
+            out_h = img->h;
+            img_dim_cache[href] = {out_w, out_h};
+            return true;
+        }
+        return false;
+    }
+
+    const DecodedGrayImage* get_image(const std::string& href, int hint_w = 684, int hint_h = 1216) {
+        if (href.empty() || !image_loader) return nullptr;
+        auto it = img_cache.find(href);
+        if (it != img_cache.end()) {
+            if (it->second.full_res ||
+                (it->second.w >= hint_w && it->second.h >= hint_h)) {
+                return &it->second;
+            }
+            // Cached copy was downscaled smaller than the requested display box; evict & re-decode
+            img_cache_bytes -= std::min(img_cache_bytes, it->second.gray.size());
+            img_cache.erase(it);
+            img_lru.remove(href);
+        }
+        std::vector<uint8_t> raw;
+        if (!image_loader(href, raw) || raw.empty()) return nullptr;
+        DecodedGrayImage decoded;
+        if (!decode_image_to_gray(raw, decoded, hint_w, hint_h)) return nullptr;
+
+        const size_t entry_bytes = decoded.gray.size();
+        while (!img_lru.empty() &&
+               (img_lru.size() >= kMaxCachedImages ||
+                img_cache_bytes + entry_bytes > kMaxCachedImageBytes)) {
+            auto vic = img_cache.find(img_lru.front());
+            if (vic != img_cache.end()) {
+                img_cache_bytes -= std::min(img_cache_bytes, vic->second.gray.size());
+                img_cache.erase(vic);
+            }
+            img_lru.pop_front();
+        }
+        img_lru.push_back(href);
+        img_cache_bytes += entry_bytes;
+        auto res = img_cache.emplace(href, std::move(decoded));
+        return &res.first->second;
+    }
+
+    bool add_font(const std::string& path, int px_size) {
+        if (path.empty()) return false;
+        FT_Face face = nullptr;
+        if (FT_New_Face(ft_lib, path.c_str(), 0, &face) != 0) return false;
+        FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(px_size));
+        hb_font_t* hbf = hb_ft_font_create_referenced(face);
+        FontSlot s;
+        s.ft = face;
+        s.hb = hbf;
+        s.px_size = px_size;
+        s.has_latin = (FT_Get_Char_Index(face, 'A') != 0);
+        s.has_bengali = (FT_Get_Char_Index(face, 0x0995) != 0);  // ক
+        s.has_arabic = (FT_Get_Char_Index(face, 0x0628) != 0);   // ب
+        s.has_preshaped = (FT_Get_Char_Index(face, 0x1401) != 0);
+        if (hb_face_t* hface = hb_font_get_face(hbf)) {
+            unsigned int si = 0;
+            if (s.has_bengali) {
+                s.has_bengali_ot =
+                    hb_ot_layout_table_find_script(hface, HB_OT_TAG_GSUB, HB_TAG('b', 'n', 'g', '2'), &si) ||
+                    hb_ot_layout_table_find_script(hface, HB_OT_TAG_GSUB, HB_TAG('b', 'e', 'n', 'g'), &si);
+            }
+            if (s.has_arabic) {
+                s.has_arabic_ot =
+                    hb_ot_layout_table_find_script(hface, HB_OT_TAG_GSUB, HB_TAG('a', 'r', 'a', 'b'), &si);
+            }
+        }
+        s.has_kerning = FT_HAS_KERNING(face) != 0;
+        // Fix load_flags ONCE at add_font(): any font serving Bengali or Arabic uses FT_LOAD_NO_HINTING
+        // permanently (keeps matra bars dead-level AND eliminates per-word hb_ft_font_changed() cache wipes!).
+        s.load_flags = (s.has_bengali || s.has_arabic || s.has_preshaped)
+                           ? FT_LOAD_NO_HINTING
+                           : FT_LOAD_TARGET_LIGHT;
+        hb_ft_font_set_load_flags(hbf, s.load_flags);
+        const int idx = static_cast<int>(slots.size());
+        if (s.has_bengali_ot && ot_bn_slot < 0) ot_bn_slot = idx;
+        if (s.has_bengali) {
+            if (any_bn_slot < 0) any_bn_slot = idx;
+            if (!s.has_latin && dedicated_bn_slot < 0) dedicated_bn_slot = idx;
+        }
+        if (s.has_arabic_ot && ot_ar_slot < 0) ot_ar_slot = idx;
+        if (s.has_arabic) {
+            if (any_ar_slot < 0) any_ar_slot = idx;
+            if (!s.has_latin && dedicated_ar_slot < 0) dedicated_ar_slot = idx;
+        }
+        if (s.has_preshaped && preshaped_slot < 0) preshaped_slot = idx;
+        slots.push_back(s);
+        return true;
+    }
+
+    // O(1) script-aware font selection without flipping load_flags or thrashing HarfBuzz cache.
+    FontSlot* pick_font_for_run(const ScriptRun& run, int px_size) {
+        if (slots.empty()) return nullptr;
+        FontSlot* chosen = nullptr;
+
+        if (run.script == ScriptKind::Bengali) {
+            // Strictly prefer real OpenType GSUB (bng2/beng) fonts over cmap-only fonts!
+            if (ot_bn_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(ot_bn_slot)];
+            } else if (dedicated_bn_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(dedicated_bn_slot)];
+            } else if (any_bn_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(any_bn_slot)];
+            }
+        } else if (run.script == ScriptKind::PreShaped) {
+            if (preshaped_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(preshaped_slot)];
+            }
+        } else if (run.script == ScriptKind::Arabic) {
+            if (ot_ar_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(ot_ar_slot)];
+            } else if (dedicated_ar_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(dedicated_ar_slot)];
+            } else if (any_ar_slot >= 0) {
+                chosen = &slots[static_cast<size_t>(any_ar_slot)];
+            }
+            // Verify sample codepoint exists; only fall back to scanning if missing (rare Quranic mark)
+            if (chosen) {
+                uint32_t sample_cp = first_meaningful_cp(run.text);
+                if (sample_cp != 0 && FT_Get_Char_Index(chosen->ft, sample_cp) == 0) {
+                    chosen = nullptr;
+                }
+            }
+            if (!chosen) {
+                auto covers_run = [&](const FontSlot& s) {
+                    size_t p = 0;
+                    while (p < run.text.size()) {
+                        uint32_t cp = next_utf8(run.text, p);
+                        if (cp > 0x20 && FT_Get_Char_Index(s.ft, cp) == 0) return false;
+                    }
+                    return true;
+                };
+                for (auto& s : slots) {
+                    if (s.has_arabic && covers_run(s)) {
+                        chosen = &s;
+                        break;
+                    }
+                }
+                if (!chosen) {
+                    uint32_t sample_cp = first_meaningful_cp(run.text);
+                    for (auto& s : slots) {
+                        if (s.has_arabic && (sample_cp == 0 || FT_Get_Char_Index(s.ft, sample_cp) != 0)) {
+                            chosen = &s;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!chosen) {
+            uint32_t sample_cp = first_meaningful_cp(run.text);
+            chosen = &slots[0];
+            if (sample_cp != 0 && FT_Get_Char_Index(chosen->ft, sample_cp) == 0) {
+                for (size_t i = 1; i < slots.size(); ++i) {
+                    if (FT_Get_Char_Index(slots[i].ft, sample_cp) != 0) {
+                        chosen = &slots[i];
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Only update pixel size when size actually changes (never flip load_flags!).
+        if (chosen->px_size != px_size) {
+            FT_Set_Pixel_Sizes(chosen->ft, 0, static_cast<FT_UInt>(px_size));
+            chosen->px_size = px_size;
+            hb_ft_font_changed(chosen->hb);
+        }
+        return chosen;
+    }
+
+    int shape_run(const ScriptRun& run, int px_size, int letter_spacing_px,
+                  FontSlot*& out_slot, unsigned int& out_count,
+                  hb_glyph_info_t*& out_infos, hb_glyph_position_t*& out_pos,
+                  int& out_extra_sp) {
+        out_slot = pick_font_for_run(run, px_size);
+        out_extra_sp = 0;
+        if (!out_slot) {
+            out_count = 0;
+            return 0;
+        }
+        hb_buffer_clear_contents(hb_buf);
+        hb_buffer_add_utf8(hb_buf, run.text.c_str(), static_cast<int>(run.text.size()), 0,
+                           static_cast<int>(run.text.size()));
+
+        if (run.script == ScriptKind::Arabic) {
+            hb_buffer_set_direction(hb_buf, HB_DIRECTION_RTL);
+            hb_buffer_set_script(hb_buf, HB_SCRIPT_ARABIC);
+            hb_buffer_set_language(hb_buf, hb_language_from_string("ar", 2));
+        } else if (run.script == ScriptKind::Bengali) {
+            hb_buffer_set_direction(hb_buf, HB_DIRECTION_LTR);
+            hb_buffer_set_script(hb_buf, HB_SCRIPT_BENGALI);
+            hb_buffer_set_language(hb_buf, hb_language_from_string("bn", 2));
+        } else if (run.script == ScriptKind::PreShaped) {
+            hb_buffer_set_direction(hb_buf, HB_DIRECTION_LTR);
+            hb_buffer_set_script(hb_buf, HB_SCRIPT_LATIN);
+            out_extra_sp = 0;  // Never break pre-shaped Bangla matra bars
+        } else {
+            hb_buffer_set_direction(hb_buf, HB_DIRECTION_LTR);
+            hb_buffer_set_script(hb_buf, HB_SCRIPT_LATIN);
+            uint32_t cp = first_meaningful_cp(run.text);
+            if (!is_preshaped_script(cp)) out_extra_sp = letter_spacing_px;
+        }
+        hb_shape(out_slot->hb, hb_buf, nullptr, 0);
+
+        out_infos = hb_buffer_get_glyph_infos(hb_buf, &out_count);
+        out_pos = hb_buffer_get_glyph_positions(hb_buf, &out_count);
+        int adv_26_6 = 0;
+        for (unsigned int i = 0; i < out_count; ++i) adv_26_6 += out_pos[i].x_advance;
+        int w = (adv_26_6 + 32) >> 6;
+        if (out_extra_sp > 0 && out_count > 1) {
+            w += static_cast<int>(out_count - 1) * out_extra_sp;
+        }
+        return w;
+    }
+
+    const CachedShapedWord& get_shaped_word(const std::string& word, int px_size, int letter_spacing_px) {
+        if (word_cache_px != px_size || word_cache_lsp != letter_spacing_px) {
+            shaped_word_cache.clear();
+            shaped_word_order.clear();
+            word_cache_px = px_size;
+            word_cache_lsp = letter_spacing_px;
+        }
+        auto wit = shaped_word_cache.find(word);
+        if (wit != shaped_word_cache.end()) return wit->second;
+
+        CachedShapedWord entry;
+        auto runs = split_script_runs(word);
+        entry.runs.reserve(runs.size());
+        int total_w = 0;
+        for (const auto& r : runs) {
+            FontSlot* slot = nullptr;
+            unsigned int cnt = 0;
+            hb_glyph_info_t* infos = nullptr;
+            hb_glyph_position_t* pos = nullptr;
+            int esp = 0;
+            total_w += shape_run(r, px_size, letter_spacing_px, slot, cnt, infos, pos, esp);
+            if (!slot || cnt == 0) continue;
+            ShapedRun sr;
+            sr.slot_idx = slot_index(slot);
+            sr.extra_sp = static_cast<int16_t>(esp);
+            sr.glyphs.resize(cnt);
+            for (unsigned int g = 0; g < cnt; ++g) {
+                sr.glyphs[g] = {infos[g].codepoint, pos[g].x_offset, pos[g].y_offset,
+                                pos[g].x_advance, pos[g].y_advance};
+            }
+            entry.runs.push_back(std::move(sr));
+        }
+        entry.advance_px = total_w;
+
+        // Evict oldest 256 entries instead of wiping the entire cache!
+        if (shaped_word_cache.size() >= kMaxCachedWords) {
+            for (size_t k = 0; k < 256 && !shaped_word_order.empty(); ++k) {
+                shaped_word_cache.erase(shaped_word_order.front());
+                shaped_word_order.pop_front();
+            }
+        }
+        shaped_word_order.push_back(word);
+        auto res = shaped_word_cache.emplace(word, std::move(entry));
+        return res.first->second;
+    }
+
+    int measure_word(const std::string& word, int px_size, int letter_spacing_px) {
+        if (slots.empty() || word.empty()) return 0;
+        // Fast ASCII Latin path: direct cached advance lookup (zero heap allocs, zero HarfBuzz)
+        if (slots[0].has_latin && is_pure_ascii_word(word)) {
+            FontSlot& s0 = slots[0];
+            ensure_ascii_metrics(s0, px_size);
+            int32_t adv_26_6 = 0;
+            FT_UInt prev_gid = 0;
+            bool ok = true;
+            for (unsigned char c : word) {
+                FT_UInt gid = s0.ascii_gid[c];
+                if (gid == 0) {
+                    ok = false;
+                    break;
+                }
+                if (prev_gid && s0.has_kerning) {
+                    FT_Vector kv{};
+                    if (FT_Get_Kerning(s0.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0) {
+                        adv_26_6 += static_cast<int32_t>(kv.x);
+                    }
+                }
+                adv_26_6 += s0.ascii_adv_26_6[c];
+                prev_gid = gid;
+            }
+            if (ok) {
+                int w = (adv_26_6 + 32) >> 6;
+                if (letter_spacing_px > 0 && word.size() > 1) {
+                    w += static_cast<int>(word.size() - 1) * letter_spacing_px;
+                }
+                return w;
+            }
+        }
+        return get_shaped_word(word, px_size, letter_spacing_px).advance_px;
+    }
+};
+
+
+}  // namespace avocado

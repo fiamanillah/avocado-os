@@ -1,0 +1,396 @@
+#include <zlib.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "avocado/engine/epub/book_cache.h"
+#include "avocado/engine/epub/book_progress.h"
+#include "avocado/engine/epub/epub_book.h"
+#include "avocado/engine/epub/epub_internal.h"
+#include "avocado/engine/epub/page_renderer.h"
+#include "tests/test_common.h"
+
+namespace fs = std::filesystem;
+
+static void test_progress_store_and_subfolder_hashes() {
+    avocado::test::TempDir tmp("avocado_test_prog");
+    avocado::BookProgressStore store(tmp.str());
+
+    avocado::BookProgress w;
+    w.chapter_idx = 3;
+    w.page_idx = 7;
+    w.progress_pct = 42;
+    w.reading_seconds = 900;
+    w.bookmarks.push_back({3, 7, "Waste no more time arguing"});
+    TEST_CHECK(store.save("/sdcard/books/Meditations.epub", w));
+
+    avocado::BookProgress r;
+    TEST_CHECK(store.load("/sdcard/books/Meditations.epub", r));
+    TEST_CHECK(r.chapter_idx == 3 && r.page_idx == 7 && r.progress_pct == 42);
+    TEST_CHECK(r.bookmarks.size() == 1 && r.bookmarks[0].excerpt == "Waste no more time arguing");
+
+    // Preload + invalidate_cache
+    avocado::BookProgressStore ps2(tmp.str());
+    ps2.preload_dir();
+    uint8_t pct = 0;
+    uint64_t ts = 0;
+    bool started = false;
+    TEST_CHECK(ps2.get_summary("/sdcard/books/Meditations.epub", pct, ts, nullptr, &started));
+    TEST_CHECK(pct == 42 && started);
+    TEST_CHECK(!ps2.get_summary("/sdcard/books/never_opened.epub", pct, ts, nullptr, &started));
+    TEST_CHECK(store.remove_record("/sdcard/books/Meditations.epub"));
+    ps2.invalidate_cache();
+    ps2.preload_dir();
+    TEST_CHECK(!ps2.get_summary("/sdcard/books/Meditations.epub", pct, ts, nullptr, &started));
+
+    // Subfolder hash separation + reset updated_ts == 0 persistence
+    std::string pa = (tmp.path() / "books/A/01.txt").string();
+    std::string pb = (tmp.path() / "books/B/01.txt").string();
+    TEST_CHECK(avocado::BookProgressStore::hash_book_filename(pa) !=
+               avocado::BookProgressStore::hash_book_filename(pb));
+    avocado::BookProgress prog_a, prog_b;
+    prog_a.book_path = pa; prog_a.progress_pct = 55;
+    prog_b.book_path = pb; prog_b.progress_pct = 0; prog_b.updated_ts = 0;
+    TEST_CHECK(store.save(pa, prog_a) && store.save(pb, prog_b));
+    store.invalidate_cache();
+    avocado::BookProgress la, lb;
+    TEST_CHECK(store.load(pa, la) && la.progress_pct == 55 && la.updated_ts > 0);
+    TEST_CHECK(store.load(pb, lb) && lb.progress_pct == 0 && lb.updated_ts == 0);
+}
+
+static void test_real_epubs_and_corrupt_resilience() {
+    avocado::test::TempDir tmp("avocado_test_bad_epub");
+    tmp.write_file("corrupt.epub", "PK\x03\x04TRUNCATED_GARBAGE");
+    tmp.write_file("empty.txt", "");
+    avocado::BookDocument bad;
+    TEST_CHECK(!bad.open((tmp.path() / "corrupt.epub").string()));
+    TEST_CHECK(!bad.open((tmp.path() / "missing.epub").string()));
+
+    avocado::BookDocument empty_txt;
+    if (empty_txt.open((tmp.path() / "empty.txt").string())) {
+        std::vector<avocado::Paragraph> p;
+        empty_txt.load_chapter(0, p);
+    }
+
+    avocado::PageRenderer renderer;
+    avocado::RenderStyle style;
+    style.primary_font_path = "simulator/sim_sdcard/fonts/UnifiedReader-AllInOne.ttf";
+    style.fallback_font_paths = {"assets/fonts/NotoSerif-Regular.ttf"};
+    TEST_CHECK(renderer.configure(style));
+
+    const char* epubs[] = {
+        "simulator/sim_sdcard/books/English/Deep Work.epub",
+        "simulator/sim_sdcard/books/Bangla/Paradoxical Sajid.epub",
+        "simulator/sim_sdcard/books/Islamic/The Clear Quran - A Thematic English Translation_ English with Arabic Text _ Side By Side.epub",
+    };
+
+    for (const char* path : epubs) {
+        if (!fs::exists(path)) continue;
+        avocado::BookDocument doc;
+        TEST_CHECK(doc.open(path));
+        TEST_CHECK(doc.chapter_count() > 0 && !doc.toc().empty());
+
+        std::vector<avocado::Paragraph> paras;
+        int ch = std::min(2, doc.chapter_count() - 1);
+        TEST_CHECK(doc.load_chapter(ch, paras) && !paras.empty());
+
+        std::vector<avocado::RenderedPage> pages;
+        renderer.paginate(paras, pages);
+        TEST_CHECK(!pages.empty());
+
+        std::vector<avocado::WordBox> boxes;
+        const lv_image_dsc_t* dsc = renderer.render_page(pages[0], boxes);
+        TEST_CHECK(dsc != nullptr && dsc->data != nullptr && !boxes.empty());
+
+        size_t ink_pixels = 0;
+        for (size_t i = 0; i < dsc->data_size; ++i) {
+            if (dsc->data[i] < 200) ++ink_pixels;
+        }
+        TEST_CHECK(ink_pixels > 500);
+
+        // Preload page-0 + O(1) adopt matches full paginate
+        std::vector<avocado::RenderedPage> pre, adopted;
+        TEST_CHECK(renderer.preload_chapter_first_page(paras, pre));
+        TEST_CHECK(renderer.adopt_preloaded_chapter(paras, adopted, std::move(pre)));
+        TEST_CHECK(!adopted.empty() && adopted[0].first_excerpt == pages[0].first_excerpt);
+        renderer.paginate_to_end(adopted);
+        TEST_CHECK(adopted.size() == pages.size());
+    }
+
+    // In-book search (valid + empty query)
+    if (fs::exists("simulator/sim_sdcard/books/English/Deep Work.epub")) {
+        avocado::BookDocument doc;
+        TEST_CHECK(doc.open("simulator/sim_sdcard/books/English/Deep Work.epub"));
+        std::vector<avocado::BookSearchHit> hits;
+        doc.search_text("attention", hits, 10);
+        TEST_CHECK(!hits.empty() && !hits[0].snippet.empty());
+        hits.clear();
+        doc.search_text("", hits, 10);
+        TEST_CHECK(hits.empty());
+    }
+}
+
+static void test_epub_links_footnotes_and_real_quran() {
+    avocado::test::TempDir ftmp("avocado_test_links_fn");
+    std::string epub_p = (ftmp.path() / "links.epub").string();
+    {
+        auto put_u16 = [](std::string& b, uint16_t v) {
+            b.push_back(static_cast<char>(v & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto put_u32 = [](std::string& b, uint32_t v) {
+            for (int s = 0; s < 32; s += 8) b.push_back(static_cast<char>((v >> s) & 0xFF));
+        };
+        std::vector<std::pair<std::string, std::string>> entries = {
+            {"mimetype", "application/epub+zip"},
+            {"META-INF/container.xml",
+             "<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles>"
+             "<rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>"},
+            {"OEBPS/content.opf",
+             "<package><metadata><dc:title>Links Test</dc:title><dc:creator>Author</dc:creator></metadata>"
+             "<manifest>"
+             "<item id=\"toc\" href=\"toc.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "<item id=\"c1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "<item id=\"nt\" href=\"My%20Notes.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "</manifest><spine><itemref idref=\"toc\"/><itemref idref=\"c1\"/><itemref idref=\"nt\"/></spine></package>"},
+            {"OEBPS/toc.xhtml",
+             "<html><body><h1>Contents</h1><ul>"
+             "<li><a href=\"ch1.xhtml\"><span>Chapter 1</span> — The Boy Who Lived</a></li>"
+             "<li><a href=\"ch1.xhtml#filepos10016\">Anchor Jump</a></li>"
+             "<li><a href=\"https://example.com\">External Ignored</a></li>"
+             "</ul></body></html>"},
+            {"OEBPS/ch1.xhtml",
+             "<html><body>"
+             "<p id=\"filepos10016\"></p><p>Chapter 1 starts here with a reference"
+             " <sup class=\"n\"><a class=\"noteref\" href=\"My%20Notes.xhtml#note_1\">1</a></sup>"
+             " and <a href=\"My%20Notes.xhtml#en_2\"><sup>2</sup></a>"
+             " and <a href=\"#inline_fn\">[391]</a>.</p>"
+             "<aside id=\"inline_fn\"><p>Inline footnote body text explaining the verse.</p></aside>"
+             "</body></html>"},
+            {"OEBPS/My Notes.xhtml",
+             "<html><body>"
+             "<p id=\"note_1\">First note with বাংলা ব্যাখ্যা included here.</p>"
+             "<p id=\"en_2\">Second endnote explanation.</p>"
+             "</body></html>"},
+        };
+        std::string body, cd;
+        for (const auto& kv : entries) {
+            const uint32_t off = static_cast<uint32_t>(body.size());
+            const uint32_t crc = static_cast<uint32_t>(
+                crc32(0L, reinterpret_cast<const Bytef*>(kv.second.data()),
+                      static_cast<uInt>(kv.second.size())));
+            const uint32_t sz = static_cast<uint32_t>(kv.second.size());
+            const uint16_t nlen = static_cast<uint16_t>(kv.first.size());
+            put_u32(body, 0x04034b50u); put_u16(body, 20); put_u16(body, 0); put_u16(body, 0);
+            put_u16(body, 0); put_u16(body, 0); put_u32(body, crc); put_u32(body, sz); put_u32(body, sz);
+            put_u16(body, nlen); put_u16(body, 0);
+            body += kv.first; body += kv.second;
+            put_u32(cd, 0x02014b50u); put_u16(cd, 20); put_u16(cd, 20); put_u16(cd, 0); put_u16(cd, 0);
+            put_u16(cd, 0); put_u16(cd, 0); put_u32(cd, crc); put_u32(cd, sz); put_u32(cd, sz);
+            put_u16(cd, nlen); put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0);
+            put_u32(cd, 0); put_u32(cd, off);
+            cd += kv.first;
+        }
+        const uint32_t cd_off = static_cast<uint32_t>(body.size());
+        const uint32_t cd_sz = static_cast<uint32_t>(cd.size());
+        const uint16_t n_ent = static_cast<uint16_t>(entries.size());
+        body += cd;
+        put_u32(body, 0x06054b50u); put_u16(body, 0); put_u16(body, 0);
+        put_u16(body, n_ent); put_u16(body, n_ent);
+        put_u32(body, cd_sz); put_u32(body, cd_off); put_u16(body, 0);
+        std::ofstream zf(epub_p, std::ios::binary | std::ios::trunc);
+        zf.write(body.data(), static_cast<std::streamsize>(body.size()));
+    }
+
+    avocado::BookDocument doc;
+    TEST_CHECK(doc.open(epub_p));
+    TEST_CHECK(doc.chapter_count() == 3);
+    TEST_CHECK(doc.find_chapter_by_href("OEBPS/ch1.xhtml") == 1);
+    TEST_CHECK(doc.find_chapter_by_href("OEBPS/My Notes.xhtml") == 2);
+    TEST_CHECK(doc.find_chapter_by_href("OEBPS/missing.xhtml") == -1);
+
+    std::vector<avocado::Paragraph> toc_paras, c1_paras;
+    TEST_CHECK(doc.load_chapter(0, toc_paras) && toc_paras.size() >= 4);
+    TEST_CHECK(toc_paras[1].links.size() == 1 && toc_paras[1].links[0].target_href == "OEBPS/ch1.xhtml");
+    TEST_CHECK(!toc_paras[1].links[0].is_footnote);
+    TEST_CHECK(toc_paras[2].links.size() == 1 && toc_paras[2].links[0].fragment == "filepos10016");
+    TEST_CHECK(toc_paras[3].links.empty());
+
+    TEST_CHECK(doc.load_chapter(1, c1_paras) && !c1_paras.empty());
+    TEST_CHECK(std::find(c1_paras[0].anchor_ids.begin(), c1_paras[0].anchor_ids.end(), "filepos10016") !=
+               c1_paras[0].anchor_ids.end());
+    TEST_CHECK(c1_paras[0].links.size() == 3);
+
+    std::string ftitle, fbody;
+    int fch = -1, fpa = -1;
+    TEST_CHECK(doc.resolve_footnote(1, "OEBPS/My Notes.xhtml", "note_1", ftitle, fbody, fch, fpa, &c1_paras));
+    TEST_CHECK(fch == 2 && fpa == 0 && fbody.find("বাংলা") != std::string::npos);
+    TEST_CHECK(doc.resolve_footnote(1, "", "inline_fn", ftitle, fbody, fch, fpa, &c1_paras));
+    TEST_CHECK(fch == 1 && fpa == 1 && fbody.find("Inline footnote") != std::string::npos);
+
+    avocado::PageRenderer pr;
+    avocado::RenderStyle rs;
+    rs.primary_font_path = "assets/fonts/NotoSans-Regular.ttf";
+    if (fs::exists(rs.primary_font_path)) {
+        pr.configure(rs);
+        std::vector<avocado::RenderedPage> pages;
+        pr.paginate(c1_paras, pages);
+        TEST_CHECK(!pages.empty() && !pages[0].links.empty());
+        std::vector<avocado::WordBox> wbs;
+        pr.render_page(pages[0], wbs);
+        int fn_words = 0;
+        for (const auto& wb : wbs) {
+            if (wb.link_idx >= 0 && pages[0].links[static_cast<size_t>(wb.link_idx)].is_footnote) ++fn_words;
+        }
+        TEST_CHECK(fn_words >= 3 && avocado::PageRenderer::find_page_for_para(pages, 1) >= 0);
+    }
+
+    const std::string qpath =
+        "simulator/sim_sdcard/books/Islamic/The Clear Quran - A Thematic English Translation_ English with Arabic Text _ Side By Side.epub";
+    if (fs::exists(qpath)) {
+        avocado::BookDocument qdoc;
+        TEST_CHECK(qdoc.open(qpath));
+        bool found_fn = false, resolved_fn = false;
+        std::vector<avocado::Paragraph> qparas;
+        const int lim = std::min(qdoc.chapter_count(), 40);
+        for (int ch = 0; ch < lim && !resolved_fn; ++ch) {
+            if (!qdoc.load_chapter(ch, qparas)) continue;
+            for (const auto& p : qparas) {
+                for (const auto& il : p.links) {
+                    if (!il.is_footnote || il.fragment.empty()) continue;
+                    found_fn = true;
+                    std::string ft, fb;
+                    int tch = -1, tp = -1;
+                    if (qdoc.resolve_footnote(ch, il.target_href, il.fragment, ft, fb, tch, tp, &qparas)) {
+                        resolved_fn = true;
+                        break;
+                    }
+                }
+                if (resolved_fn) break;
+            }
+        }
+        TEST_CHECK(found_fn && resolved_fn);
+    }
+}
+
+static void test_eidx_pidx_and_page_progress() {
+    avocado::test::TempDir v8tmp("avocado_test_eidx");
+    std::string sname;
+    float sidx = 0.0f;
+    TEST_CHECK(avocado::parse_series_from_name("Harry Potter Book 1.epub", sname, sidx));
+    TEST_CHECK(sidx == 1.0f && sname == "Harry Potter");
+    TEST_CHECK(avocado::parse_series_from_name("Paradoxical Sajid 2.epub", sname, sidx));
+    TEST_CHECK(sidx == 2.0f && sname == "Paradoxical Sajid");
+    TEST_CHECK(avocado::parse_series_from_name("হিমু খণ্ড ২.epub", sname, sidx));
+    TEST_CHECK(sidx == 2.0f && !sname.empty());
+
+    v8tmp.write_file("books/cache_test.epub", "placeholder bytes for cache validation");
+    const std::string fake_book = (v8tmp.path() / "books/cache_test.epub").string();
+    const std::string cache_dir = (v8tmp.path() / "cache").string();
+    fs::create_directories(cache_dir);
+
+    avocado::EpubIndexData ei;
+    ei.file_size = 1000; ei.mtime = 123456; ei.opf_dir = "OEBPS/";
+    ei.title = "Cache Test"; ei.author = "Tester"; ei.series = "Saga"; ei.series_index = 1.0f;
+    ei.spine_hrefs = {"OEBPS/ch1.xhtml"};
+    ei.chapter_bytes = {4096};
+    ei.zip_entries = {{"OEBPS/ch1.xhtml", {0, 4096, 4096, 0}}};
+    TEST_CHECK(avocado::save_epub_index(cache_dir, fake_book, ei));
+    avocado::EpubIndexData ei2;
+    TEST_CHECK(avocado::load_epub_index(cache_dir, fake_book, 1000, 123456, ei2));
+    TEST_CHECK(ei2.title == "Cache Test" && ei2.series == "Saga");
+    TEST_CHECK(!avocado::load_epub_index(cache_dir, fake_book, 999, 123456, ei2));
+    {
+        std::ofstream cf(avocado::epub_index_path(cache_dir, fake_book), std::ios::binary | std::ios::trunc);
+        cf << "BAD!";
+    }
+    TEST_CHECK(!avocado::load_epub_index(cache_dir, fake_book, 1000, 123456, ei2));
+
+    avocado::PaginationIndexData pi;
+    pi.file_size = 1000; pi.mtime = 123456; pi.layout_sig = 0xCAFEBABE12345678ULL;
+    pi.chapter_count = 3; pi.total_pages = 42; pi.chapter_pages = {10, 12, 20};
+    TEST_CHECK(avocado::save_pagination_index(cache_dir, fake_book, pi));
+    avocado::PaginationIndexData pi2;
+    TEST_CHECK(avocado::load_pagination_index(cache_dir, fake_book, 1000, 123456, pi.layout_sig, pi2));
+    TEST_CHECK(pi2.total_pages == 42 && pi2.chapter_pages[2] == 20);
+    TEST_CHECK(!avocado::load_pagination_index(cache_dir, fake_book, 1000, 123456, 0x1111ULL, pi2));
+    uint32_t peek_tot = 0; bool peek_done = false;
+    TEST_CHECK(avocado::peek_pagination_total_pages(cache_dir, fake_book, 1000, 123456, peek_tot, peek_done));
+    TEST_CHECK(peek_tot == 42 && peek_done);
+
+    // Weighted page progress & KoSync percentage mapping
+    std::vector<uint32_t> bytes = {500u, 1800u, 18000u};
+    std::unordered_map<int, int> known;
+    auto e0 = avocado::estimate_book_page_progress(bytes, known, 0, 0, 1);
+    TEST_CHECK(e0.current_page == 1 && e0.total_pages == 12 && e0.percent == 8);
+    known[1] = 1;
+    auto e2 = avocado::estimate_book_page_progress(bytes, known, 2, 5, 10);
+    TEST_CHECK(e2.current_page == 8 && e2.total_pages == 12 && e2.percent == 67);
+    auto elast = avocado::estimate_book_page_progress(bytes, known, 2, 9, 10);
+    TEST_CHECK(elast.current_page == 12 && elast.total_pages == 12 && elast.percent == 100);
+    std::vector<uint32_t> one_ch = {5400u};
+    auto es = avocado::estimate_book_page_progress(one_ch, {}, 0, 3, 10);
+    TEST_CHECK(es.current_page == 4 && es.total_pages == 10 && es.percent == 40);
+
+    int ch = -1; float ch_frac = -1.0f;
+    avocado::map_percentage_to_chapter_page(bytes, 0.5f, ch, ch_frac);
+    TEST_CHECK(ch == 2 && ch_frac > 0.35f && ch_frac < 0.55f);
+    avocado::map_percentage_to_chapter_page(bytes, 0.0f, ch, ch_frac);
+    TEST_CHECK(ch == 0 && ch_frac == 0.0f);
+    avocado::map_percentage_to_chapter_page(bytes, 1.0f, ch, ch_frac);
+    TEST_CHECK(ch == 2 && ch_frac >= 0.99f);
+}
+
+static void test_xhtml_css_xml_audit_fixes() {
+    // 1. Quoted attr= trap in get_attr_sv
+    TEST_CHECK(avocado::epub_internal::get_attr_sv("p data-x=\"foo align=left\" align=\"center\"", "align") == "center");
+    // 2. HTML comments with '>', <script> with '<', self-closing block align isolation
+    std::vector<avocado::Paragraph> paras;
+    const std::string xhtml =
+        "<html><head><title>T</title><script>if (a < b && c > d) x();</script></head>"
+        "<body><!-- check a > b -->"
+        "<div style=\"text-align:center\" />"
+        "<p>Clean body text</p>"
+        "</body></html>";
+    std::unordered_set<std::string> empty_classes;
+    avocado::epub_internal::parse_xhtml_to_paragraphs(xhtml, "", empty_classes, empty_classes, paras);
+    TEST_CHECK(paras.size() == 1);
+    TEST_CHECK(paras[0].text == "Clean body text");
+    TEST_CHECK(!paras[0].align_center);
+    // 3. CSS @media wrapper rules + comment stripping
+    std::unordered_set<std::string> centered, right;
+    avocado::epub_internal::parse_css_alignments(
+        "@media screen { /* .ignored { text-align: right; } */ .cbox { text-align: center; } }"
+        ".rbox { text-align: right; }",
+        centered, right);
+    TEST_CHECK(centered.count("cbox") == 1 && right.count("rbox") == 1 && right.count("ignored") == 0);
+    // 4. UTF-8 safe 120-byte subject truncation (no split multi-byte Bangla chars)
+    std::string opf = "<metadata>";
+    for (int i = 0; i < 12; ++i) {
+        opf += "<dc:subject>বাংলাদেশ" + std::to_string(i) + "</dc:subject>";
+    }
+    opf += "</metadata>";
+    std::string subj = avocado::epub_internal::extract_subjects(opf);
+    TEST_CHECK(subj.size() <= 120);
+    // Verify trailing UTF-8 sequence is valid (no dangling continuation/lead byte)
+    size_t i = 0;
+    while (i < subj.size()) {
+        unsigned char c = static_cast<unsigned char>(subj[i]);
+        size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0 ? 2 : ((c & 0xF0) == 0xE0 ? 3 : 4));
+        TEST_CHECK(i + len <= subj.size());
+        i += len;
+    }
+}
+
+int main() {
+    TEST_CASE("progress_store_and_subfolder_hashes", test_progress_store_and_subfolder_hashes);
+    TEST_CASE("real_epubs_and_corrupt_resilience", test_real_epubs_and_corrupt_resilience);
+    TEST_CASE("epub_links_footnotes_and_real_quran", test_epub_links_footnotes_and_real_quran);
+    TEST_CASE("eidx_pidx_and_page_progress", test_eidx_pidx_and_page_progress);
+    TEST_CASE("xhtml_css_xml_audit_fixes", test_xhtml_css_xml_audit_fixes);
+    return avocado::test::finish("test_epub_book");
+}

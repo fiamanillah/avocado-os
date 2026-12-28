@@ -1,0 +1,2416 @@
+#!/usr/bin/env python3
+"""Stage pinned CloudZao v2.0.93 + Monoleaf base + Avocado OS portable code, HarfBuzz & EspHal into build-fw/stage/."""
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+UP_CLOUDZAO = ROOT / "upstream" / "cloudzao"
+UP_MONOLEAF = ROOT / "upstream" / "monoleaf" / "overlay"
+UP_HARFBUZZ = ROOT / "upstream" / "harfbuzz"
+AVOCADO_SRC = ROOT / "avocado"
+FW_OVERLAY = ROOT / "firmware" / "overlay"
+STAGE_DIR = Path(os.environ["AVOCADO_STAGE_DIR"]) if os.environ.get("AVOCADO_STAGE_DIR") else (ROOT / "build-fw" / "stage")
+
+
+def copy_tree(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        if ".git" in rel.parts or "__pycache__" in rel.parts:
+            continue
+        target = dst / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
+
+def patch_main_cmake(stage_dir: Path) -> None:
+    cmake = stage_dir / "main" / "CMakeLists.txt"
+    if not cmake.exists():
+        return
+    txt = cmake.read_text(encoding="utf-8")
+    if "avocado_sources.cmake" in txt:
+        return
+
+    # Add harfbuzz & libpng to REQUIRES/PRIV_REQUIRES so ESP-IDF component dependency graph resolves them
+    if "PRIV_REQUIRES" in txt and "harfbuzz" not in txt:
+        txt = txt.replace("PRIV_REQUIRES", "PRIV_REQUIRES harfbuzz espressif__libpng", 1)
+
+    # Strip Camera, Cellular/NT26, Opus, ELF loader, and all legacy CloudZao/Monoleaf UI & AI modules.
+    # Frees ~1.5+ MiB flash in ota_0 and guarantees zero non-Avocado UI or unused hardware drivers link in.
+    for dead_line in [
+        # Board-level Camera & Cellular drivers
+        '    "boards/common/board/dual_network_board.cc"\n',
+        '    "boards/common/board/nt26_board.cc"\n',
+        '    "boards/common/board/uart_eth_modem.cc"\n',
+        '    "boards/common/monitor/system_monitor.cc"\n',
+        '        boards/common/camera/dvp/dvp_camera.cc\n',
+        '        boards/common/camera/dvp/dvp_camera_adapter.cc\n',
+        '        boards/common/camera/dvp/capture_adapter.cc\n',
+        '        esp_driver_cam\n',
+        # Unused feature services & IME
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/cloud/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/ime/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/audiobook/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/checklist/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/ime/*/*.cc"\n',
+        # Legacy CloudZao app, OTA, AI conversation, Opus audio pipeline, MCP, diagnostics
+        '        "business/conversation/assistant_chat_store.cc"\n',
+        '        "sysmgmt/application.cc"\n',
+        '        "sysmgmt/update/firmware_update.cc"\n',
+        '        "sysmgmt/update/bt_chip_update.cc"\n',
+        '        "business/conversation/chat_activation.cc"\n',
+        '        "business/conversation/conversation_controller.cc"\n',
+        '        "business/conversation/conversation_settings.cc"\n',
+        '        "business/conversation/conversation_photo.cc"\n',
+        '        "business/conversation/conversation_protocol.cc"\n',
+        '        "business/conversation/conversation_question.cc"\n',
+        '        "business/conversation/conversation_text.cc"\n',
+        '        "business/conversation/activation_polling.cc"\n',
+        '        "sysmgmt/audio/audio_runtime.cc"\n',
+        '        "business/diagnostics/log_upload.cc"\n',
+        '        "business/diagnostics/aging_test.cc"\n',
+        '        "business/diagnostics/cell_diagnostic.cc"\n',
+        '        "business/diagnostics/camera_diagnostic.cc"\n',
+        '        "business/mcp_tool/mcp_tools.cc"\n',
+        '        "business/yunxin_binding/yunxin_binding.cc"\n',
+        '        "infra/network/device_config_client.cc"\n',
+        '        "infra/ota/firmware_image.cc"\n',
+        '        "infra/ota/firmware_ignore.cc"\n',
+        '        "infra/protocols/mcp/mcp_server.cc"\n',
+        '        "business/conversation/vision/camera_vision.cc"\n',
+        '        "infra/audio/audio_service.cc"\n',
+        '        "infra/audio/audio_service_capture.cc"\n',
+        '        "infra/audio/processors/pcm_audio_processor.cc"\n',
+        # Legacy CloudZao/Monoleaf UI & Cellular apps
+        '        "ui/apps/checklist/checklist_screen.cc"\n',
+        '        "ui/apps/files/files_screen.cc"\n',
+        '        ${PROTOCOL_SRCS}\n',
+        '        ${A2UI_SRCS}\n',
+        '        ${ASSISTANT_SCREEN_SRCS}\n',
+        '        ${BOOK_SCREEN_SRCS}\n',
+        '        ${CLOUD_SCREEN_SRCS}\n',
+        '        ${WALLPAPER_SCREEN_SRCS}\n',
+        '        ${CELLULAR_APP_SRCS}\n',
+        '        ${READER_SRCS}\n',
+        '        ${OTA_UI_SRCS}\n',
+        '        ${HOME_SCREEN_SRCS}\n',
+        '        ${APP_STORE_SRCS}\n',
+        '        ${WORKBUDDY_SRCS}\n',
+        '        ${SETTINGS_SCREEN_SRCS}\n',
+        '        ${BLUETOOTH_SCREEN_SRCS}\n',
+        '        ${NETWORK_SCREEN_SRCS}\n',
+    ]:
+        txt = txt.replace(dead_line, '')
+
+    # Drop unused private components (ELF loader, Opus codecs).
+    # Keep esp-ml307 in PRIV_REQUIRES purely for board.h's NetworkInterface/http.h headers;
+    # nt26_board.cc & dual_network_board.cc are stripped so LTO dead-strips all cellular code.
+    for dead_dep in [" 78__esp-opus-encoder", " 78__esp-opus"]:
+        txt = txt.replace(dead_dep, "")
+
+    hook = (
+        '\n# --- Avocado OS portable sources & EspHal ---\n'
+        'include("${CMAKE_CURRENT_LIST_DIR}/avocado_sources.cmake")\n'
+        'target_sources(${COMPONENT_LIB} PRIVATE ${AVOCADO_SRCS})\n'
+        'target_include_directories(${COMPONENT_LIB} PRIVATE ${AVOCADO_INCLUDE_DIRS})\n'
+        'target_compile_definitions(${COMPONENT_LIB} PRIVATE AVOCADO_TARGET_ESP32S31=1)\n'
+    )
+    anchor = "target_compile_definitions(${COMPONENT_LIB} PRIVATE"
+    idx = txt.find(anchor)
+    if idx != -1:
+        txt = txt[:idx] + hook + "\n" + txt[idx:]
+    else:
+        txt += hook
+    cmake.write_text(txt, encoding="utf-8")
+
+
+def patch_idf61_compat(stage_dir: Path) -> None:
+    """Adapt ESP-IDF v6.1.1 HAL API updates in staged CloudZao drivers."""
+    uhci = stage_dir / "components" / "78__uart-uhci" / "src" / "uart_uhci.cc"
+    if uhci.exists():
+        txt = uhci.read_text(encoding="utf-8")
+        old = "gdma_get_alignment_constraints(rx_dma_chan_, &rx_int_mem_align_, &rx_ext_mem_align_);"
+        new = (
+            "gdma_channel_alignment_info_t rx_align_info = {};\n"
+            "    gdma_get_channel_alignment_constraints(rx_dma_chan_, &rx_align_info);\n"
+            "    rx_int_mem_align_ = rx_align_info.int_mem_alignment;\n"
+            "    rx_ext_mem_align_ = rx_align_info.ext_enc_mem_alignment;"
+        )
+        if old in txt:
+            uhci.write_text(txt.replace(old, new), encoding="utf-8")
+
+    lcd = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_lcd" / "lcd_driver.c"
+    if lcd.exists():
+        txt = lcd.read_text(encoding="utf-8")
+        txt = txt.replace(
+            "lcd_ll_select_clk_src(lcd.hal.dev, LCD_CLK_SRC_DEFAULT);",
+            "lcd_ll_select_clk_src(0, LCD_CLK_SRC_DEFAULT);",
+            1,
+        )
+        txt = txt.replace(
+            "lcd_ll_set_group_clock_coeff(\n            lcd.hal.dev,",
+            "lcd_ll_set_group_clock_coeff(\n            0,",
+            1,
+        )
+        lcd.write_text(txt, encoding="utf-8")
+
+    # Uncap Light Mode active CPU (320 MHz burst on touch/render, auto-drops to 53 MHz idle for battery life)
+    board_cfg = stage_dir / "main" / "boards" / "metalio-e-ink4-plus" / "config.h"
+    if board_cfg.exists():
+        txt = board_cfg.read_text(encoding="utf-8")
+        txt = txt.replace(
+            "#define BOARD_CPU_SAVING_MHZ {320, 160, 53}",
+            "#define BOARD_CPU_SAVING_MHZ {320, 320, 53}",
+            1,
+        )
+        board_cfg.write_text(txt, encoding="utf-8")
+
+    # Upgrade spatial_wipe.h to 12 bands (~57px strips at 85 Hz) and zero ALL unchanged pixels (g*17).
+    spatial_wipe_h = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "spatial_wipe.h"
+    if spatial_wipe_h.exists():
+        sw_txt = spatial_wipe_h.read_text(encoding="utf-8")
+        sw_txt = sw_txt.replace("    for(int band=0;band<10;++band) {", "    for(int band=0;band<12;++band) {")
+        sw_txt = sw_txt.replace(
+            "        band_lut[255]=0;\n",
+            "        const uint8_t blk_act=band_lut[15];\n"
+            "        memset(band_lut,blk_act==1 ? 1 : 0,16);\n"
+            "        for(int g=1;g<16;++g) band_lut[g*17]=0;\n",
+            1,
+        )
+        sw_txt = sw_txt.replace(
+            "    for(int i=0;i<size;++i) bands[i]=(reverse ? size-1-i : i)*10/size;",
+            "    for(int i=0;i<size;++i) bands[i]=(reverse ? size-1-i : i)*12/size;",
+            1,
+        )
+        spatial_wipe_h.write_text(sw_txt, encoding="utf-8")
+
+    my_wf_h = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "waveforms" / "my_waveform.h"
+    if my_wf_h.exists():
+        wfh_txt = my_wf_h.read_text(encoding="utf-8")
+        for old_decl in [
+            "/** @brief 获取黑白切页的条带擦白与重绘波形 */\nconst EpdWaveform* my_waveform_wipe_reveal(void);\n\n",
+            "/** @brief 获取黑白切页使用的短条带擦白与重绘波形 */\nconst EpdWaveform* my_waveform_wipe_reveal_short(void);\n\n",
+            "/**\n * @brief 获取指定刷新档位的 DU 擦白与 GL 灰阶重绘波形\n * @note 空间条带延迟由渲染器添加，不占用灰阶索引\n */\nconst EpdWaveform* my_waveform_wipe_gl(int profile);\n\n",
+        ]:
+            wfh_txt = wfh_txt.replace(old_decl, "")
+        my_wf_h.write_text(wfh_txt, encoding="utf-8")
+
+    my_wf_c = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "waveforms" / "my_waveform.c"
+    if my_wf_c.exists():
+        wf_txt = my_wf_c.read_text(encoding="utf-8")
+        wipe_start = wf_txt.find("// Binary page navigation: each band starts one phase later.")
+        wipe_end = wf_txt.find("static void short_du_build(void) {")
+        if wipe_start != -1 and wipe_end > wipe_start:
+            wf_txt = wf_txt[:wipe_start] + wf_txt[wipe_end:]
+        elif "my_waveform_wipe_reveal" in wf_txt:
+            raise RuntimeError("apply_overlay: missing my_waveform.c wipe block anchor")
+        wf_txt = wf_txt.replace("static void wipe_build(void);\n", "")
+        wf_txt = wf_txt.replace("    wipe_build();\n", "")
+        my_wf_c.write_text(wf_txt, encoding="utf-8")
+
+    def replace_req(src: str, old: str, new: str, label: str) -> str:
+        if old in src:
+            return src.replace(old, new, 1)
+        if new in src:
+            return src
+        raise RuntimeError(f"apply_overlay: missing {label} anchor")
+
+    # Replace 320 MHz vTaskDelay(0) phase-pacing busy-loop with timer+semaphore block (keep spatial LUT hooks intact).
+    rlcd = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_lcd" / "render_lcd.c"
+    if rlcd.exists():
+        rlcd_txt = rlcd.read_text(encoding="utf-8")
+        rlcd_txt = replace_req(
+            rlcd_txt,
+            "#include <freertos/task.h>\n",
+            "#include <freertos/task.h>\n#include <freertos/semphr.h>\n",
+            "render_lcd.c semphr include",
+        )
+        rlcd_txt = replace_req(
+            rlcd_txt,
+            "static void pace_phase(int64_t deadline_us) {\n"
+            "    for (;;) {\n"
+            "        if (esp_timer_get_time() >= deadline_us) {\n"
+            "            break;\n"
+            "        }\n"
+            "        vTaskDelay(0);\n"
+            "    }\n"
+            "}",
+            "static StaticSemaphore_t s_pace_sem_buf;\n"
+            "static SemaphoreHandle_t s_pace_sem = NULL;\n"
+            "static esp_timer_handle_t s_pace_timer = NULL;\n\n"
+            "static void pace_timer_cb(void* arg) {\n"
+            "    (void)arg;\n"
+            "    if (s_pace_sem != NULL) {\n"
+            "        xSemaphoreGive(s_pace_sem);\n"
+            "    }\n"
+            "}\n\n"
+            "static void pace_phase(int64_t deadline_us) {\n"
+            "    int64_t rem = deadline_us - esp_timer_get_time();\n"
+            "    if (rem <= 0) {\n"
+            "        return;\n"
+            "    }\n"
+            "    if (rem > 400) {\n"
+            "        if (s_pace_sem == NULL) {\n"
+            "            s_pace_sem = xSemaphoreCreateBinaryStatic(&s_pace_sem_buf);\n"
+            "        }\n"
+            "        if (s_pace_timer == NULL && s_pace_sem != NULL) {\n"
+            "            const esp_timer_create_args_t args = {\n"
+            "                .callback = pace_timer_cb,\n"
+            "                .arg = NULL,\n"
+            "                .dispatch_method = ESP_TIMER_TASK,\n"
+            "                .name = \"epd_pace\",\n"
+            "                .skip_unhandled_events = true,\n"
+            "            };\n"
+            "            (void)esp_timer_create(&args, &s_pace_timer);\n"
+            "        }\n"
+            "        if (s_pace_timer != NULL && s_pace_sem != NULL) {\n"
+            "            (void)xSemaphoreTake(s_pace_sem, 0);\n"
+            "            if (esp_timer_start_once(s_pace_timer, (uint64_t)(rem - 300)) == ESP_OK) {\n"
+            "                (void)xSemaphoreTake(s_pace_sem, pdMS_TO_TICKS((uint32_t)((rem - 300) / 1000) + 20));\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    while (esp_timer_get_time() < deadline_us) {\n"
+            "    }\n"
+            "}",
+            "render_lcd.c pace_phase",
+        )
+        rlcd.write_text(rlcd_txt, encoding="utf-8")
+
+    # Forward directional & toggle hints through EpdRequestPageTurn / EpdRequestScreenChange for 85 Hz 1-pass wave.
+    epd_hdr = stage_dir / "main" / "ui" / "common" / "drawing" / "adapter" / "epd_refresh.h"
+    if epd_hdr.exists():
+        epd_hdr_txt = epd_hdr.read_text(encoding="utf-8")
+        epd_hdr_txt = replace_req(
+            epd_hdr_txt,
+            "void EpdRequestPageTurn(int direction, const EpdPageTurnArea& area);",
+            "void EpdRequestPageTurn(int direction, const EpdPageTurnArea& area, bool wave = false);",
+            "epd_refresh.h EpdRequestPageTurn wave",
+        )
+        epd_hdr_txt = replace_req(
+            epd_hdr_txt,
+            "void EpdRequestScreenChange(bool full_gc = false);",
+            "void EpdRequestScreenChange(bool full_gc = false, int direction = 0, bool wave = false);",
+            "epd_refresh.h EpdRequestScreenChange dir+wave",
+        )
+        epd_hdr.write_text(epd_hdr_txt, encoding="utf-8")
+
+    # ESP-IDF v6.1.1 + GCC 15 needs 12 KB stack in epd_refresh; free all PSRAM effect buffers (~842 KB saved),
+    # and drive 1-pass 85 Hz 12-band directional swipe via hardware MODE_SPATIAL_WIPE_GL (zero white-erase flash).
+    epd_ref = stage_dir / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "epd_refresh.cc"
+    if epd_ref.exists():
+        txt = epd_ref.read_text(encoding="utf-8")
+        txt = txt.replace(
+            'FirmwareCreateTask(Worker, "epd_refresh", 6144,',
+            'FirmwareCreateTask(Worker, "epd_refresh", 12288,',
+            1,
+        )
+        txt = replace_req(
+            txt,
+            "struct EpdRefreshGrayRefresh {\n"
+            "    bool reader_aa = false;\n"
+            "    bool reuse_change_analysis = false;  // 复用物理基准未变化时已有的模式判断\n"
+            "    bool* deferred_by_navigation = nullptr; // 仅普通补充帧可在更新物理基准前撤回\n"
+            "    uint32_t navigation_at_dequeue = 0; // 检查已被目标页提交清除的导航请求\n"
+            "};",
+            "struct EpdRefreshGrayRefresh {\n"
+            "    bool reader_aa = false;\n"
+            "    bool reuse_change_analysis = false;  // 复用物理基准未变化时已有的模式判断\n"
+            "    bool* deferred_by_navigation = nullptr; // 仅普通补充帧可在更新物理基准前撤回\n"
+            "    uint32_t navigation_at_dequeue = 0; // 检查已被目标页提交清除的导航请求\n"
+            "    bool spatial_wave = false;\n"
+            "    bool force_full_wf = false;\n"
+            "};",
+            "epd_refresh EpdRefreshGrayRefresh spatial_wave",
+        )
+        txt = txt.replace('#include "ui/common/drawing/rendering/epd_page_transition.h"\n', '')
+        txt = txt.replace(
+            "static uint8_t *render_fb, *pending_fb, *effect_fb;\n"
+            "static uint8_t* effect_source_fb;\n"
+            "static EpdRippleColumn* ripple_columns;\n",
+            "static uint8_t *render_fb, *pending_fb;\n"
+            "static constexpr unsigned kScreenWave = 8;\n"
+            "static std::atomic<int> next_screen_dir{0};\n"
+            "static std::atomic<bool> next_turn_wave{false};\n"
+            "static int pending_screen_dir = 0;\n"
+            "static bool pending_turn_wave = false;\n",
+            1,
+        )
+        # Cut screen-change coalescing delay from 60 ms -> 3 ms (removed below in Worker)
+        txt = txt.replace(
+            "const int64_t remaining_us = 60000 - (esp_timer_get_time() - pending_at);",
+            "const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);",
+            1,
+        )
+        # Promote full_gc to full MODE_GC16 when requested
+        old_promote = "bool promote = !clean_reveal && (profile_full || full || state_unknown ||"
+        new_promote = "bool promote = !clean_reveal && (profile_full || full || full_gc || state_unknown ||"
+        if old_promote in txt:
+            txt = txt.replace(old_promote, new_promote, 1)
+        elif new_promote not in txt:
+            raise RuntimeError("apply_overlay: missing epd_refresh promote anchor")
+        # Never route Reader AA turns to 30-phase gray8; keep Sharp & Balanced on full untrimmed MY_WAVEFORM
+        old_aa_wf = (
+            "    if (mode == MODE_GL16 && reader_aa && profile >= 1) {\n"
+            "        return my_waveform_gray8();\n"
+            "    }\n"
+        )
+        if old_aa_wf in txt:
+            txt = txt.replace(old_aa_wf, "", 1)
+        elif "return my_waveform_gray8();" in txt:
+            raise RuntimeError("apply_overlay: unexpected my_waveform_gray8() anchor in ProfileWaveform")
+        # Keep crisp single-pass transitions (no double-flash strobe)
+        old_clean_rev = (
+            "const bool clean_reveal = (full_gc || startup_frame) &&\n"
+            "                                      screen_effect.load() == static_cast<int>(EpdEffect::Wipe);"
+        )
+        new_clean_rev = "const bool clean_reveal = false;"
+        if old_clean_rev in txt:
+            txt = txt.replace(old_clean_rev, new_clean_rev, 1)
+        elif new_clean_rev not in txt:
+            raise RuntimeError("apply_overlay: missing epd_refresh clean_reveal anchor")
+        # Never persist runtime screen_effect toggles to NVS flash
+        old_scr_eff = (
+            "    if (screen_effect.exchange(static_cast<int>(selected)) != static_cast<int>(selected)) {\n"
+            "        save_screen_settings.store(true);\n"
+            "        xTaskNotifyGive(worker);\n"
+            "    }"
+        )
+        new_scr_eff = "    (void)selected;\n    screen_effect.store(static_cast<int>(EpdEffect::None));"
+        if old_scr_eff in txt:
+            txt = txt.replace(old_scr_eff, new_scr_eff, 1)
+        elif new_scr_eff not in txt:
+            raise RuntimeError("apply_overlay: missing epd_refresh EpdSetScreenEffect anchor")
+
+        # Remove spatial-wipe paths cleanly while enabling fast DU (14f = ~165ms) and 37f GL16 on Balanced/Fast!
+        txt = replace_req(
+            txt,
+            "    const bool reveal = page == EpdRefreshPageDraw::Binary;\n"
+            "    const bool gray_reveal = page == EpdRefreshPageDraw::Gray;\n"
+            "    const int profile = refresh_profile.load();\n"
+            "    const EpdWaveform* spatial =\n"
+            "        gray_reveal ? my_waveform_wipe_gl(profile)\n"
+            "                    : (reveal ? (profile >= 2 ? my_waveform_wipe_reveal_short() : my_waveform_wipe_reveal()) : nullptr);\n"
+            "    if (page != EpdRefreshPageDraw::None && !spatial) {\n"
+            "        last_error.store(EPD_DRAW_FAILED_ALLOC);\n"
+            "        ++errors;\n"
+            "        ESP_LOGW(TAG, \"wipe LUT unavailable; use full GC\");\n"
+            "        return EPD_DRAW_FAILED_ALLOC;\n"
+            "    }\n"
+            "    // The existing 30-phase optical 8-gray table is sufficient for A2 text edges.\n"
+            "    // Reuse it unchanged for reading (including intermediate frames); cleaning stays GC16.\n"
+            "    const bool ota_progress = OtaUpgradeScreen::IsActive() && !cleanup && page == EpdRefreshPageDraw::None;\n"
+            "    const EpdWaveform* ordinary = (profile >= 2 || ota_progress) && mode == MODE_DU\n"
+            "                                      ? (profile == 2 && !ota_progress ? my_waveform_fast_du() : my_waveform_short_du())\n"
+            "                                      : ProfileWaveform(profile, mode, gray.reader_aa && !cleanup);\n"
+            "    const EpdWaveform* waveform = complete_waveform ? &MY_WAVEFORM : (spatial ? spatial : ordinary);\n"
+            "    const char* path = complete_waveform ? \"full\"\n"
+            "                                         : (spatial ? (gray_reveal ? \"wipe-gray\" : \"wipe-bw\")\n"
+            "                                                    : (ota_progress && mode == MODE_DU ? \"ota-du\" : \"normal\"));\n"
+            "    int phases = 0;\n"
+            "    for (int i = 0; i < waveform->num_modes; ++i) {\n"
+            "        if (waveform->mode_data[i]->type == mode) {\n"
+            "            phases = waveform->mode_data[i]->range_data[0]->phases;\n"
+            "            break;\n"
+            "        }\n"
+            "    }\n"
+            "    if (gray_reveal && !complete_waveform) {\n"
+            "        phases += 9;\n"
+            "    }",
+            "    (void)page;\n"
+            "    const bool ota_progress = OtaUpgradeScreen::IsActive() && !cleanup;\n"
+            "    const EpdWaveform* ordinary = (mode == MODE_DU && (ota_progress || (profile >= 1 && my_waveform_fast_du())))\n"
+            "                                      ? (ota_progress ? my_waveform_short_du() : my_waveform_fast_du())\n"
+            "                                      : ProfileWaveform(profile, mode, gray.reader_aa && !cleanup);\n"
+            "    const EpdWaveform* waveform = complete_waveform ? &MY_WAVEFORM : ordinary;\n"
+            "    const char* path = complete_waveform ? \"full\"\n"
+            "                                         : (gray.spatial_wave ? \"wave-85hz\"\n"
+            "                                                              : (ota_progress && mode == MODE_DU ? \"ota-du\" : \"normal\"));\n"
+            "    int phases = 0;\n"
+            "    for (int i = 0; i < waveform->num_modes; ++i) {\n"
+            "        if (waveform->mode_data[i]->type == mode) {\n"
+            "            phases = waveform->mode_data[i]->range_data[0]->phases;\n"
+            "            break;\n"
+            "        }\n"
+            "    }\n"
+            "    if (gray.spatial_wave && !cleanup && pattern < 0 && (mode == MODE_DU || mode == MODE_GL16)) {\n"
+            "        phases += 11;\n"
+            "    }",
+            "Draw remove spatial wipe",
+        )
+        txt = replace_req(
+            txt,
+            "    const bool complete_waveform = full || state_unknown || (clean && mode == MODE_GC16);",
+            "    const int profile = refresh_profile.load();\n"
+            "    const bool complete_waveform = gray.force_full_wf || (full && profile < 2) || state_unknown || (clean && mode == MODE_GC16);",
+            "Draw complete_waveform Fast support",
+        )
+        txt = replace_req(
+            txt,
+            "        if (page != EpdRefreshPageDraw::None && !cleanup) {\n"
+            "            // Pack every pixel explicitly so equality/dirtiness checks cannot\n"
+            "            // suppress conditioning pulses. Binary pages encode band/flags;\n"
+            "            // gray pages retain target/old gray and use renderer band delays.\n"
+            "            if (reveal) {\n"
+            "                EpdPackBinaryReveal(hl->difference_fb, hl->back_fb, hl->front_fb, epd_width(), epd_height(), orient);\n"
+            "            } else {\n"
+            "                EpdPackDifference(hl->difference_fb, hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            }\n"
+            "            const int spatial_mode = gray_reveal ? MODE_GL16 | MODE_SPATIAL_WIPE_GL | ((orient & 3) << 13) : MODE_DU;\n"
+            "            result = epd_draw_base(epd_full_screen(), hl->difference_fb, epd_full_screen(),\n"
+            "                                   static_cast<EpdDrawMode>(spatial_mode | MODE_PACKING_1PPB_DIFFERENCE), 25, nullptr,\n"
+            "                                   nullptr, spatial);\n"
+            "            if (result == EPD_DRAW_SUCCESS) {\n"
+            "                memcpy(hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            }\n"
+            "        } else if (clean || state_unknown) {",
+            "        if (gray.spatial_wave && !cleanup && pattern < 0 && (mode == MODE_DU || mode == MODE_GL16)) {\n"
+            "            EpdPackDifference(hl->difference_fb, hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            const int spatial_mode = mode | MODE_SPATIAL_WIPE_GL | ((orient & 3) << 13) | MODE_PACKING_1PPB_DIFFERENCE;\n"
+            "            result = epd_draw_base(epd_full_screen(), hl->difference_fb, epd_full_screen(),\n"
+            "                                   static_cast<EpdDrawMode>(spatial_mode), 25, nullptr, nullptr, waveform);\n"
+            "            if (result == EPD_DRAW_SUCCESS) {\n"
+            "                memcpy(hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            }\n"
+            "        } else if (clean || state_unknown) {",
+            "Draw 1-pass 85Hz spatial wave draw_base",
+        )
+        # Strip FullRefreshBeforeFrame() and Transition() completely (no effect_fb or 2-pass delay).
+        old_trans_start = "static EpdDrawError FullRefreshBeforeFrame(EpdiyHighlevelState* hl) {"
+        old_trans_end = "static int SelectedVcomMv() {"
+        t_i = txt.find(old_trans_start)
+        t_j = txt.find(old_trans_end)
+        if t_i == -1 or t_j == -1 or t_j <= t_i:
+            raise RuntimeError("apply_overlay: missing epd_refresh FullRefreshBeforeFrame/Transition anchor")
+        txt = txt[:t_i] + txt[t_j:]
+        txt = replace_req(
+            txt,
+            "        bool details = false;\n",
+            "        bool details = false, screen_wave = false, turn_wave = false;\n",
+            "Worker wave flags local",
+        )
+        txt = replace_req(
+            txt,
+            "        int turn = 0, orient = 0;\n",
+            "        int turn = 0, orient = 0, screen_dir = 0;\n",
+            "Worker screen_dir local",
+        )
+        txt = replace_req(
+            txt,
+            "            screen_change = (pending_screen_change & kScreenChange) != 0;\n",
+            "            screen_change = (pending_screen_change & kScreenChange) != 0;\n"
+            "            screen_wave = (pending_screen_change & kScreenWave) != 0;\n"
+            "            screen_dir = pending_screen_dir;\n"
+            "            pending_screen_dir = 0;\n"
+            "            turn_wave = pending_turn_wave;\n"
+            "            pending_turn_wave = false;\n",
+            "Worker dequeue wave flags",
+        )
+        txt = replace_req(
+            txt,
+            "    const int turn = next_turn.exchange(0);\n"
+            "    if (turn) {\n"
+            "        pending_turn = turn;\n"
+            "    }",
+            "    const int turn = next_turn.exchange(0);\n"
+            "    const bool twave = next_turn_wave.exchange(false);\n"
+            "    if (turn) {\n"
+            "        pending_turn = turn;\n"
+            "        pending_turn_wave = twave;\n"
+            "    }",
+            "EpdSubmit turn_wave",
+        )
+        txt = replace_req(
+            txt,
+            "    uint32_t seq = ++submitted;\n",
+            "    const int sdir = next_screen_dir.exchange(0);\n"
+            "    if (sdir != 0) pending_screen_dir = sdir;\n"
+            "    uint32_t seq = ++submitted;\n",
+            "EpdSubmit screen_dir",
+        )
+        txt = replace_req(
+            txt,
+            "void EpdRequestPageTurn(int direction, const EpdPageTurnArea&) {\n"
+            "    stop_test.store(false);\n"
+            "    next_turn.store(direction);\n"
+            "}",
+            "void EpdRequestPageTurn(int direction, const EpdPageTurnArea&, bool wave) {\n"
+            "    stop_test.store(false);\n"
+            "    next_turn_wave.store(wave);\n"
+            "    next_turn.store(direction);\n"
+            "}",
+            "EpdRequestPageTurn with wave",
+        )
+        txt = replace_req(
+            txt,
+            "void EpdRequestScreenChange(bool full_gc) {\n"
+            "    next_screen_change.fetch_or(kScreenChange | (full_gc ? kFullGc : 0));\n"
+            "}",
+            "void EpdRequestScreenChange(bool full_gc, int direction, bool wave) {\n"
+            "    if (direction != 0) {\n"
+            "        next_screen_dir.store(direction);\n"
+            "    }\n"
+            "    next_screen_change.fetch_or(kScreenChange | (full_gc ? kFullGc : 0) | (wave ? kScreenWave : 0));\n"
+            "}",
+            "EpdRequestScreenChange with direction and wave",
+        )
+        # Force screen_effect / reader_effect to None always (even if NVS held legacy effect).
+        txt = replace_req(
+            txt,
+            "    if (!worker || (selected != EpdEffect::Wipe && selected != EpdEffect::None)) {\n",
+            "    if (!worker || selected != EpdEffect::None) {\n",
+            "EpdSetScreenEffect None only",
+        )
+        txt = replace_req(
+            txt,
+            "        const int page_effect = settings.GetInt(\"page_effect\", static_cast<int>(EpdEffect::None));\n"
+            "        screen_effect.store(page_effect == static_cast<int>(EpdEffect::Wipe)\n"
+            "                                ? page_effect : static_cast<int>(EpdEffect::None));",
+            "        (void)settings.GetInt(\"page_effect\", static_cast<int>(EpdEffect::None));\n"
+            "        screen_effect.store(static_cast<int>(EpdEffect::None));\n"
+            "        reader_effect.store(static_cast<int>(EpdEffect::None));",
+            "EpdRefreshInit default None",
+        )
+        txt = replace_req(
+            txt,
+            "void EpdSetEffect(EpdEffect value) {\n"
+            "    effect.store(static_cast<int>(value));\n"
+            "}\n\n"
+            "void EpdSetReaderEffect(EpdEffect value) {\n"
+            "    reader_effect.store(static_cast<int>(value));\n"
+            "}",
+            "void EpdSetEffect(EpdEffect value) {\n"
+            "    (void)value;\n"
+            "    effect.store(static_cast<int>(EpdEffect::None));\n"
+            "}\n\n"
+            "void EpdSetReaderEffect(EpdEffect value) {\n"
+            "    (void)value;\n"
+            "    reader_effect.store(static_cast<int>(EpdEffect::None));\n"
+            "}",
+            "EpdSetReaderEffect None only",
+        )
+        txt = replace_req(
+            txt,
+            "                if (i == 0) {\n"
+            "                    const int requested_turn = next_turn.exchange(0);\n"
+            "                    if (turn || requested_turn) {\n"
+            "                        Transition(hl, turn ? turn : requested_turn, static_cast<EpdEffect>(effect.load()), orient);\n"
+            "                    }\n"
+            "                }",
+            "                if (i == 0) {\n"
+            "                    (void)next_turn.exchange(0);\n"
+            "                }",
+            "Worker test remove Transition",
+        )
+        # Remove dead 3 ms coalescing sleep on screen changes
+        txt = replace_req(
+            txt,
+            "            // 合并切页构建与状态更新，仅等待合并窗口的剩余时间。\n"
+            "            if (pending_screen_change) {\n"
+            "                const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);\n"
+            "                if (remaining_us > 0) {\n"
+            "                    wait_ticks = static_cast<TickType_t>(\n"
+            "                        (remaining_us * configTICK_RATE_HZ + 999999) / 1000000);\n"
+            "                    xSemaphoreGive(mailbox);\n"
+            "                    continue;\n"
+            "                }\n"
+            "            }\n",
+            "",
+            "remove screen-change coalescing sleep",
+        )
+        txt = replace_req(
+            txt,
+            "const bool page_refresh_due = turn && reader_turns_since_full >= refresh_limit - 1;",
+            "const bool page_refresh_due = turn && !screen_change && refresh_limit > 0 && reader_turns_since_full >= refresh_limit - 1;",
+            "page_refresh_due guard",
+        )
+        txt = replace_req(
+            txt,
+            "    if (full_refresh_count.exchange(count) != count) {\n"
+            "        save_screen_settings.store(true);\n"
+            "        xTaskNotifyGive(worker);\n"
+            "    }",
+            "    full_refresh_count.store(count);",
+            "EpdSetFullRefreshCount no-NVS",
+        )
+        txt = replace_req(
+            txt,
+            "    if (refresh_profile.exchange(static_cast<int>(profile)) != static_cast<int>(profile)) {\n"
+            "        save_screen_settings.store(true);\n"
+            "        xTaskNotifyGive(worker);\n"
+            "    }",
+            "    if (refresh_profile.exchange(static_cast<int>(profile)) != static_cast<int>(profile)) {\n"
+            "        xTaskNotifyGive(worker);\n"
+            "    }",
+            "EpdSetRefreshProfile no-NVS",
+        )
+        # Skip ~842 KB PSRAM effect_fb + effect_source_fb allocations completely (hardware spatial LUT needs 0 extra FB).
+        txt = replace_req(
+            txt,
+            "    effect_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    // One immutable old page plus a small column table, allocated once.\n"
+            "    const size_t column_bytes = std::max(epd_width(), epd_height()) * sizeof(EpdRippleColumn);\n"
+            "    effect_source_fb = static_cast<uint8_t*>(\n"
+            "        heap_caps_aligned_alloc(16, fb_bytes + column_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    if (effect_source_fb) {\n"
+            "        ripple_columns = reinterpret_cast<EpdRippleColumn*>(effect_source_fb + fb_bytes);\n"
+            "    } else {\n"
+            "        ESP_LOGW(TAG, \"vertical ripple disabled: no source-frame memory\");\n"
+            "    }",
+            "",
+            "skip unused PSRAM effect buffers",
+        )
+        txt = replace_req(
+            txt,
+            "                                              (page_refresh_due || partials_before >= refresh_limit)));",
+            "                                              refresh_limit > 0 && (page_refresh_due || partials_before >= refresh_limit)));",
+            "promote refresh_limit guard",
+        )
+        txt = replace_req(
+            txt,
+            "            const auto preparation = clean_reveal ? FullRefreshBeforeFrame(hl) : EPD_DRAW_SUCCESS;",
+            "            const auto preparation = EPD_DRAW_SUCCESS;",
+            "Worker preparation none",
+        )
+        txt = replace_req(
+            txt,
+            "            const bool wipe_screen = screen_change && page_effect == EpdEffect::Wipe;\n"
+            "            const bool wipe_turn = turn && page_effect == EpdEffect::Wipe;\n"
+            "            const int wipe_orient = screen_change || clean_reveal ? orient : EpdWipeOrient(orient, turn);\n"
+            "            bool combined = false;\n"
+            "            if ((wipe_screen || wipe_turn || clean_reveal) && !promote && preparation == EPD_DRAW_SUCCESS) {\n"
+            "                if (pattern < 0 && !gray_on_panel && binary_pages && effect_fb) {\n"
+            "                    combined = Draw(hl, MODE_DU, false, false, false, EpdRefreshPageDraw::Binary, wipe_orient) ==\n"
+            "                               EPD_DRAW_SUCCESS;\n"
+            "                    if (!combined) {\n"
+            "                        promote = true;\n"
+            "                    }\n"
+            "                } else if (pattern < 0 && !gray_on_panel && effect_fb) {\n"
+            "                    combined = Draw(hl, MODE_GL16, false, false, false, EpdRefreshPageDraw::Gray, wipe_orient) ==\n"
+            "                               EPD_DRAW_SUCCESS;\n"
+            "                    if (!combined) {\n"
+            "                        promote = true;\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    promote = true;\n"
+            "                }\n"
+            "            }\n"
+            "            if (!promote && !screen_change && !wipe_turn && !clean_reveal) {\n"
+            "                Transition(hl, turn, page_effect, orient, gray_page_turn, reader_aa);\n"
+            "            }\n"
+            "            // A failed intermediate frame invalidates the physical baseline.\n"
+            "            promote |= state_unknown;\n"
+            "            const bool quality_turn = turn && page_effect == EpdEffect::Page;\n"
+            "            // 普通差分只按变化像素是否写入灰阶选波形，动画与滚动收尾独立处理。\n"
+            "            int mode = promote ? MODE_GC16\n"
+            "                               : ((analysis.writes_gray || scroll_settle ||\n"
+            "                                   (!scrolling && (quality_turn || gray_page_turn)))\n"
+            "                                      ? MODE_GL16\n"
+            "                                      : MODE_DU);\n"
+            "            const bool reset_gray =\n"
+            "                !full_gc && gray_on_panel && (pattern != static_cast<int>(EpdPattern::Gray) || promote || turn);\n"
+            "            bool deferred = false;\n"
+            "            const bool can_defer = details && !screen_change && !full && !full_gc && !startup_frame && !light &&\n"
+            "                                   !turn && !scrolling && !scroll_settle && !equalize_black && !state_unknown &&\n"
+            "                                   !panel_powered && pattern < 0;\n"
+            "            const auto result = preparation != EPD_DRAW_SUCCESS\n"
+            "                                    ? preparation\n"
+            "                                    : (!combined && (changed || promote || reset_gray || screen_change || turn ||\n"
+            "                                                     scroll_settle || equalize_black)\n"
+            "                                           ? Draw(hl, mode, promote, reset_gray, false, EpdRefreshPageDraw::None,\n"
+            "                                                  orient, {reader_aa, updates.load() == draws_before,\n"
+            "                                                           can_defer ? &deferred : nullptr, navigation_at_dequeue})\n"
+            "                                           : EPD_DRAW_SUCCESS);",
+            "            (void)gray_page_turn;\n"
+            "            (void)binary_pages;\n"
+            "            // A failed intermediate frame invalidates the physical baseline.\n"
+            "            promote |= state_unknown;\n"
+            "            int mode = promote ? MODE_GC16\n"
+            "                               : ((analysis.writes_gray || scroll_settle)\n"
+            "                                      ? MODE_GL16\n"
+            "                                      : MODE_DU);\n"
+            "            const bool reset_gray =\n"
+            "                !full_gc && gray_on_panel && (pattern != static_cast<int>(EpdPattern::Gray) || promote || turn);\n"
+            "            const bool wave_req = (screen_change && screen_wave) || (turn != 0 && turn_wave);\n"
+            "            const int min_wave_px = (epd_width() * epd_height()) / 40;\n"
+            "            const bool wave_eligible = wave_req && !promote && !scrolling &&\n"
+            "                                       !full && !full_gc && !startup_frame && !gray_on_panel && !reset_gray &&\n"
+            "                                       !state_unknown && pattern < 0 && changed >= min_wave_px;\n"
+            "            const int wave_dir = (turn != 0) ? turn : (screen_dir != 0 ? screen_dir : 1);\n"
+            "            const int draw_orient = wave_eligible ? EpdWipeOrient(orient, wave_dir) : orient;\n"
+            "            bool deferred = false;\n"
+            "            const bool can_defer = details && !screen_change && !full && !full_gc && !startup_frame && !light &&\n"
+            "                                   !turn && !scrolling && !scroll_settle && !equalize_black && !state_unknown &&\n"
+            "                                   !panel_powered && pattern < 0;\n"
+            "            const bool combined = false;\n"
+            "            const auto result = preparation != EPD_DRAW_SUCCESS\n"
+            "                                    ? preparation\n"
+            "                                    : ((changed || promote || reset_gray || screen_change || turn ||\n"
+            "                                        scroll_settle || equalize_black)\n"
+            "                                           ? Draw(hl, mode, promote, reset_gray, false, EpdRefreshPageDraw::None,\n"
+            "                                                  draw_orient, {reader_aa, updates.load() == draws_before,\n"
+            "                                                           can_defer ? &deferred : nullptr, navigation_at_dequeue, wave_eligible, full_gc})\n"
+            "                                           : EPD_DRAW_SUCCESS);",
+            "Worker crisp single-pass update",
+        )
+        txt = replace_req(
+            txt,
+            "if (turn && reader_turns_since_full < INT32_MAX) ++reader_turns_since_full;",
+            "if (turn && !screen_change && reader_turns_since_full < INT32_MAX) ++reader_turns_since_full;",
+            "reader_turns_since_full guard",
+        )
+        # Wake LVGL tick immediately when EPD finishes scanning busy -> prevents missed partial/clock retries.
+        txt = replace_req(
+            txt,
+            "        busy.store(false);\n"
+            "    }",
+            "        busy.store(false);\n"
+            "        extern void LvAdapterEpdiy_WakeTick();\n"
+            "        LvAdapterEpdiy_WakeTick();\n"
+            "    }",
+            "Worker busy clear WakeTickC",
+        )
+        txt = replace_req(
+            txt,
+            "                busy.store(false);\n"
+            "                continue;",
+            "                busy.store(false);\n"
+            "                extern void LvAdapterEpdiy_WakeTick();\n"
+            "                LvAdapterEpdiy_WakeTick();\n"
+            "                continue;",
+            "Worker deferred WakeTickC",
+        )
+        txt = txt.replace(
+            "if (!worker || !EpdFullRefreshCountSupported(count)) {",
+            "if (!worker || count < 0 || count > 1000) {",
+            1,
+        )
+        txt = txt.replace(
+            "full_refresh_count.store(EpdFullRefreshCountSupported(count)\n"
+            "                                     ? count : BOARD_DISPLAY_PARTIALS_PER_FULL);",
+            "full_refresh_count.store((count >= 0 && count <= 1000)\n"
+            "                                     ? count : BOARD_DISPLAY_PARTIALS_PER_FULL);",
+            1,
+        )
+        # Harden scan-underrun recovery: never double-clear 138x and never leave glass stuck black/inverted mid-GC16.
+        old_rec = (
+            "    const bool recovered = (result & EPD_DRAW_EMPTY_LINE_QUEUE) && epd_board_adapter_pmic_ok();\n"
+            "    if (recovered) {\n"
+            "        // An interrupted waveform leaves the optical state unknown. Recover\n"
+            "        // once while flash is still excluded; another differential update cannot\n"
+            "        // safely use the old framebuffer as its physical baseline.\n"
+            "        ESP_LOGW(TAG, \"scan underrun; recover with clear and full GC16\");\n"
+            "        epd_hl_waveform(hl, &MY_WAVEFORM);\n"
+            "        result = epd_clear_checked();\n"
+            "        if (result != EPD_DRAW_SUCCESS) {\n"
+            "            ESP_LOGW(TAG, \"clear interrupted; reset panel power and retry once\");\n"
+            "            epd_poweroff();\n"
+            "            panel_powered = false;\n"
+            "            vTaskDelay(pdMS_TO_TICKS(20));\n"
+            "            epd_poweron();\n"
+            "            panel_powered = true;\n"
+            "            result = epd_clear_checked();\n"
+            "        }\n"
+            "        if (result == EPD_DRAW_SUCCESS) {\n"
+            "            result = epd_hl_update_screen_from_white(hl, MODE_GC16, 25);\n"
+            "        }\n"
+            "        mode = MODE_GC16;\n"
+            "        full = true;\n"
+            "        if (result != EPD_DRAW_SUCCESS) {\n"
+            "            ESP_LOGE(TAG, \"scan recovery failed: 0x%x\", static_cast<unsigned>(result));\n"
+            "        }\n"
+            "    }"
+        )
+        new_rec = (
+            "    const bool recovered = (result & EPD_DRAW_EMPTY_LINE_QUEUE) && epd_board_adapter_pmic_ok();\n"
+            "    if (recovered) {\n"
+            "        // An interrupted waveform leaves the optical state unknown. Recover\n"
+            "        // once cleanly while flash is excluded; if GC16 still underruns, fall\n"
+            "        // back to fast DU after clearing so the panel never stays stuck inverted.\n"
+            "        ESP_LOGW(TAG, \"scan underrun; recover with single clean clear and GC16\");\n"
+            "        epd_hl_waveform(hl, &MY_WAVEFORM);\n"
+            "        result = epd_clear_checked();\n"
+            "        if (result != EPD_DRAW_SUCCESS) {\n"
+            "            ESP_LOGW(TAG, \"clear interrupted; reset panel power and retry once\");\n"
+            "            epd_poweroff();\n"
+            "            panel_powered = false;\n"
+            "            vTaskDelay(pdMS_TO_TICKS(20));\n"
+            "            epd_poweron();\n"
+            "            panel_powered = true;\n"
+            "            result = epd_clear_checked();\n"
+            "        }\n"
+            "        if (result == EPD_DRAW_SUCCESS) {\n"
+            "            result = epd_hl_update_screen_from_white(hl, MODE_GC16, 25);\n"
+            "            mode = MODE_GC16;\n"
+            "        }\n"
+            "        if (result != EPD_DRAW_SUCCESS) {\n"
+            "            ESP_LOGW(TAG, \"GC16 recovery underrun (0x%x); clear to white + fast DU fallback\",\n"
+            "                     static_cast<unsigned>(result));\n"
+            "            if (epd_clear_checked() == EPD_DRAW_SUCCESS) {\n"
+            "                result = epd_hl_update_screen_from_white(hl, MODE_DU, 25);\n"
+            "                mode = MODE_DU;\n"
+            "            }\n"
+            "        }\n"
+            "        full = true;\n"
+            "        if (result != EPD_DRAW_SUCCESS) {\n"
+            "            ESP_LOGE(TAG, \"scan recovery failed: 0x%x\", static_cast<unsigned>(result));\n"
+            "        }\n"
+            "    }"
+        )
+        if old_rec in txt:
+            txt = txt.replace(old_rec, new_rec, 1)
+        epd_ref.write_text(txt, encoding="utf-8")
+
+    # Upgrade render.c spatial wipe to 12 narrow 85Hz bands (+11 stagger frames), fix right-edge mask typo,
+    # harden epd_prep internal DRAM stacks + 64-line queues, and keep epd_clear_checked clean (1x13).
+    epd_render = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "render.c"
+    if epd_render.exists():
+        txt = epd_render.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "        render_context.spatial_luts=heap_caps_malloc(10*256,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);\n",
+            "        render_context.spatial_luts=heap_caps_malloc(12*256,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);\n",
+            "render.c spatial_luts 12 bands",
+        )
+        txt = replace_req(
+            txt,
+            "        frame_count+=9;\n",
+            "        frame_count+=11;\n",
+            "render.c spatial frame_count 12 bands",
+        )
+        old_max_x = (
+            "    for (max_x = x_end - 1; max_x >= crop_to.x; max_x--) {\n"
+            "        uint8_t mask = min_x % 2 ? 0xF0 : 0x0F;"
+        )
+        new_max_x = (
+            "    for (max_x = x_end - 1; max_x >= crop_to.x; max_x--) {\n"
+            "        uint8_t mask = max_x % 2 ? 0xF0 : 0x0F;"
+        )
+        if old_max_x in txt:
+            txt = txt.replace(old_max_x, new_max_x, 1)
+        txt = txt.replace(
+            "    epd_clear_area_cycles(epd_full_screen(), 3, clear_cycle_time);",
+            "    epd_clear_area_cycles(epd_full_screen(), 1, clear_cycle_time);",
+            1,
+        )
+        old_clear = (
+            "        for (int i = 0; i < 10; i++) {                       //  10 --->   3  20251124 test\n"
+            "            epd_push_pixels(area, dark_time, 0);\n"
+            "            if (render_context.error) return;\n"
+            "        }\n"
+            "        for (int i = 0; i < 10; i++) {                       //  10 --->   3  20251124 test\n"
+            "            epd_push_pixels(area, white_time, 1);\n"
+            "            if (render_context.error) return;\n"
+            "        }\n"
+            "        for (int i = 0; i < 3; i++) {                       //  3 --->   1  20251124 test\n"
+            "            epd_push_pixels(area, white_time, 2);"
+        )
+        new_clear = (
+            "        for (int i = 0; i < 10; i++) {\n"
+            "            epd_push_pixels(area, dark_time, 0);\n"
+            "            if (render_context.error) return;\n"
+            "        }\n"
+            "        for (int i = 0; i < 16; i++) {\n"
+            "            epd_push_pixels(area, white_time, 1);\n"
+            "            if (render_context.error) return;\n"
+            "        }\n"
+            "        for (int i = 0; i < 3; i++) {\n"
+            "            epd_push_pixels(area, white_time, 2);"
+        )
+        if old_clear in txt:
+            txt = txt.replace(old_clear, new_clear, 1)
+        elif new_clear not in txt:
+            raise RuntimeError("apply_overlay: missing render.c epd_clear_checked anchor")
+        # Double line_queue depth (32 -> 64 per core, keeping s_prefill_lines=63 deadlock-free) for >2ms jitter margin
+        txt = txt.replace(
+            "    int queue_len = 32;\n"
+            "    if (options & EPD_FEED_QUEUE_32) {\n"
+            "        queue_len = 32;",
+            "    int queue_len = 64;\n"
+            "    if (options & EPD_FEED_QUEUE_32) {\n"
+            "        queue_len = 64;",
+            1,
+        )
+        txt = txt.replace(
+            "    queue_len = max(queue_len, 32);",
+            "    queue_len = max(queue_len, 64);",
+            1,
+        )
+        # Keep epd_prep 4 KB x 2 stacks in internal DRAM (matching vTaskDeleteWithCaps) to eliminate PSRAM feeder contention
+        txt = txt.replace(
+            "            &render_context.feed_tasks[i],\n"
+            "            i,\n"
+            "            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT\n"
+            "        ));",
+            "            &render_context.feed_tasks[i],\n"
+            "            i,\n"
+            "            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT\n"
+            "        ));",
+            1,
+        )
+        txt = txt.replace(
+            'ESP_LOGI("EpdStack", "epd_prep x%d stack=%uB in SPIRAM",',
+            'ESP_LOGI("EpdStack", "epd_prep x%d stack=%uB in INTERNAL DRAM",',
+            1,
+        )
+        epd_render.write_text(txt, encoding="utf-8")
+
+    # Keep lookup_pixels_2ppB_1k in IRAM (never execute LUT hot-loop from SPI flash)
+    epd_lut = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "lut.c"
+    if epd_lut.exists():
+        txt = epd_lut.read_text(encoding="utf-8")
+        txt = txt.replace(
+            '__attribute__((optimize("O3"))) static uint8_t lookup_pixels_2ppB_1k(',
+            '__attribute__((optimize("O3"))) static inline uint8_t IRAM_ATTR lookup_pixels_2ppB_1k(',
+            1,
+        )
+        epd_lut.write_text(txt, encoding="utf-8")
+
+    # Prevent VibrationWorker (previously priority 24 == epd_prep!) from preempting EPD scanline feeders with I2C writes
+    vib_cc = stage_dir / "main" / "boards" / "common" / "haptics" / "vibration.cc"
+    if vib_cc.exists():
+        txt = vib_cc.read_text(encoding="utf-8")
+        txt = txt.replace(
+            '        if (FirmwareCreateTask(VibrationWorker, "vibe_output", kWorkerStackBytes, nullptr,\n'
+            '                               24, &s_worker, tskNO_AFFINITY, 0) != pdPASS) {',
+            '        if (FirmwareCreateTask(VibrationWorker, "vibe_output", kWorkerStackBytes, nullptr,\n'
+            '                               12, &s_worker, tskNO_AFFINITY, 0) != pdPASS) {',
+            1,
+        )
+        vib_cc.write_text(txt, encoding="utf-8")
+
+    # Audio anti-crack fixes:
+    # 1) Double BTAudioCodec I2S TX DMA descriptors (4 -> 8 => 120 ms hardware jitter margin at 16 kHz)
+    # 2) Keep ~-1.5 dB ceiling headroom (55100 vs 65536) so 100% volume doesn't overdrive speaker PA / BT DAC
+    bt_codec_cc = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.cc"
+    if bt_codec_cc.exists():
+        txt = bt_codec_cc.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "static constexpr unsigned kBtDmaDescNum = 4;",
+            "static constexpr unsigned kBtDmaDescNum = 8;",
+            "bt_audio_codec DMA descriptors 8",
+        )
+        txt = replace_req(
+            txt,
+            "int32_t volume_factor = static_cast<int32_t>(pow(static_cast<double>(output_volume_.load()) / 100.0, 2) * 65536);",
+            "int32_t volume_factor = static_cast<int32_t>(pow(static_cast<double>(output_volume_.load()) / 100.0, 2) * 55100);",
+            "bt_audio_codec peak headroom",
+        )
+        bt_codec_cc.write_text(txt, encoding="utf-8")
+
+    # Skip redundant NVS flash writes in AudioCodec::SetOutputVolume (flash cache locks freeze I2S/SPI!)
+    audio_codec_cc = stage_dir / "main" / "boards" / "common" / "audio" / "audio_codec.cc"
+    if audio_codec_cc.exists():
+        txt = audio_codec_cc.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "void AudioCodec::SetOutputVolume(int volume) {\n    const int previous = output_volume_.exchange(volume);",
+            "void AudioCodec::SetOutputVolume(int volume) {\n    if (output_volume_.load() == volume) {\n        return;\n    }\n    const int previous = output_volume_.exchange(volume);",
+            "audio_codec skip duplicate NVS volume write",
+        )
+        audio_codec_cc.write_text(txt, encoding="utf-8")
+
+    # Verify real hardware CPU clock when boosting to Active/Special (320 MHz) so light-sleep wake never leaves CPU stale
+    pwr_cpu_cc = stage_dir / "main" / "sysmgmt" / "power" / "policy" / "power_policy_cpu.cc"
+    if pwr_cpu_cc.exists():
+        txt = pwr_cpu_cc.read_text(encoding="utf-8")
+        txt = txt.replace(
+            "    if (s_cpu_applied_mhz == mhz) {\n"
+            "        return ESP_OK;\n"
+            "    }",
+            "    if (s_cpu_applied_mhz == mhz && (mhz <= 80 || power_hw_cpu_freq_get() == mhz)) {\n"
+            "        return ESP_OK;\n"
+            "    }",
+            1,
+        )
+        pwr_cpu_cc.write_text(txt, encoding="utf-8")
+
+    # Wake LVGL tick immediately when Display::SetPanelBusy(false) clears panel hardware lock.
+    disp_cc = stage_dir / "main" / "ui" / "common" / "drawing" / "display.cc"
+    if disp_cc.exists():
+        d_txt = disp_cc.read_text(encoding="utf-8")
+        old_busy = (
+            "void Display::SetPanelBusy(bool busy) {\n"
+            "    s_panel_busy.store(busy, std::memory_order_release);\n"
+            "}"
+        )
+        new_busy = (
+            "void Display::SetPanelBusy(bool busy) {\n"
+            "    const bool was_busy = s_panel_busy.exchange(busy, std::memory_order_acq_rel);\n"
+            "    if (was_busy && !busy) {\n"
+            "        extern void LvAdapterEpdiy_WakeTick();\n"
+            "        LvAdapterEpdiy_WakeTick();\n"
+            "    }\n"
+            "}"
+        )
+        if old_busy in d_txt:
+            disp_cc.write_text(d_txt.replace(old_busy, new_busy, 1), encoding="utf-8")
+
+    # LVGL touch callbacks (EPUB open + HarfBuzz + FreeType) execute on lv_epdiy_tick -> priority 7, 32 KB stack.
+    # Widen L8 draw buffer from 64 -> 128 rows (2x upstream; keeps PSRAM contention low during EPD DMA).
+    # Hand input & UI ticks exclusively to AvocadoOnDisplayTick() with touch-first ordering & instant IRQ wakeup.
+    lv_epd = stage_dir / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "lv_adapter_epdiy.cc"
+    if lv_epd.exists():
+        txt = lv_epd.read_text(encoding="utf-8")
+        old_tick_task = (
+            "static void DisplayTickTask(void* /*arg*/) {\n"
+            "    while (true) {\n"
+            "        auto* d = LvAdapterEpdiy::Instance();\n"
+            "        if (d != nullptr) {\n"
+            "            d->Tick();\n"
+            "        }\n"
+            "        vTaskDelay(pdMS_TO_TICKS(10));\n"
+            "    }\n"
+            "}"
+        )
+        new_tick_task = (
+            "static TaskHandle_t s_tick_task = nullptr;\n"
+            "static std::atomic<bool> s_wake_refr_timer{false};\n\n"
+            "void LvAdapterEpdiy_WakeTick() {\n"
+            "    s_wake_refr_timer.store(true, std::memory_order_release);\n"
+            "    if (s_tick_task != nullptr) {\n"
+            "        xTaskNotifyGive(s_tick_task);\n"
+            "    }\n"
+            "}\n\n"
+            "extern \"C\" void LvAdapterEpdiy_WakeTickC(void) { LvAdapterEpdiy_WakeTick(); }\n\n"
+            "static void DisplayTickTask(void* /*arg*/) {\n"
+            "    extern uint32_t AvocadoSuggestedIdleMs();\n"
+            "    while (true) {\n"
+            "        auto* d = LvAdapterEpdiy::Instance();\n"
+            "        if (d != nullptr) {\n"
+            "            d->Tick();\n"
+            "        }\n"
+            "        if (touch_input_has_pending_edges()) {\n"
+            "            taskYIELD();\n"
+            "            continue;\n"
+            "        }\n"
+            "        const uint32_t wait_ms = AvocadoSuggestedIdleMs();\n"
+            "        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 10));\n"
+            "    }\n"
+            "}"
+        )
+        txt = replace_req(txt, old_tick_task, new_tick_task, "lv_adapter_epdiy DisplayTickTask")
+        txt = replace_req(
+            txt,
+            'FirmwareCreateTask(DisplayTickTask, "lv_epdiy_tick", 16 * 1024, nullptr, 2, nullptr, 1, 0)',
+            'FirmwareCreateTask(DisplayTickTask, "lv_epdiy_tick", 32 * 1024, nullptr, 7, &s_tick_task, 1, 0)',
+            "lv_adapter_epdiy tick task prio 7",
+        )
+        # Fast-path LV_EVENT_REFR_START: skip 3 redundant lv_obj_update_layout() walks once format is already L8.
+        old_refr_start = (
+            "            auto* display = static_cast<lv_display_t*>(lv_event_get_target(event));\n"
+            "            auto* root = lv_display_get_screen_active(display);\n"
+            "            if (!root) {\n"
+            "                return;\n"
+            "            }\n"
+            "            lv_obj_update_layout(root);\n"
+            "            lv_obj_update_layout(lv_display_get_layer_top(display));\n"
+            "            lv_obj_update_layout(lv_display_get_layer_sys(display));\n"
+            "            const auto format = EpdVisibleContentNeedsGray(display) ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_I1;\n"
+            "            if (format == lv_display_get_color_format(display)) {\n"
+            "                return;\n"
+            "            }"
+        )
+        new_refr_start = (
+            "            auto* display = static_cast<lv_display_t*>(lv_event_get_target(event));\n"
+            "            const auto format = EpdVisibleContentNeedsGray(display) ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_I1;\n"
+            "            if (format == lv_display_get_color_format(display)) {\n"
+            "                return;\n"
+            "            }\n"
+            "            auto* root = lv_display_get_screen_active(display);\n"
+            "            if (!root) {\n"
+            "                return;\n"
+            "            }\n"
+            "            lv_obj_update_layout(root);\n"
+            "            lv_obj_update_layout(lv_display_get_layer_top(display));\n"
+            "            lv_obj_update_layout(lv_display_get_layer_sys(display));"
+        )
+        txt = replace_req(txt, old_refr_start, new_refr_start, "lv_adapter_epdiy REFR_START fastpath")
+        # Increase LVGL pointer scroll_limit from 10 px -> 28 px (2.4 mm @ 297 PPI) so slight finger jitter on taps never swallows clicks
+        txt = replace_req(
+            txt,
+            "    lv_indev_set_display(indev, s_disp);\n    LvAdapterEpdiy_TouchBind();",
+            "    lv_indev_set_display(indev, s_disp);\n    lv_indev_set_scroll_limit(indev, 28);\n    LvAdapterEpdiy_TouchBind();",
+            "lv_adapter_epdiy scroll_limit 28",
+        )
+        txt = txt.replace("constexpr uint32_t kDrawRows = 64;", "constexpr uint32_t kDrawRows = 128;", 1)
+        old_tick_block = (
+            "            VkKey_DrainTouch();\n"
+            "            PagerKey_Drain();\n"
+            "            UiInputPoll();\n"
+            "            if (touch_input_has_pending_edges()) {\n"
+            "                for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {\n"
+            "                    if (lv_indev_get_type(input) == LV_INDEV_TYPE_POINTER && lv_indev_get_display(input) == s_disp) {\n"
+            "                        lv_indev_read(input);\n"
+            "                    }\n"
+            "                }\n"
+            "                HapticUseInputPress(0);\n"
+            "            }"
+        )
+        new_tick_block = (
+            "            auto drain_touch = [&]() {\n"
+            "                if (!touch_input_has_pending_edges()) return;\n"
+            "                while (touch_input_has_pending_edges()) {\n"
+            "                    for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {\n"
+            "                        if (lv_indev_get_type(input) == LV_INDEV_TYPE_POINTER && lv_indev_get_display(input) == s_disp) {\n"
+            "                            lv_indev_read(input);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                HapticUseInputPress(0);\n"
+            "                extern void AvocadoFlushPendingHaptic();\n"
+            "                AvocadoFlushPendingHaptic();\n"
+            "                if (lv_timer_t* rt = lv_display_get_refr_timer(s_disp)) {\n"
+            "                    lv_timer_ready(rt);\n"
+            "                }\n"
+            "            };\n"
+            "            drain_touch();\n"
+            "            extern void AvocadoOnDisplayTick();\n"
+            "            AvocadoOnDisplayTick();\n"
+            "            drain_touch();"
+        )
+        txt = replace_req(txt, old_tick_block, new_tick_block, "lv_adapter_epdiy AvocadoOnDisplayTick")
+        txt = replace_req(
+            txt,
+            "        const int64_t t0 = esp_timer_get_time();\n        lv_timer_handler();",
+            "        if (s_wake_refr_timer.exchange(false, std::memory_order_acq_rel) && s_disp != nullptr) {\n"
+            "            if (lv_timer_t* rt = lv_display_get_refr_timer(s_disp)) {\n"
+            "                lv_timer_ready(rt);\n"
+            "            }\n"
+            "        }\n"
+            "        const int64_t t0 = esp_timer_get_time();\n        lv_timer_handler();\n"
+            "        extern void AvocadoFlushPendingHaptic();\n"
+            "        AvocadoFlushPendingHaptic();",
+            "lv_adapter_epdiy Tick wake refr",
+        )
+        txt = replace_req(
+            txt,
+            "    lv_obj_t* startup = DisplayUiCreateStartup(true, true, cellular_hardware, boot_resume_factory_);\n"
+            "    if (!startup) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    if (boot_resume_factory_) {\n"
+            "        FreezeFlush(true);\n"
+            "    }\n"
+            "    lv_screen_load(startup);\n"
+            "    if (!boot_resume_factory_ && !RefreshDisplayNow(s_disp, true)) {\n"
+            "        return false;\n"
+            "    }",
+            "    (void)cellular_hardware;\n"
+            "    lv_obj_t* startup = lv_obj_create(nullptr);\n"
+            "    if (!startup) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    if (boot_resume_factory_) {\n"
+            "        FreezeFlush(true);\n"
+            "    }\n"
+            "    lv_screen_load(startup);",
+            "lv_adapter_epdiy skip startup splash",
+        )
+        txt = replace_req(
+            txt,
+            "    powering_off_ = true;\n"
+            "    for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {\n"
+            "        lv_indev_enable(indev, false);\n"
+            "    }\n"
+            "    if (!DisplayUiPreparePowerOff()) {",
+            "    powering_off_ = true;\n"
+            "    for (lv_indev_t* indev = lv_indev_get_next(nullptr); indev != nullptr; indev = lv_indev_get_next(indev)) {\n"
+            "        lv_indev_enable(indev, false);\n"
+            "    }\n"
+            "    extern bool AvocadoShouldPreserveSleepOnPowerOff();\n"
+            "    if (AvocadoShouldPreserveSleepOnPowerOff()) {\n"
+            "        FreezeFlush(true);\n"
+            "        return true;\n"
+            "    }\n"
+            "    if (!DisplayUiPreparePowerOff()) {",
+            "lv_adapter_epdiy poweroff preserve",
+        )
+        lv_epd.write_text(txt, encoding="utf-8")
+
+    # FT6336U touch driver fixes:
+    # 1) Tolerate transient I2C1 contention (don't cancel a live tap on a single timeout/NACK)
+    # 2) Recover ultra-fast single-sample FT_EVENT_UP taps (synthesize clean press + release)
+    # 3) Lower idle I2C1 poll rate 20ms -> 250ms (IRQ wakes instantly on finger down!)
+    ft_c = stage_dir / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.c"
+    if ft_c.exists():
+        txt = ft_c.read_text(encoding="utf-8")
+        txt = txt.replace(
+            "static uint32_t s_read_errors;",
+            "static uint32_t s_read_errors;\nstatic uint8_t s_consec_read_errors = 0;\nstatic bool s_up_tap_latched = false;\nstatic bool s_hibernated = false;",
+            1,
+        )
+        old_err = (
+            "        ++s_read_errors;\n"
+            "        const int64_t now = esp_timer_get_time();\n"
+            "        if (!s_error_log_us || now - s_error_log_us >= 2000000) {\n"
+            "            s_error_log_us = now;\n"
+            "            ESP_LOGW(TAG, \"operation=sample stage=i2c result=cancelled code=%d count=%lu pressed=%d\",\n"
+            "                     read_result, (unsigned long)s_read_errors, s_finger_down);\n"
+            "        }\n"
+            "        release_touch_sample(true);\n"
+            "        return;\n"
+            "    }\n"
+            "    const int n = buf[0] & 0x0F;\n"
+            "    if (n == 0 || n > 2) {\n"
+            "        release_touch_sample(n > 2);\n"
+            "        return;\n"
+            "    }\n\n"
+            "    const int ev = (buf[1] >> 6) & 0x03;\n"
+            "    if (ev != FT_EVENT_DOWN && ev != FT_EVENT_CONTACT) {\n"
+            "        release_touch_sample(ev != FT_EVENT_UP);\n"
+            "        return;\n"
+            "    }"
+        )
+        new_err = (
+            "        ++s_read_errors;\n"
+            "        if (s_consec_read_errors < 255) ++s_consec_read_errors;\n"
+            "        const int64_t now = esp_timer_get_time();\n"
+            "        if (!s_error_log_us || now - s_error_log_us >= 2000000) {\n"
+            "            s_error_log_us = now;\n"
+            "            ESP_LOGW(TAG, \"operation=sample stage=i2c result=retry code=%d consec=%u count=%lu pressed=%d\",\n"
+            "                     read_result, (unsigned)s_consec_read_errors, (unsigned long)s_read_errors, s_finger_down);\n"
+            "        }\n"
+            "        if (s_consec_read_errors >= 3) {\n"
+            "            release_touch_sample(true);\n"
+            "        }\n"
+            "        return;\n"
+            "    }\n"
+            "    s_consec_read_errors = 0;\n"
+            "    const int n = buf[0] & 0x0F;\n"
+            "    if (n == 0 || n > 2) {\n"
+            "        if (n == 0) s_up_tap_latched = false;\n"
+            "        release_touch_sample(n > 2);\n"
+            "        return;\n"
+            "    }\n\n"
+            "    const int ev = (buf[1] >> 6) & 0x03;\n"
+            "    if (ev != FT_EVENT_DOWN && ev != FT_EVENT_CONTACT) {\n"
+            "        if (ev == FT_EVENT_UP && n == 1 && !s_finger_down && !s_drop_until_release && !s_up_tap_latched) {\n"
+            "            const int up_raw_x = ((buf[1] & 0x0F) << 8) | buf[2];\n"
+            "            const int up_raw_y = ((buf[3] & 0x0F) << 8) | buf[4];\n"
+            "            if (up_raw_x > 0 || up_raw_y > 0) {\n"
+            "                s_up_tap_latched = true;\n"
+            "                int up_lx = 0, up_ly = 0;\n"
+            "                map_to_logical(up_raw_x, up_raw_y, &up_lx, &up_ly);\n"
+            "                uint32_t ctx = 0;\n"
+            "                if (s_sample_cb != NULL) {\n"
+            "                    ctx = s_sample_cb(TouchInputSamplePressed, up_raw_x, up_raw_y, up_lx, up_ly);\n"
+            "                }\n"
+            "                publish_ui(true, up_lx, up_ly, up_raw_x, up_raw_y, ctx);\n"
+            "                publish_ui(false, 0, 0, 0, 0, 0);\n"
+            "                if (s_sample_cb != NULL) {\n"
+            "                    s_sample_cb(TouchInputSampleReleased, 0, 0, 0, 0);\n"
+            "                }\n"
+            "                return;\n"
+            "            }\n"
+            "        }\n"
+            "        release_touch_sample(ev != FT_EVENT_UP);\n"
+            "        return;\n"
+            "    }\n"
+            "    s_up_tap_latched = false;"
+        )
+        if old_err in txt:
+            txt = txt.replace(old_err, new_err, 1)
+        txt = txt.replace(
+            "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 20);",
+            "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 2000);",
+            1,
+        )
+        txt = txt.replace(
+            "#define FT_REG_INT_MODE 0xA4",
+            "#define FT_REG_INT_MODE 0xA4\n#define FT_REG_PMODE 0xA5",
+            1,
+        )
+        if "touch_input_set_hibernate" not in txt:
+            hib_fn = (
+                "\nvoid touch_input_set_hibernate(bool hibernate) {\n"
+                "    if (!s_ok || s_hibernated == hibernate) {\n"
+                "        return;\n"
+                "    }\n"
+                "    s_hibernated = hibernate;\n"
+                "    if (hibernate) {\n"
+                "        touch_input_set_feed_paused(true);\n"
+                "        const esp_err_t err = ft_write(FT_REG_PMODE, 0x03);\n"
+                "        if (err != ESP_OK) {\n"
+                "            ESP_LOGW(TAG, \"FT6336U hibernate failed: %s\", esp_err_to_name(err));\n"
+                "        }\n"
+                "    } else {\n"
+                "        epd_board_adapter_tp_reset();\n"
+                "        ft_write(FT_REG_INT_MODE, 0x00);\n"
+                "        touch_input_discard_pending();\n"
+                "        touch_input_set_feed_paused(false);\n"
+                "        if (s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
+                "            xSemaphoreGive(s_irq_sem);\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
+            )
+            txt = txt.rstrip() + "\n" + hib_fn
+        txt = txt.replace(
+            "    s_overflow_log_us = s_error_log_us = 0;",
+            "    s_overflow_log_us = s_error_log_us = 0;\n    s_consec_read_errors = 0;\n    s_up_tap_latched = false;\n    s_hibernated = false;",
+            1,
+        )
+        ft_c.write_text(txt, encoding="utf-8")
+    ft_h = stage_dir / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.h"
+    if ft_h.exists():
+        txt = ft_h.read_text(encoding="utf-8")
+        if "touch_input_set_hibernate" not in txt:
+            txt = txt.replace(
+                "void touch_input_set_feed_paused(bool paused);",
+                "void touch_input_set_feed_paused(bool paused);\nvoid touch_input_set_hibernate(bool hibernate);",
+                1,
+            )
+            ft_h.write_text(txt, encoding="utf-8")
+
+    # Fast physical keys:
+    # - Fire single-action Boot immediately on press-down (0 ms release lag)
+    # - Skip 180 ms double-click wait on Boot/Vol+/Vol- whenever double_action == None
+    # - Detect atomic Vol+ + Vol- screenshot chord & wake DisplayTickTask immediately on any key!
+    exp_btn = stage_dir / "main" / "boards" / "common" / "input" / "buttons" / "io_expander" / "expander_button_input.cc"
+    if exp_btn.exists():
+        txt = exp_btn.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "#define TAG \"ExpanderButtonInput\"\n",
+            "#define TAG \"ExpanderButtonInput\"\n\n"
+            "extern \"C\" {\n"
+            "bool AvocadoKeyHasDoubleBinding(int input_key);\n"
+            "bool AvocadoKeyCanFireOnPressDown(int input_key);\n"
+            "}\n",
+            "expander_button_input extern C decls",
+        )
+        txt = txt.replace(
+            "static constexpr uint32_t kWaitMs = 50;",
+            "static constexpr uint32_t kWaitMs = 20;",
+            1,
+        )
+        old_down = (
+            "    if (down) {\n"
+            "        k.down_us = now;\n"
+            "        k.long_fired = false;\n"
+            "        return;\n"
+            "    }"
+        )
+        new_down = (
+            "    if (down) {\n"
+            "        k.down_us = now;\n"
+            "        k.long_fired = false;\n"
+            "        if (AvocadoKeyCanFireOnPressDown(static_cast<int>(k.key))) {\n"
+            "            k.long_fired = true;\n"
+            "            k.clicks = 0;\n"
+            "            InputPostEvent(k.key, InputClick);\n"
+            "        }\n"
+            "        return;\n"
+            "    }"
+        )
+        if old_down in txt:
+            txt = txt.replace(old_down, new_down, 1)
+        old_rel = (
+            "    if (k.key == InputKeyPower) {\n"
+            "        latch_power_long_press(k, now);\n"
+            "        if (k.down_us && !k.long_fired) {\n"
+            "            g_power_click = true;\n"
+            "        }\n"
+            "    } else if (k.down_us && !k.long_fired) {"
+        )
+        new_rel = (
+            "    if (k.key == InputKeyPower) {\n"
+            "        latch_power_long_press(k, now);\n"
+            "        if (k.down_us && !k.long_fired) {\n"
+            "            g_power_click = true;\n"
+            "            extern void LvAdapterEpdiy_WakeTick();\n"
+            "            LvAdapterEpdiy_WakeTick();\n"
+            "        }\n"
+            "    } else if (k.down_us && !k.long_fired) {\n"
+            "        if (!AvocadoKeyHasDoubleBinding(static_cast<int>(k.key))) {\n"
+            "            k.clicks = 0;\n"
+            "            InputPostEvent(k.key, InputClick);\n"
+            "        } else {"
+        )
+        if old_rel in txt:
+            old_rel_tail = (
+                "        if (k.clicks < 3) {\n"
+                "            ++k.clicks;\n"
+                "        }\n"
+                "        k.click_us = now;\n"
+                "    }"
+            )
+            new_rel_tail = (
+                "            if (k.clicks < 3) {\n"
+                "                ++k.clicks;\n"
+                "            }\n"
+                "            k.click_us = now;\n"
+                "        }\n"
+                "    }"
+            )
+            txt = txt.replace(old_rel + "\n" + old_rel_tail, new_rel + "\n" + new_rel_tail, 1)
+        if "g_screenshot_combo" not in txt:
+            txt = txt.replace(
+                "static std::atomic<bool> g_shutdown_pulse_req{false};",
+                "static std::atomic<bool> g_shutdown_pulse_req{false};\n"
+                "static std::atomic<bool> g_screenshot_combo{false};\n"
+                "static bool g_vol_chord_latched = false;",
+                1,
+            )
+            old_loop = "    for (auto& k : g_keys) {"
+            chord_check = (
+                "    if (fresh) {\n"
+                "        bool vu = is_down(g_keys[InputKeyVolumeUp]);\n"
+                "        bool vd = is_down(g_keys[InputKeyVolumeDown]);\n"
+                "        if (vu && vd && !g_vol_chord_latched) {\n"
+                "            g_vol_chord_latched = true;\n"
+                "            g_screenshot_combo.store(true, std::memory_order_release);\n"
+                "            g_keys[InputKeyVolumeUp].long_fired = true;\n"
+                "            g_keys[InputKeyVolumeUp].down_us = 0;\n"
+                "            g_keys[InputKeyVolumeUp].clicks = 0;\n"
+                "            g_keys[InputKeyVolumeDown].long_fired = true;\n"
+                "            g_keys[InputKeyVolumeDown].down_us = 0;\n"
+                "            g_keys[InputKeyVolumeDown].clicks = 0;\n"
+                "            extern void LvAdapterEpdiy_WakeTick();\n"
+                "            LvAdapterEpdiy_WakeTick();\n"
+                "        } else if (!vu && !vd) {\n"
+                "            g_vol_chord_latched = false;\n"
+                "        }\n"
+                "    }\n"
+                "    for (auto& k : g_keys) {"
+            )
+            if old_loop in txt:
+                txt = txt.replace(old_loop, chord_check, 1)
+            txt = txt.replace(
+                "extern \"C\" bool InputTakeShutdownRequest(void) {\n"
+                "    return g_shutdown_pulse_req.exchange(false);\n"
+                "}",
+                "extern \"C\" bool InputTakeShutdownRequest(void) {\n"
+                "    return g_shutdown_pulse_req.exchange(false);\n"
+                "}\n\n"
+                "extern \"C\" bool InputTakeScreenshotCombo(void) {\n"
+                "    return g_screenshot_combo.exchange(false, std::memory_order_acq_rel);\n"
+                "}",
+                1,
+            )
+        exp_btn.write_text(txt, encoding="utf-8")
+
+    # Wake DisplayTickTask immediately on ANY InputPostEvent & expose InputHasPendingEvents() for pagination yield.
+    inp_h = stage_dir / "main" / "boards" / "common" / "input" / "input.h"
+    if inp_h.exists():
+        txt = inp_h.read_text(encoding="utf-8")
+        if "InputHasPendingEvents" not in txt:
+            txt = replace_req(
+                txt,
+                "bool InputTakeEvent(InputEvent* event);",
+                "bool InputTakeEvent(InputEvent* event);\n\n/** @brief 查询队列中是否仍有待处理按键事件。 */\nbool InputHasPendingEvents(void);",
+                "input.h InputHasPendingEvents",
+            )
+            inp_h.write_text(txt, encoding="utf-8")
+    inp_cc = stage_dir / "main" / "boards" / "common" / "input" / "input.cc"
+    if inp_cc.exists():
+        txt = inp_cc.read_text(encoding="utf-8")
+        if "LvAdapterEpdiy_WakeTick" not in txt:
+            txt = replace_req(
+                txt,
+                "    if (xQueueSend(InputQueue(), &event, 0) == pdTRUE) {",
+                "    if (xQueueSend(InputQueue(), &event, 0) == pdTRUE) {\n"
+                "        extern void LvAdapterEpdiy_WakeTick();\n"
+                "        LvAdapterEpdiy_WakeTick();",
+                "input.cc WakeTick",
+            )
+        if "InputHasPendingEvents" not in txt:
+            txt = replace_req(
+                txt,
+                "bool InputTakeEvent(InputEvent* event) {\n    return event && xQueueReceive(InputQueue(), event, 0) == pdTRUE;\n}",
+                "bool InputTakeEvent(InputEvent* event) {\n    return event && xQueueReceive(InputQueue(), event, 0) == pdTRUE;\n}\n\n"
+                "bool InputHasPendingEvents() {\n    return uxQueueMessagesWaiting(InputQueue()) != 0;\n}",
+                "input.cc InputHasPendingEvents",
+            )
+        inp_cc.write_text(txt, encoding="utf-8")
+
+    # Make BatteryGauge polling non-blocking if BQ27220 unseal/config holds mutex_
+    bg_cc = stage_dir / "main" / "boards" / "common" / "power" / "battery_gauge" / "battery_gauge.cc"
+    if bg_cc.exists():
+        txt = bg_cc.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "bool __attribute__((noinline)) BatteryGauge::ReadMeasurement(bool voltage, int32_t& sample) {\n"
+            "    std::lock_guard<std::mutex> lock(mutex_);",
+            "bool __attribute__((noinline)) BatteryGauge::ReadMeasurement(bool voltage, int32_t& sample) {\n"
+            "    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);\n"
+            "    if (!lock.owns_lock()) {\n"
+            "        return false;\n"
+            "    }",
+            "battery_gauge ReadMeasurement try_to_lock",
+        )
+        txt = replace_req(
+            txt,
+            "bool BatteryGauge::GetBatteryLevel(int& level, bool& charging, bool& discharging, Sample* sample) {\n"
+            "    std::lock_guard<std::mutex> lock(mutex_);",
+            "bool BatteryGauge::GetBatteryLevel(int& level, bool& charging, bool& discharging, Sample* sample) {\n"
+            "    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);\n"
+            "    if (!lock.owns_lock()) {\n"
+            "        if (sample) {\n"
+            "            *sample = Sample{};\n"
+            "        }\n"
+            "        return GetCachedBatteryLevel(level, charging, discharging);\n"
+            "    }",
+            "battery_gauge GetBatteryLevel try_to_lock",
+        )
+        bg_cc.write_text(txt, encoding="utf-8")
+
+    # Expose BQ27220 CycleCount (0x2A) & StateOfHealth (0x2E) from existing 54-byte burst read (0 extra I2C bytes!)
+    bg_h = stage_dir / "main" / "boards" / "common" / "power" / "battery_gauge" / "battery_gauge.h"
+    if bg_h.exists():
+        txt = bg_h.read_text(encoding="utf-8")
+        if "cycle_count" not in txt:
+            txt = txt.replace(
+                "        uint16_t remaining_mah = 0;\n    };",
+                "        uint16_t remaining_mah = 0;\n        uint16_t cycle_count = 0;\n        uint16_t soh_pct = 0;\n    };",
+                1,
+            )
+            bg_h.write_text(txt, encoding="utf-8")
+    bq_cc = stage_dir / "main" / "boards" / "common" / "power" / "battery_gauge" / "bq27220_soc.cc"
+    if bq_cc.exists():
+        txt = bq_cc.read_text(encoding="utf-8")
+        if "sample_.cycle_count" not in txt:
+            txt = txt.replace(
+                "    sample_.remaining_mah = word(kRegRemainingCapacity);",
+                "    sample_.remaining_mah = word(kRegRemainingCapacity);\n"
+                "    sample_.cycle_count = word(0x2A);\n"
+                "    sample_.soh_pct = word(0x2E);",
+                1,
+            )
+            bq_cc.write_text(txt, encoding="utf-8")
+
+    # Add PCF8563 daily alarm methods (0x01 CTRL2, 0x09..0x0C Alarm regs) for scheduled low-power sync
+    rtc_h = stage_dir / "main" / "boards" / "common" / "rtc" / "pcf8563" / "pcf8563.h"
+    if rtc_h.exists():
+        txt = rtc_h.read_text(encoding="utf-8")
+        if "SetDailyAlarm" not in txt:
+            txt = txt.replace(
+                "    bool SetTime(const struct tm& in);",
+                "    bool SetTime(const struct tm& in);\n"
+                "    bool SetDailyAlarm(uint8_t hour_utc, uint8_t minute_utc);\n"
+                "    bool ClearAlarm();\n"
+                "    bool CheckAndClearAlarmFlag();",
+                1,
+            )
+            rtc_h.write_text(txt, encoding="utf-8")
+    rtc_cc = stage_dir / "main" / "boards" / "common" / "rtc" / "pcf8563" / "pcf8563.cc"
+    if rtc_cc.exists():
+        txt = rtc_cc.read_text(encoding="utf-8")
+        if "SetDailyAlarm" not in txt:
+            alarm_impl = (
+                "\nbool Pcf8563::SetDailyAlarm(uint8_t hour_utc, uint8_t minute_utc) {\n"
+                "    if (!ready_) return false;\n"
+                "    uint8_t alarm[4] = {\n"
+                "        DecToBcd(static_cast<uint8_t>(minute_utc % 60)),\n"
+                "        DecToBcd(static_cast<uint8_t>(hour_utc % 24)),\n"
+                "        0x80,  // Day alarm disabled\n"
+                "        0x80,  // Weekday alarm disabled\n"
+                "    };\n"
+                "    if (!WriteRegs(0x09, alarm, sizeof(alarm))) return false;\n"
+                "    uint8_t ctrl2 = 0x02;  // Clear AF, enable AIE\n"
+                "    return WriteRegs(0x01, &ctrl2, 1);\n"
+                "}\n\n"
+                "bool Pcf8563::ClearAlarm() {\n"
+                "    if (!ready_) return false;\n"
+                "    uint8_t alarm[4] = {0x80, 0x80, 0x80, 0x80};\n"
+                "    (void)WriteRegs(0x09, alarm, sizeof(alarm));\n"
+                "    uint8_t ctrl2 = 0x00;\n"
+                "    return WriteRegs(0x01, &ctrl2, 1);\n"
+                "}\n\n"
+                "bool Pcf8563::CheckAndClearAlarmFlag() {\n"
+                "    if (!ready_) return false;\n"
+                "    uint8_t ctrl2 = 0;\n"
+                "    if (!ReadRegs(0x01, &ctrl2, 1)) return false;\n"
+                "    if ((ctrl2 & 0x08) == 0) return false;\n"
+                "    ctrl2 = static_cast<uint8_t>(ctrl2 & ~0x08);\n"
+                "    (void)WriteRegs(0x01, &ctrl2, 1);\n"
+                "    return true;\n"
+                "}\n"
+            )
+            rtc_cc.write_text(txt.rstrip() + "\n" + alarm_impl, encoding="utf-8")
+
+    # Strip Cellular / AudioRuntime references from Wi-Fi-only power lifecycle & policy
+    pwr_lc = stage_dir / "main" / "sysmgmt" / "power" / "power_lifecycle.cc"
+    if pwr_lc.exists():
+        txt = pwr_lc.read_text(encoding="utf-8")
+        for inc in [
+            '#include "sysmgmt/audio/audio_runtime.h"\n',
+            '#include "boards/common/board/dual_network_board.h"\n',
+            '#include "boards/common/board/nt26_board.h"\n',
+        ]:
+            txt = txt.replace(inc, "")
+        txt = txt.replace(
+            "static Nt26Board* CellularBoard() {\n"
+            "    auto* dual = dynamic_cast<DualNetworkBoard*>(&Board::GetInstance());\n"
+            "    return dual && dual->GetNetworkType() == NetworkType::CELLULAR ? dynamic_cast<Nt26Board*>(&dual->GetCurrentBoard())\n"
+            "                                                                   : nullptr;\n"
+            "}\n\n"
+            "static void PrepareNetworkPowerOff() {\n"
+            "    if (auto* cell = CellularBoard()) {\n"
+            "        cell->PreparePowerOff();\n"
+            "    }\n"
+            "}\n\n"
+            "static void NetworkPowerRestored(bool recover) {\n"
+            "    if (auto* cell = CellularBoard()) {\n"
+            "        cell->OnPowerRestored();\n"
+            "        if (recover) {\n"
+            "            PowerLifecycleResumeCellular();\n"
+            "        }\n"
+            "    }\n"
+            "}",
+            "static void PrepareNetworkPowerOff() {}\n"
+            "static void NetworkPowerRestored(bool /*recover*/) {}",
+            1,
+        )
+        txt = txt.replace("AudioRuntime::GetInstance().HasWork() ||", "")
+        txt = txt.replace(
+            "void PowerLifecycleResumeCellular() {\n"
+            "    if (auto* cell = CellularBoard()) {\n"
+            "        // 手动切卡由切卡流程统一重连，避免先启动旧卡注册占用模组。\n"
+            "        const auto request = NetworkSettingsCurrent();\n"
+            "        if (request && request->operation == NetworkSettingsOperation::SwitchSim) {\n"
+            "            return;\n"
+            "        }\n"
+            "        cell->RecoverAfterPowerOnAsync();\n"
+            "    }\n"
+            "}",
+            "void PowerLifecycleResumeCellular() {}",
+            1,
+        )
+        txt = txt.replace(
+            "    if (auto* cell = CellularBoard()) {\n"
+            "        const auto result = cell->PauseNetwork();\n"
+            "        NotifyNetworkChanged();\n"
+            "        return result;\n"
+            "    }\n",
+            "",
+            1,
+        )
+        txt = txt.replace(
+            "    if (CellularBoard()) {\n"
+            "        PowerLifecycleResumeCellular();\n"
+            "        return ESP_OK;\n"
+            "    }\n",
+            "",
+            1,
+        )
+        pwr_lc.write_text(txt, encoding="utf-8")
+
+    pwr_pol = stage_dir / "main" / "sysmgmt" / "power" / "policy" / "power_policy.cc"
+    if pwr_pol.exists():
+        txt = pwr_pol.read_text(encoding="utf-8")
+        txt = txt.replace('#include "boards/common/board/dual_network_board.h"\n', "")
+        txt = txt.replace(
+            "static bool IsWifiBoard() {\n"
+            "    auto* dual = dynamic_cast<DualNetworkBoard*>(power_policy_board);\n"
+            "    return dual == nullptr || dual->GetNetworkType() == NetworkType::WIFI;\n"
+            "}",
+            "static bool IsWifiBoard() {\n    return true;\n}",
+            1,
+        )
+        pwr_pol.write_text(txt, encoding="utf-8")
+
+    sys_ctrl = stage_dir / "main" / "sysmgmt" / "system_control.cc"
+    if sys_ctrl.exists():
+        txt = sys_ctrl.read_text(encoding="utf-8")
+        txt = txt.replace('#include "sysmgmt/audio/audio_runtime.h"\n', "")
+        txt = txt.replace("                AudioRuntime::GetInstance().StopIfRunning(true);\n", "")
+        sys_ctrl.write_text(txt, encoding="utf-8")
+
+    pwr_lp = stage_dir / "main" / "sysmgmt" / "power" / "policy" / "power_policy_standby_lp.cc"
+    if pwr_lp.exists():
+        txt = pwr_lp.read_text(encoding="utf-8")
+        txt = txt.replace('#include "sysmgmt/audio/audio_runtime.h"\n', "")
+        pwr_lp.write_text(txt, encoding="utf-8")
+
+    # Raise FatFS open-file limit so LVGL FreeType fonts + HarfBuzz + EPUB + StarDict + covers never exhaust FDs
+    sd_mgr = stage_dir / "main" / "boards" / "common" / "storage" / "SdCardManager.cc"
+    if sd_mgr.exists():
+        txt = sd_mgr.read_text(encoding="utf-8")
+        if ".max_files = 12," in txt:
+            sd_mgr.write_text(txt.replace(".max_files = 12,", ".max_files = 48,", 1), encoding="utf-8")
+    usb_vd = stage_dir / "main" / "boards" / "common" / "storage" / "usb_virtual_disk.cc"
+    if usb_vd.exists():
+        txt = usb_vd.read_text(encoding="utf-8")
+        if "storage_cfg.fat_fs.config.max_files = 5;" in txt:
+            usb_vd.write_text(txt.replace("storage_cfg.fat_fs.config.max_files = 5;",
+                                          "storage_cfg.fat_fs.config.max_files = 48;", 1), encoding="utf-8")
+
+    # Add PA suppression guard in epd_board_adapter.{h,c} so Bluetooth TX Mode 2 keeps onboard speaker PA OFF
+    epd_hdr = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "panel" / "epd_board_adapter.h"
+    if epd_hdr.exists():
+        txt = epd_hdr.read_text(encoding="utf-8")
+        if "epd_board_adapter_pa_set_suppressed" not in txt:
+            txt = txt.replace(
+                "esp_err_t epd_board_adapter_pa_set(bool on);",
+                "esp_err_t epd_board_adapter_pa_set(bool on);\n"
+                "void epd_board_adapter_pa_set_suppressed(bool suppressed);\n"
+                "esp_err_t epd_board_adapter_bt_rail_set(bool on);",
+                1,
+            )
+            epd_hdr.write_text(txt, encoding="utf-8")
+    epd_c = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "panel" / "epd_board_adapter.c"
+    if epd_c.exists():
+        txt = epd_c.read_text(encoding="utf-8")
+        if "epd_board_adapter_pa_set_suppressed" not in txt:
+            txt = txt.replace(
+                "esp_err_t epd_board_adapter_pa_set(bool on) {\n"
+                "    return output_update(CFG_PORT_CTRL, CFG_PIN_PA_EN, on ? CFG_PIN_PA_EN : 0);\n"
+                "}",
+                "static volatile bool s_pa_suppressed = false;\n"
+                "void epd_board_adapter_pa_set_suppressed(bool suppressed) {\n"
+                "    s_pa_suppressed = suppressed;\n"
+                "    if (suppressed) {\n"
+                "        (void)output_update(CFG_PORT_CTRL, CFG_PIN_PA_EN, 0);\n"
+                "    }\n"
+                "}\n"
+                "esp_err_t epd_board_adapter_pa_set(bool on) {\n"
+                "    if (s_pa_suppressed) on = false;\n"
+                "    return output_update(CFG_PORT_CTRL, CFG_PIN_PA_EN, on ? CFG_PIN_PA_EN : 0);\n"
+                "}\n"
+                "esp_err_t epd_board_adapter_bt_rail_set(bool on) {\n"
+                "    if (!on) {\n"
+                "        (void)output_update(CFG_PORT_CTRL, CFG_PIN_PA_EN, 0);\n"
+                "    }\n"
+                "    return output_update(CFG_PORT_INT, CFG_PIN_BT_PA_PWR, on ? CFG_PIN_BT_PA_PWR : 0);\n"
+                "}",
+                1,
+            )
+            epd_c.write_text(txt, encoding="utf-8")
+
+    # Lock BT UART1 to the 40 MHz XTAL clock (exact 115200 baud, immune to BBPLL/XTAL_X2/DFS quirks on ESP32-S31)
+    bt_uart = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "simple_uart.hpp"
+    if bt_uart.exists():
+        txt = bt_uart.read_text(encoding="utf-8")
+        if "uartConfig.source_clk = UART_SCLK_DEFAULT;" in txt:
+            bt_uart.write_text(
+                txt.replace(
+                    "uartConfig.source_clk = UART_SCLK_DEFAULT;",
+                    "uartConfig.source_clk = UART_SCLK_XTAL;",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+    # Auto-recover BT audio chip stuck in old AT+MODE=4 sleep:
+    # Stage A: BCLK (GPIO42) open-drain LOW 700ms wake pulse (CloudZao LitePulseBtChipWake pattern)
+    # Stage B: OTA-abort recovery (RecoverUnresponsiveChip)
+    # Stage C: Zero-back-power P14 cold reset (float UART1 + I2S pins while P14 is LOW)
+    bt_cc = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bluetooth_audio.cc"
+    if bt_cc.exists():
+        txt = bt_cc.read_text(encoding="utf-8")
+        if "PulseBtChipWakeBclk" not in txt:
+            if "#include <driver/gpio.h>" not in txt:
+                txt = txt.replace(
+                    "#include <esp_heap_caps.h>",
+                    "#include <driver/gpio.h>\n#include <driver/uart.h>\n#include <esp_heap_caps.h>",
+                    1,
+                )
+            helper = (
+                "static void PulseBtChipWakeBclk() {\n"
+                "    const gpio_num_t bclk = AUDIO_I2S_BCLK;\n"
+                "    gpio_set_direction(bclk, GPIO_MODE_INPUT);\n"
+                "    const int initial = gpio_get_level(bclk);\n"
+                "    for (int i = 0; i < 512; ++i) {\n"
+                "        if (gpio_get_level(bclk) != initial) {\n"
+                "            ESP_LOGI(TAG, \"BT BCLK active; skip wake pulse\");\n"
+                "            return;\n"
+                "        }\n"
+                "    }\n"
+                "    gpio_set_level(bclk, 0);\n"
+                "    gpio_od_enable(bclk);\n"
+                "    gpio_output_enable(bclk);\n"
+                "    vTaskDelay(pdMS_TO_TICKS(700) + 1);\n"
+                "    const int asserted = gpio_get_level(bclk);\n"
+                "    gpio_output_disable(bclk);\n"
+                "    gpio_od_disable(bclk);\n"
+                "    ESP_LOGI(TAG, \"BT wake pulse BCLK(GPIO%d) before=%d low=%d released=%d RX(GPIO%d)=%d\",\n"
+                "             static_cast<int>(bclk), initial, asserted, gpio_get_level(bclk),\n"
+                "             static_cast<int>(BT_AUDIO_RX_PIN), gpio_get_level(BT_AUDIO_RX_PIN));\n"
+                "}\n\n"
+                "static void FloatBtCommPins(bool park) {\n"
+                "    static const gpio_num_t pins[] = {\n"
+                "        BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN,\n"
+                "        AUDIO_I2S_BCLK, AUDIO_I2S_WS, AUDIO_I2S_DOUT, AUDIO_I2S_DIN,\n"
+                "    };\n"
+                "    if (park) {\n"
+                "        for (gpio_num_t p : pins) {\n"
+                "            gpio_output_disable(p);\n"
+                "            gpio_set_pull_mode(p, GPIO_FLOATING);\n"
+                "        }\n"
+                "    } else {\n"
+                "        gpio_set_pull_mode(BT_AUDIO_RX_PIN, GPIO_PULLUP_ONLY);\n"
+                "        gpio_output_enable(BT_AUDIO_TX_PIN);\n"
+                "        uart_set_pin(s_config.uart_port, BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN,\n"
+                "                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);\n"
+                "    }\n"
+                "}\n\n"
+                "static void ModeWorker(void*) {"
+            )
+            txt = txt.replace("static void ModeWorker(void*) {", helper, 1)
+            txt = txt.replace(
+                "    const int retries = s_config.shared_gpio_uart ? 0 : 3;",
+                "    const int retries = s_config.shared_gpio_uart ? 0 : 1;",
+                1,
+            )
+            txt = txt.replace(
+                "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
+                "            success = RecoverUnresponsiveChip(epoch);\n"
+                "        }\n"
+                "        if (s_power_epoch.load() == epoch) {\n"
+                "            s_ready_epoch.store(success ? epoch : ~0U);\n"
+                "            // 同一电源周期失败后不因轮询重新启动一轮重试。\n"
+                "            s_completed_epoch.store(epoch);\n"
+                "        }\n"
+                "        NotifyBootResetDone();\n"
+                "        s_requested.store(false);\n"
+                "        if (!success) {\n"
+                "            ESP_LOGE(TAG, \"Audio mode unavailable after initialization\");\n"
+                "        }",
+                "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
+                "            // Stage A: Mode 4 BCLK (GPIO42) open-drain LOW 700ms wake pulse\n"
+                "            PulseBtChipWakeBclk();\n"
+                "            vTaskDelay(pdMS_TO_TICKS(500));\n"
+                "            for (int r = 0; r < 2 && PowerUnchanged(epoch); ++r) {\n"
+                "                if (ApplyMode(epoch)) { success = true; break; }\n"
+                "                vTaskDelay(pdMS_TO_TICKS(300));\n"
+                "            }\n"
+                "        }\n"
+                "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
+                "            // Stage B: OTA-abort recovery\n"
+                "            success = RecoverUnresponsiveChip(epoch);\n"
+                "        }\n"
+                "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
+                "            // Stage C: Zero-back-power P14 cold reset\n"
+                "            ESP_LOGW(TAG, \"BT chip still unresponsive -> parking UART1 pins & cycling P14 power rail\");\n"
+                "            FloatBtCommPins(true);\n"
+                "            const esp_err_t rst_err = power_hw_bt_power_reset();\n"
+                "            FloatBtCommPins(false);\n"
+                "            if (rst_err == ESP_OK) {\n"
+                "                epoch = s_power_epoch.load();\n"
+                "                vTaskDelay(pdMS_TO_TICKS(900));\n"
+                "                ESP_LOGI(TAG, \"BT post-P14 reset RX(GPIO%d)=%d\",\n"
+                "                         static_cast<int>(BT_AUDIO_RX_PIN), gpio_get_level(BT_AUDIO_RX_PIN));\n"
+                "                for (int r = 0; r < 2 && PowerUnchanged(epoch); ++r) {\n"
+                "                    if (ApplyMode(epoch)) { success = true; break; }\n"
+                "                    vTaskDelay(pdMS_TO_TICKS(500));\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        if (s_power_epoch.load() == epoch) {\n"
+                "            s_ready_epoch.store(success ? epoch : ~0U);\n"
+                "            // 同一电源周期失败后不因轮询重新启动一轮重试。\n"
+                "            s_completed_epoch.store(epoch);\n"
+                "        }\n"
+                "        NotifyBootResetDone();\n"
+                "        s_requested.store(false);\n"
+                "        if (success) {\n"
+                "            ESP_LOGI(TAG, \"Audio mode 1 READY (epoch=%u)\", epoch);\n"
+                "        } else {\n"
+                "            ESP_LOGE(TAG, \"Audio mode unavailable after initialization\");\n"
+                "        }",
+                1,
+            )
+            bt_cc.write_text(txt, encoding="utf-8")
+
+    # Allow 40 MHz XTAL idle scaling ONLY in Idle (<=80 MHz); strictly pin PLL during Active/Special (320 MHz)
+    # so EPD waveform scans never suffer mid-frame CPU/APB clock drops or PCLK/CKV phase slip.
+    pwr_hw_cc = stage_dir / "main" / "boards" / "common" / "power" / "power_hw.cc"
+    if pwr_hw_cc.exists():
+        txt = pwr_hw_cc.read_text(encoding="utf-8")
+        old_cfg = (
+            "    esp_pm_config_t cfg = {\n"
+            "        .max_freq_mhz = mhz,\n"
+            "        .min_freq_mhz = mhz,\n"
+            "        .light_sleep_enable = false,\n"
+            "    };"
+        )
+        new_cfg = (
+            "    esp_pm_config_t cfg = {\n"
+            "        .max_freq_mhz = mhz,\n"
+            "        .min_freq_mhz = (mhz <= 80 && mhz >= 40) ? 40 : mhz,\n"
+            "        .light_sleep_enable = false,\n"
+            "    };"
+        )
+        if old_cfg in txt:
+            pwr_hw_cc.write_text(txt.replace(old_cfg, new_cfg, 1), encoding="utf-8")
+
+    # Frontlight perceptual gamma/quadratic curve (ultra-dim 1-15% night steps) + clean ledc_stop() when off
+    fl_cc = stage_dir / "main" / "boards" / "common" / "display" / "frontlight.cc"
+    if fl_cc.exists():
+        txt = fl_cc.read_text(encoding="utf-8")
+        old_fl_apply = (
+            "    if (drive_mode_ == FrontlightDriveMode::kPwm) {\n"
+            "        const uint32_t duty = (FL_DUTY_MAX * brightness * BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT) / 10000;\n"
+            "        const uint32_t cool_mix = std::min<unsigned>(100, 2 * (100 - warmth_));\n"
+            "        const uint32_t warm_mix = std::min<unsigned>(100, 2 * warmth_);\n"
+            "        ledc_set_duty(FL_LEDC_MODE, FL_CH_COOL, cool_on ? duty * cool_mix / 100 : 0);\n"
+            "        ledc_update_duty(FL_LEDC_MODE, FL_CH_COOL);\n"
+            "        ledc_set_duty(FL_LEDC_MODE, FL_CH_WARM, warm_on ? duty * warm_mix / 100 : 0);\n"
+            "        ledc_update_duty(FL_LEDC_MODE, FL_CH_WARM);\n"
+            "        return;\n"
+            "    }"
+        )
+        new_fl_apply = (
+            "    if (drive_mode_ == FrontlightDriveMode::kPwm) {\n"
+            "        const uint32_t max_duty = (FL_DUTY_MAX * BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT) / 100;\n"
+            "        const uint32_t b = brightness;\n"
+            "        const uint32_t duty = (b == 0) ? 0 : std::max<uint32_t>(1, (max_duty * b * b + 5000) / 10000);\n"
+            "        const uint32_t cool_mix = std::min<unsigned>(100, 2 * (100 - warmth_));\n"
+            "        const uint32_t warm_mix = std::min<unsigned>(100, 2 * warmth_);\n"
+            "        const uint32_t cool_duty = (cool_on && duty > 0) ? (duty * cool_mix / 100) : 0;\n"
+            "        const uint32_t warm_duty = (warm_on && duty > 0) ? (duty * warm_mix / 100) : 0;\n"
+            "        if (cool_duty == 0) {\n"
+            "            ledc_stop(FL_LEDC_MODE, FL_CH_COOL, 0);\n"
+            "            gpio_set_level(cool_pin_, 0);\n"
+            "        } else {\n"
+            "            ledc_set_duty(FL_LEDC_MODE, FL_CH_COOL, cool_duty);\n"
+            "            ledc_update_duty(FL_LEDC_MODE, FL_CH_COOL);\n"
+            "        }\n"
+            "        if (warm_duty == 0) {\n"
+            "            ledc_stop(FL_LEDC_MODE, FL_CH_WARM, 0);\n"
+            "            gpio_set_level(warm_pin_, 0);\n"
+            "        } else {\n"
+            "            ledc_set_duty(FL_LEDC_MODE, FL_CH_WARM, warm_duty);\n"
+            "            ledc_update_duty(FL_LEDC_MODE, FL_CH_WARM);\n"
+            "        }\n"
+            "        return;\n"
+            "    }"
+        )
+        if old_fl_apply in txt:
+            txt = txt.replace(old_fl_apply, new_fl_apply, 1)
+        old_fl_low = (
+            "    brightness_ = 0;\n"
+            "    target_brightness_ = 0;\n"
+            "    ApplyOutput(0);"
+        )
+        new_fl_low = (
+            "    brightness_ = 0;\n"
+            "    target_brightness_ = 0;\n"
+            "    if (drive_mode_ == FrontlightDriveMode::kPwm) {\n"
+            "        ledc_stop(FL_LEDC_MODE, FL_CH_COOL, 0);\n"
+            "        ledc_stop(FL_LEDC_MODE, FL_CH_WARM, 0);\n"
+            "    }\n"
+            "    gpio_set_level(cool_pin_, 0);\n"
+            "    gpio_set_level(warm_pin_, 0);"
+        )
+        if old_fl_low in txt:
+            txt = txt.replace(old_fl_low, new_fl_low, 1)
+        fl_cc.write_text(txt, encoding="utf-8")
+
+    # Export safe Avocado standby light-sleep helper (keeps FATFS mounted, cuts P0.5 + optional P1.4,
+    # hibernates FT6336U, calls S31SleepLightSleep with Espressif MPLL wake workaround).
+    pwr_hw_h = stage_dir / "main" / "boards" / "common" / "power" / "power_hw.h"
+    if pwr_hw_h.exists():
+        txt = pwr_hw_h.read_text(encoding="utf-8")
+        if "avocado_s31_standby_sleep_once" not in txt:
+            txt = txt.replace(
+                "uint32_t power_hw_take_key_wake_latch(void);",
+                "uint32_t power_hw_take_key_wake_latch(void);\n\n"
+                "/** @brief Avocado OS standby light sleep (keeps SD mounted). Returns 1=key wake, 0=timer wake, -1=skipped. */\n"
+                "int avocado_s31_standby_sleep_once(uint64_t max_sleep_us, bool cut_bt_rail);",
+                1,
+            )
+            pwr_hw_h.write_text(txt, encoding="utf-8")
+
+    e4p_pwr = stage_dir / "main" / "boards" / "common" / "power" / "topology" / "eink4_plus_power_hw.cc"
+    if e4p_pwr.exists():
+        txt = e4p_pwr.read_text(encoding="utf-8")
+        # Eliminate 800 ms unconditional battery-wake stall waiting for USB-Serial-JTAG host
+        old_usj = "static constexpr int kUsjReviveWaitConnectedMs = 800;"
+        new_usj = "static constexpr int kUsjReviveWaitConnectedMs = 0;"
+        if old_usj in txt:
+            txt = txt.replace(old_usj, new_usj, 1)
+        elif new_usj not in txt:
+            raise RuntimeError("apply_overlay: missing kUsjReviveWaitConnectedMs anchor")
+        if "avocado_s31_standby_sleep_once" not in txt:
+            txt = txt.replace(
+                '#include "boards/common/input/input.h"',
+                '#include "boards/common/input/input.h"\n#include "boards/common/rtc/pcf8563/pcf8563.h"\n#include <driver/uart.h>\nextern bool AvocadoIsEpdBusy();\nextern bool AvocadoRtcAlarmArmed();\nextern void AvocadoNotifyCpuActivity();',
+                1,
+            )
+            helper = (
+                "\nstatic void AvocadoIsolateBtUart(bool park) {\n"
+                "    if (park) {\n"
+                "        gpio_output_disable(BT_AUDIO_TX_PIN);\n"
+                "        gpio_set_pull_mode(BT_AUDIO_TX_PIN, GPIO_FLOATING);\n"
+                "        gpio_output_disable(BT_AUDIO_RX_PIN);\n"
+                "        gpio_set_pull_mode(BT_AUDIO_RX_PIN, GPIO_FLOATING);\n"
+                "    } else if (SimpleUart::getInstance().isInitialized()) {\n"
+                "        gpio_set_pull_mode(BT_AUDIO_RX_PIN, GPIO_PULLUP_ONLY);\n"
+                "        gpio_output_enable(BT_AUDIO_TX_PIN);\n"
+                "        uart_set_pin(UART_NUM_1, BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);\n"
+                "    }\n"
+                "}\n\n"
+                "int avocado_s31_standby_sleep_once(uint64_t max_sleep_us, bool cut_bt_rail) {\n"
+                "    if (AvocadoIsEpdBusy()) {\n"
+                "        return -1;\n"
+                "    }\n"
+                "    if (InputHasStandbyKey() || gpio_get_level(BOOT_BUTTON_GPIO) == 0) {\n"
+                "        return 1;\n"
+                "    }\n"
+                "    if (epd_board_adapter_pmic_enter_sleep() != ESP_OK) {\n"
+                "        return -1;\n"
+                "    }\n"
+                "    epd_board_adapter_bus_hold_low();\n"
+                "    Accelerometer_ReleaseIntLine();\n"
+                "    if (ExpanderButtonInput_MaskForSleep() != ESP_OK) {\n"
+                "        epd_board_adapter_bus_restore();\n"
+                "        return -1;\n"
+                "    }\n"
+                "    const uint8_t wake_inputs = (1u << (EPD_IO_POWER & 7)) | (1u << (EPD_IO_VOL_UP & 7)) | (1u << (EPD_IO_VOL_DOWN & 7)) | (AvocadoRtcAlarmArmed() ? (1u << (EPD_IO_RTC_INT & 7)) : 0u);\n"
+                "    if (!epd_board_adapter_ioexp_enable_key_wake_pins(wake_inputs) || !WaitIntLineHigh()) {\n"
+                "        ExpanderButtonInput_ResumeAfterSleep();\n"
+                "        epd_board_adapter_bus_restore();\n"
+                "        return 1;\n"
+                "    }\n"
+                "    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);\n"
+                "    if (!EnableGpio2Wake()) {\n"
+                "        ExpanderButtonInput_ResumeAfterSleep();\n"
+                "        epd_board_adapter_bus_restore();\n"
+                "        return -1;\n"
+                "    }\n"
+                "    bool boot_armed = false;\n"
+                "    if (gpio_wakeup_enable(BOOT_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL) == ESP_OK &&\n"
+                "        esp_sleep_enable_gpio_wakeup() == ESP_OK) {\n"
+                "        boot_armed = true;\n"
+                "    }\n"
+                "    if (max_sleep_us > 0) {\n"
+                "        esp_sleep_enable_timer_wakeup(max_sleep_us);\n"
+                "    }\n"
+                "    bool bt_cut = false;\n"
+                "    if (cut_bt_rail) {\n"
+                "        BluetoothAudio_SetPa(false);\n"
+                "        BluetoothAudio_OnPowerOff();\n"
+                "        AvocadoIsolateBtUart(true);\n"
+                "        bt_cut = (epd_board_adapter_bt_rail_set(false) == ESP_OK);\n"
+                "    }\n"
+                "    const bool p5_cut = (epd_board_adapter_sleep_cut_rails() == ESP_OK);\n"
+                "    epd_board_adapter_bus_latch_for_sleep();\n"
+                "    S31SleepBeginCycle();\n"
+                "    const unsigned applied = kLsPmic | kLsBus | (p5_cut ? kLsRails : 0);\n"
+                "    fflush(stdout);\n"
+                "    const esp_err_t sleep_err = S31SleepLightSleep(applied);\n"
+                "    const uint32_t causes = esp_sleep_get_wakeup_causes();\n"
+                "    const bool boot_low = (gpio_get_level(BOOT_BUTTON_GPIO) == 0);\n"
+                "    const bool key_woke = boot_low || (sleep_err == ESP_OK && ((causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) || (causes & (1u << ESP_SLEEP_WAKEUP_GPIO))));\n"
+                "    if (boot_armed) {\n"
+                "        gpio_wakeup_disable(BOOT_BUTTON_GPIO);\n"
+                "        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);\n"
+                "    }\n"
+                "    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);\n"
+                "    if (max_sleep_us > 0) {\n"
+                "        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);\n"
+                "    }\n"
+                "    if (bt_cut) {\n"
+                "        epd_board_adapter_bt_rail_set(true);\n"
+                "    }\n"
+                "    if (p5_cut) {\n"
+                "        epd_board_adapter_sleep_restore_rails();\n"
+                "    } else if (bt_cut) {\n"
+                "        vTaskDelay(pdMS_TO_TICKS(POWER_RAIL_SETTLE_MS));\n"
+                "    }\n"
+                "    if (bt_cut) {\n"
+                "        AvocadoIsolateBtUart(false);\n"
+                "        BluetoothAudio_OnPowerRestored();\n"
+                "    }\n"
+                "    AvocadoNotifyCpuActivity();\n"
+                "    epd_board_adapter_bus_restore();\n"
+                "    ExpanderButtonInput_ResumeAfterSleep();\n"
+                "    S31SleepCheckpoint(S31SleepPhase::Restored, applied);\n"
+                "    bool rtc_fired = false;\n"
+                "    if (AvocadoRtcAlarmArmed() && Pcf8563::GetInstance().CheckAndClearAlarmFlag()) {\n"
+                "        rtc_fired = true;\n"
+                "    }\n"
+                "    // Drain any key-click emitted by waking button press so SleepWake doesn't immediately re-lock.\n"
+                "    if (key_woke && !rtc_fired) {\n"
+                "        vTaskDelay(pdMS_TO_TICKS(30));\n"
+                "        (void)InputTakePowerClick();\n"
+                "        InputEvent ev{};\n"
+                "        while (InputTakeEvent(&ev)) {}\n"
+                "    }\n"
+                "    return (sleep_err == ESP_OK) ? (rtc_fired ? 2 : (key_woke ? 1 : 0)) : -1;\n"
+                "}\n"
+            )
+            e4p_pwr.write_text(txt.rstrip() + "\n" + helper, encoding="utf-8")
+
+    # Harden staged esp-wifi-connect/wifi_station.cc (Monoleaf overlay already uses esp_netif_destroy_default_wifi
+    # and checked ApplyWifiProfile/Start; patch remaining abort checks and SetUserEnabled missing-netif path).
+    ws_cc = stage_dir / "components" / "esp-wifi-connect" / "wifi_station.cc"
+    if not ws_cc.exists():
+        raise RuntimeError(f"Expected file missing: {ws_cc}")
+    txt = ws_cc.read_text(encoding="utf-8")
+
+    def require_replace(src: str, old: str, new: str, label: str) -> str:
+        if new in src:
+            return src
+        if old not in src:
+            raise RuntimeError(f"wifi_station.cc patch anchor missing: {label}")
+        return src.replace(old, new, 1)
+
+    txt = require_replace(
+        txt,
+        "    if (instance_any_id_ != nullptr) {\n"
+        "        ESP_ERROR_CHECK(esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_));\n"
+        "        instance_any_id_ = nullptr;\n"
+        "    }\n"
+        "    if (instance_got_ip_ != nullptr) {\n"
+        "        ESP_ERROR_CHECK(esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip_));\n"
+        "        instance_got_ip_ = nullptr;\n"
+        "    }\n\n"
+        "    // Reset the WiFi stack\n"
+        "    const auto stopped=esp_wifi_stop();\n"
+        "    if (stopped!=ESP_ERR_WIFI_NOT_STARTED && stopped!=ESP_ERR_WIFI_NOT_INIT) ESP_ERROR_CHECK(stopped);\n"
+        "    const auto deinit=esp_wifi_deinit();\n"
+        "    if (deinit!=ESP_ERR_WIFI_NOT_INIT) ESP_ERROR_CHECK(deinit);",
+        "    if (instance_any_id_ != nullptr) {\n"
+        "        const esp_err_t err = esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_);\n"
+        "        if (err != ESP_OK) {\n"
+        "            ESP_LOGW(TAG, \"unregister WIFI_EVENT failed: %s\", esp_err_to_name(err));\n"
+        "        }\n"
+        "        instance_any_id_ = nullptr;\n"
+        "    }\n"
+        "    if (instance_got_ip_ != nullptr) {\n"
+        "        const esp_err_t err = esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip_);\n"
+        "        if (err != ESP_OK) {\n"
+        "            ESP_LOGW(TAG, \"unregister IP_EVENT failed: %s\", esp_err_to_name(err));\n"
+        "        }\n"
+        "        instance_got_ip_ = nullptr;\n"
+        "    }\n\n"
+        "    // Reset the WiFi stack safely without aborting on transient state errors\n"
+        "    const auto stopped = esp_wifi_stop();\n"
+        "    if (stopped != ESP_OK && stopped != ESP_ERR_WIFI_NOT_STARTED && stopped != ESP_ERR_WIFI_NOT_INIT) {\n"
+        "        ESP_LOGW(TAG, \"esp_wifi_stop failed: %s\", esp_err_to_name(stopped));\n"
+        "    }\n"
+        "    const auto deinit = esp_wifi_deinit();\n"
+        "    if (deinit != ESP_OK && deinit != ESP_ERR_WIFI_NOT_INIT) {\n"
+        "        ESP_LOGW(TAG, \"esp_wifi_deinit failed: %s\", esp_err_to_name(deinit));\n"
+        "    }",
+        "WifiStation::Stop",
+    )
+    txt = require_replace(
+        txt,
+        "    if (enabled) {\n"
+        "        if (station_netif_ != nullptr) return ResumeFromLp();\n"
+        "        wifi_mode_t mode = WIFI_MODE_NULL;\n"
+        "        if (esp_wifi_get_mode(&mode) == ESP_OK) return esp_wifi_start();\n"
+        "        return Start();\n"
+        "    }",
+        "    if (enabled) {\n"
+        "        if (station_netif_ != nullptr) return ResumeFromLp();\n"
+        "        return Start();\n"
+        "    }",
+        "WifiStation::SetUserEnabled",
+    )
+    ws_cc.write_text(txt, encoding="utf-8")
+
+    # Allow pure SoftAP startup in WifiRadio::StartAccessPoint without requiring WifiStation::IsUserEnabled()
+    wr_cc = stage_dir / "main" / "infra" / "network" / "wifi_radio.cc"
+    if wr_cc.exists():
+        wtxt = wr_cc.read_text(encoding="utf-8")
+        old_ap_chk = (
+            "    if (!ssid || !*ssid || std::strlen(ssid) > 32 || sleeping_ || station_setup_ ||\n"
+            "        !WifiStation::GetInstance().IsUserEnabled()) {"
+        )
+        new_ap_chk = "    if (!ssid || !*ssid || std::strlen(ssid) > 32 || sleeping_ || station_setup_) {"
+        if old_ap_chk in wtxt:
+            wr_cc.write_text(wtxt.replace(old_ap_chk, new_ap_chk, 1), encoding="utf-8")
+
+
+def patch_board_defaults(stage_dir: Path, sdkconfig_avocado: Path) -> None:
+    board_def = stage_dir / "main" / "boards" / "metalio-e-ink4-plus" / "sdkconfig.defaults"
+    if not board_def.exists() or not sdkconfig_avocado.exists():
+        return
+    base = board_def.read_text(encoding="utf-8")
+    extra = sdkconfig_avocado.read_text(encoding="utf-8")
+    if "# Avocado OS — Trimmed ESP-IDF" not in base:
+        board_def.write_text(base.rstrip() + "\n\n" + extra.lstrip(), encoding="utf-8")
+
+
+def main() -> int:
+    if not UP_CLOUDZAO.exists():
+        print("ERROR: upstream/cloudzao missing. Run Stage 0 setup first.", file=sys.stderr)
+        return 1
+
+    # Preserve build-fw/stage/build and managed_components if present for fast incremental rebuilds!
+    preserve = ["build", "managed_components", "dependencies.lock", ".stage_hashes.json"]
+    tmp_keep = ROOT / "build-fw" / ".keep_tmp"
+    if tmp_keep.exists():
+        shutil.rmtree(tmp_keep)
+    if STAGE_DIR.exists():
+        tmp_keep.mkdir(parents=True, exist_ok=True)
+        for name in preserve:
+            p = STAGE_DIR / name
+            if p.exists():
+                shutil.move(str(p), str(tmp_keep / name))
+        shutil.rmtree(STAGE_DIR)
+    STAGE_DIR.mkdir(parents=True)
+
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").exists() else "0.7.0"
+
+    print("1/6 Staging pinned CloudZao v2.0.93 Metalio E-Ink 4 Plus HAL...")
+    copy_tree(UP_CLOUDZAO, STAGE_DIR)
+    # Override upstream CloudZao PROJECT_VER ("2.0.93") with Avocado OS VERSION so esp_app_get_description()->version matches
+    top_cmake = STAGE_DIR / "CMakeLists.txt"
+    if top_cmake.exists():
+        cmake_txt = top_cmake.read_text(encoding="utf-8")
+        if 'set(PROJECT_VER "2.0.93")' in cmake_txt:
+            top_cmake.write_text(
+                cmake_txt.replace('set(PROJECT_VER "2.0.93")', f'set(PROJECT_VER "{version}")', 1),
+                encoding="utf-8",
+            )
+
+    print("2/6 Applying Monoleaf 470-global reading-first base...")
+    copy_tree(UP_MONOLEAF, STAGE_DIR)
+
+    print("3/6 Staging HarfBuzz 10.2.0 shaper component (Bangla & Arabic)...")
+    if (UP_HARFBUZZ / "src").exists():
+        copy_tree(UP_HARFBUZZ / "src", STAGE_DIR / "components" / "harfbuzz" / "src")
+
+    print("4/6 Copying portable avocado/ modules & compressed icon + web assets...")
+    copy_tree(AVOCADO_SRC, STAGE_DIR / "main" / "avocado")
+    icon_dst = STAGE_DIR / "main" / "assets" / "icons"
+    icon_dst.mkdir(parents=True, exist_ok=True)
+    (icon_dst / "avocado_icons.ttf.gz").write_bytes(
+        gzip.compress((ROOT / "assets" / "icons" / "avocado_icons.ttf").read_bytes(), compresslevel=9)
+    )
+    # Gzip WebDrop HTML/CSS/JS asset for ESP32-S31 flash savings (~24 KB -> ~6 KB)
+    web_dst = STAGE_DIR / "main" / "assets" / "web"
+    web_dst.mkdir(parents=True, exist_ok=True)
+    wd_assets = (AVOCADO_SRC / "engine" / "transfer" / "web_drop_assets.h").read_text(encoding="utf-8")
+    wd_tag = 'kDropHtml = R"HTML('
+    wd_i = wd_assets.find(wd_tag)
+    if wd_i != -1:
+        wd_s = wd_i + len(wd_tag)
+        wd_e = wd_assets.find(')HTML";', wd_s)
+        if wd_e != -1:
+            (web_dst / "web_drop.html.gz").write_bytes(
+                gzip.compress(wd_assets[wd_s:wd_e].encode("utf-8"), compresslevel=9)
+            )
+    # Drop unused FreeType SVG + PostScript/CFF modules (keeps TTF/OTF-SFNT/autofit/smooth/raster1; saves ~48 KB ft_adobe_glyph_list)
+    ft_mods = STAGE_DIR / "main" / "ui" / "common" / "drawing" / "font" / "freetype_modules.h"
+    if ft_mods.exists():
+        ft_txt = ft_mods.read_text(encoding="utf-8")
+        for line in (
+            "FT_USE_MODULE(FT_Renderer_Class, ft_svg_renderer_class)\n",
+            "FT_USE_MODULE(FT_Driver_ClassRec, cff_driver_class)\n",
+            "FT_USE_MODULE(FT_Module_Class, psaux_module_class)\n",
+            "FT_USE_MODULE(FT_Module_Class, psnames_module_class)\n",
+            "FT_USE_MODULE(FT_Module_Class, pshinter_module_class)\n",
+        ):
+            ft_txt = ft_txt.replace(line, "")
+        ft_mods.write_text(ft_txt, encoding="utf-8")
+    # Cut screen-change coalesce delay from 15 ms -> 3 ms for snappier taps
+    epd_ref = STAGE_DIR / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "epd_refresh.cc"
+    if epd_ref.exists():
+        er_txt = epd_ref.read_text(encoding="utf-8")
+        er_old = "const int64_t remaining_us = 15000 - (esp_timer_get_time() - pending_at);"
+        er_new = "const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);"
+        if er_old in er_txt:
+            epd_ref.write_text(er_txt.replace(er_old, er_new, 1), encoding="utf-8")
+    # Skip embedded FT6336U V04 touch updater blob (~46 KB) unless AVOCADO_TOUCH_FW_UPGRADE=1
+    import os
+    if os.environ.get("AVOCADO_TOUCH_FW_UPGRADE") != "1":
+        board_cfg = STAGE_DIR / "main" / "boards" / "metalio-e-ink4-plus" / "config.h"
+        if board_cfg.exists():
+            bc_txt = board_cfg.read_text(encoding="utf-8")
+            bc_old = "#define BOARD_TOUCH_UPGRADE_ON_BOOT 1"
+            if bc_old in bc_txt:
+                board_cfg.write_text(bc_txt.replace(bc_old, "#define BOARD_TOUCH_UPGRADE_ON_BOOT 0", 1), encoding="utf-8")
+    # Allow -fno-exceptions on EspHal sources that include simple_uart.hpp (preserves catch blocks under -fexceptions)
+    su_hpp = STAGE_DIR / "main" / "boards" / "common" / "audio" / "bluetooth" / "simple_uart.hpp"
+    if su_hpp.exists():
+        su_txt = su_hpp.read_text(encoding="utf-8")
+        old_try = "            if (length > 0) {\n                try {"
+        new_try = "            if (length > 0) {\n#ifdef __cpp_exceptions\n                try {\n#else\n                {\n#endif"
+        old_catch = (
+            "                } catch (const std::bad_alloc&) {\n"
+            "                    ++allocation_failures;\n"
+            "                    if (allocation_failures == 1 || allocation_failures % 64 == 0) {\n"
+            "                        ESP_LOGE(\"SimpleUart\", \"operation=receive result=no_memory bytes=%d discarded=%lu\", length,\n"
+            "                                 static_cast<unsigned long>(allocation_failures));\n"
+            "                    }\n"
+            "                } catch (...) {\n"
+            "                    ++callback_failures;\n"
+            "                    if (callback_failures == 1 || callback_failures % 64 == 0) {\n"
+            "                        ESP_LOGE(\"SimpleUart\", \"operation=receive result=callback_exception bytes=%d discarded=%lu\",\n"
+            "                                 length, static_cast<unsigned long>(callback_failures));\n"
+            "                    }\n"
+            "                }"
+        )
+        new_catch = "#ifdef __cpp_exceptions\n" + old_catch + "\n#else\n                }\n#endif"
+        if old_try in su_txt and old_catch in su_txt:
+            su_hpp.write_text(su_txt.replace(old_try, new_try, 1).replace(old_catch, new_catch, 1), encoding="utf-8")
+    (STAGE_DIR / "version.txt").write_text(version + "\n", encoding="utf-8")
+
+    print("5/6 Applying firmware/overlay/ (EspHal + app_main + HarfBuzz CMake) & sdkconfig.avocado...")
+    copy_tree(FW_OVERLAY, STAGE_DIR)
+    sdk_av = ROOT / "firmware" / "sdkconfig.avocado"
+    shutil.copy2(sdk_av, STAGE_DIR / "sdkconfig.defaults.avocado")
+
+    print("6/6 Wiring Avocado OS into staged CMakeLists.txt & board defaults...")
+    patch_main_cmake(STAGE_DIR)
+    patch_board_defaults(STAGE_DIR, sdk_av)
+    patch_idf61_compat(STAGE_DIR)
+
+    # Fix FT6336U touch_input.c race: wake lv_epdiy_tick AFTER publish_ui() pushes the edge into s_events
+    ti_c = STAGE_DIR / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.c"
+    if ti_c.exists():
+        ti_txt = ti_c.read_text(encoding="utf-8")
+        ti_old = "    portEXIT_CRITICAL(&s_mux);\n    if (overflow && s_sample_cb != NULL) {"
+        ti_new = (
+            "    portEXIT_CRITICAL(&s_mux);\n"
+            "    { extern void LvAdapterEpdiy_WakeTickC(void); LvAdapterEpdiy_WakeTickC(); }\n"
+            "    if (overflow && s_sample_cb != NULL) {"
+        )
+        if ti_old in ti_txt:
+            ti_c.write_text(ti_txt.replace(ti_old, ti_new, 1), encoding="utf-8")
+
+    # Sync mtimes for any staged file whose bytes changed vs the preserved build (prevents stale .obj when reverting patches).
+    new_hashes = {}
+    for p in STAGE_DIR.rglob("*"):
+        if p.is_file():
+            rel = p.relative_to(STAGE_DIR).as_posix()
+            new_hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+    if tmp_keep.exists():
+        prev_file = tmp_keep / ".stage_hashes.json"
+        if prev_file.exists():
+            prev_hashes = json.loads(prev_file.read_text(encoding="utf-8"))
+            for rel, digest in new_hashes.items():
+                if prev_hashes.get(rel) != digest:
+                    os.utime(STAGE_DIR / rel, None)
+        else:
+            # First run after hash tracking: drop cached main objects so no pre-hash header mismatch survives.
+            for main_objs in (tmp_keep / "build").glob("*/esp-idf/main"):
+                if main_objs.exists():
+                    shutil.rmtree(main_objs)
+        for name in preserve:
+            p = tmp_keep / name
+            if p.exists() and name != ".stage_hashes.json":
+                shutil.move(str(p), str(STAGE_DIR / name))
+        shutil.rmtree(tmp_keep)
+
+    if (STAGE_DIR / "build").exists() or not os.environ.get("AVOCADO_STAGE_DIR"):
+        (STAGE_DIR / ".stage_hashes.json").write_text(json.dumps(new_hashes), encoding="utf-8")
+
+    print(f"Done! Staged ESP-IDF v6.1 Avocado OS v{version} tree at: {STAGE_DIR}")
+    print("Next: ./firmware/tools/build_firmware.sh")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

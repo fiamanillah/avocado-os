@@ -1,0 +1,82 @@
+#pragma once
+
+// Lucide icon codepoints (MIT/ISC, from assets/icons/lucide.ttf)
+namespace avocado::icons {
+
+inline constexpr const char* ICON_BOOK_OPEN = "\xee\x81\x9f";  // U+E05F book-open
+inline constexpr const char* ICON_LIBRARY = "\xee\x84\x80";  // U+E100 library
+inline constexpr const char* ICON_HOME = "\xee\x83\xb5";  // U+E0F5 home
+inline constexpr const char* ICON_SETTINGS = "\xee\x85\x94";  // U+E154 settings
+inline constexpr const char* ICON_HEADPHONES = "\xee\x83\xb1";  // U+E0F1 headphones
+inline constexpr const char* ICON_WIFI = "\xee\x86\xae";  // U+E1AE wifi
+inline constexpr const char* ICON_WIFI_OFF = "\xee\x86\xaf";  // U+E1AF wifi-off
+inline constexpr const char* ICON_BLUETOOTH = "\xee\x81\x9c";  // U+E05C bluetooth
+inline constexpr const char* ICON_SUN = "\xee\x85\xb8";  // U+E178 sun
+inline constexpr const char* ICON_MOON = "\xee\x84\x9e";  // U+E11E moon
+inline constexpr const char* ICON_BATTERY = "\xee\x81\x93";  // U+E053 battery
+inline constexpr const char* ICON_BATTERY_CHARGING = "\xee\x81\x94";  // U+E054 battery-charging
+inline constexpr const char* ICON_REFRESH = "\xee\x85\x85";  // U+E145 refresh-cw
+inline constexpr const char* ICON_FOLDER = "\xee\x83\x97";  // U+E0D7 folder
+inline constexpr const char* ICON_FILE_TEXT = "\xee\x83\x8c";  // U+E0CC file-text
+inline constexpr const char* ICON_TYPE = "\xee\x86\x98";  // U+E198 type
+inline constexpr const char* ICON_SLIDERS = "\xee\x8a\x9a";  // U+E29A sliders-horizontal
+inline constexpr const char* ICON_KEYBOARD = "\xee\x8a\x84";  // U+E284 keyboard
+inline constexpr const char* ICON_CLOUD = "\xee\x82\x88";  // U+E088 cloud
+inline constexpr const char* ICON_HARD_DRIVE = "\xee\x83\xad";  // U+E0ED hard-drive
+inline constexpr const char* ICON_CLOCK = "\xee\x82\x87";  // U+E087 clock
+inline constexpr const char* ICON_INFO = "\xee\x83\xb9";  // U+E0F9 info
+inline constexpr const char* ICON_POWER = "\xee\x85\x80";  // U+E140 power
+inline constexpr const char* ICON_CHEVRON_RIGHT = "\xee\x81\xaf";  // U+E06F chevron-right
+inline constexpr const char* ICON_CHEVRON_LEFT = "\xee\x81\xae";  // U+E06E chevron-left
+inline constexpr const char* ICON_ARROW_LEFT = "\xee\x81\x88";  // U+E048 arrow-left
+inline constexpr const char* ICON_BOOKMARK = "\xee\x81\xa0";  // U+E060 bookmark
+inline constexpr const char* ICON_SEARCH = "\xee\x85\x91";  // U+E151 search
+inline constexpr const char* ICON_RADIO = "\xee\x85\x82";  // U+E142 radio
+inline constexpr const char* ICON_VOLUME = "\xee\x86\xab";  // U+E1AB volume-2
+inline constexpr const char* ICON_UPLOAD = "\xee\x86\x9e";  // U+E19E upload
+inline constexpr const char* ICON_DOWNLOAD = "\xee\x82\xb2";  // U+E0B2 download
+inline constexpr const char* ICON_CHECK = "\xee\x81\xac";  // U+E06C check
+inline constexpr const char* ICON_CLOSE = "\xee\x86\xb2";  // U+E1B2 x
+inline constexpr const char* ICON_PLAY = "\xee\x84\xbc";  // U+E13C play
+inline constexpr const char* ICON_PAUSE = "\xee\x84\xae";  // U+E12E pause
+inline constexpr const char* ICON_SKIP_BACK = "\xee\x85\x9f";  // U+E15F skip-back
+inline constexpr const char* ICON_SKIP_FWD = "\xee\x85\xa0";  // U+E160 skip-forward
+inline constexpr const char* ICON_REWIND = "\xee\x85\x88";  // U+E148 rotate-ccw
+inline constexpr const char* ICON_FORWARD = "\xee\x85\x89";  // U+E149 rotate-cw
+inline constexpr const char* ICON_TIMER = "\xee\x87\xa0";  // U+E1E0 timer
+inline constexpr const char* ICON_BOOK_A = "\xee\x95\x84";  // U+E544 book-a
+inline constexpr const char* ICON_GRID = "\xee\x83\xbf";  // U+E0FF layout-grid
+inline constexpr const char* ICON_LIST = "\xee\x84\x86";  // U+E106 list
+inline constexpr const char* ICON_SORT = "\xee\x8d\xbd";  // U+E37D arrow-up-down
+inline constexpr const char* ICON_FILTER = "\xee\x83\x9c";  // U+E0DC filter
+inline constexpr const char* ICON_BOOK = "\xee\x81\x9e";  // U+E05E book
+inline constexpr const char* ICON_USER = "\xee\x86\x9f";  // U+E19F user
+inline constexpr const char* ICON_CIRCLE_CHECK = "\xee\x88\xa6";  // U+E226 circle-check
+inline constexpr const char* ICON_FOLDER_OPEN = "\xee\x89\x87";  // U+E247 folder-open
+inline constexpr const char* ICON_EYE = "\xee\x82\xba";  // U+E0BA eye
+inline constexpr const char* ICON_EYE_OFF = "\xee\x82\xbb";  // U+E0BB eye-off
+inline constexpr const char* ICON_LOCK = "\xee\x84\x8b";  // U+E10B lock
+inline constexpr const char* ICON_HIGHLIGHTER = "\xee\x83\xb4";  // U+E0F4 highlighter
+inline constexpr const char* ICON_POINTER = "\xee\x87\xa8";  // U+E1E8 pointer
+inline constexpr const char* ICON_SHARE = "\xee\x85\x96";  // U+E156 share-2
+inline constexpr const char* ICON_MINUS = "\xee\x84\x9c";  // U+E11C minus
+inline constexpr const char* ICON_PLUS = "\xee\x84\xbd";  // U+E13D plus
+inline constexpr const char* ICON_FLAME = "\xee\x83\x92";  // U+E0D2 flame
+inline constexpr const char* ICON_HOURGLASS = "\xee\x8a\x96";  // U+E296 hourglass
+inline constexpr const char* ICON_SYNC_ARROWS = "\xee\x89\x8a";  // U+E24A arrow-left-right
+inline constexpr const char* ICON_TRASH = "\xee\x86\x8e";  // U+E18E trash-2
+inline constexpr const char* ICON_AUDIO_LINES = "\xee\x95\x9a";  // U+E55A audio-lines
+inline constexpr const char* ICON_ALIGN_LEFT = "\xee\x86\x85";  // U+E185 align-left
+inline constexpr const char* ICON_ALIGN_CENTER = "\xee\x86\x82";  // U+E182 align-center
+inline constexpr const char* ICON_ALIGN_RIGHT = "\xee\x86\x83";  // U+E183 align-right
+inline constexpr const char* ICON_ALIGN_JUSTIFY = "\xee\x86\x84";  // U+E184 align-justify
+inline constexpr const char* ICON_INDENT = "\xee\x84\x88";  // U+E108 indent-increase
+inline constexpr const char* ICON_PILCROW = "\xee\x8e\xa3";  // U+E3A3 pilcrow
+inline constexpr const char* ICON_SHIFT = "\xee\x87\xa4";  // U+E1E4 arrow-big-up
+inline constexpr const char* ICON_CAPS = "\xee\x90\xa0";  // U+E420 arrow-big-up-dash
+inline constexpr const char* ICON_BACKSPACE = "\xee\x82\xae";  // U+E0AE delete
+inline constexpr const char* ICON_CLEAR_CIRCLE = "\xee\x82\x84";  // U+E084 circle-x
+inline constexpr const char* ICON_LEAF = "\xee\x8b\x9e";  // U+E2DE leaf (Light Mode)
+inline constexpr const char* ICON_ZAP = "\xee\x86\xb4";  // U+E1B4 zap (Full Mode)
+
+}  // namespace avocado::icons

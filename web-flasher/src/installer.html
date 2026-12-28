@@ -1,0 +1,1300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Avocado OS Installer</title>
+<style>
+  :root {
+    --bg: #f6f7f4;
+    --card: #ffffff;
+    --ink: #182019;
+    --muted: #5a665c;
+    --line: #dfe5de;
+    --accent: #2f6b3c;
+    --accent-hover: #245630;
+    --accent-soft: #eaf3ec;
+    --warn-bg: #fff8eb;
+    --warn-ink: #7a4b00;
+    --warn-line: #f0d7a7;
+    --err-bg: #fdf1f1;
+    --err-ink: #8f1d1d;
+    --radius: 14px;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  main {
+    max-width: 580px;
+    margin: 0 auto;
+    padding: 28px 18px 56px;
+  }
+
+  /* Compact Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .logo {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 20px;
+    flex-shrink: 0;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+
+  .subtitle {
+    margin: 1px 0 0;
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .pill .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #b5bfb6;
+  }
+
+  .pill.connected {
+    border-color: #b7d8be;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .pill.connected .dot {
+    background: var(--accent);
+  }
+
+  /* Notice banner (only shown if unsupported browser or missing build) */
+  .notice {
+    padding: 12px 14px;
+    border-radius: 12px;
+    font-size: 0.88rem;
+    margin-bottom: 16px;
+    border: 1px solid var(--warn-line);
+    background: var(--warn-bg);
+    color: var(--warn-ink);
+  }
+
+  /* Step cards */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    margin-bottom: 14px;
+  }
+
+  .step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .step-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 650;
+  }
+
+  .step-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+    font-size: 0.8rem;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .step-num.done {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  .done-tag {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+
+  .hint {
+    margin: 0 0 14px;
+    font-size: 0.88rem;
+    color: var(--muted);
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Buttons */
+  button {
+    font: inherit;
+    font-size: 0.92rem;
+    font-weight: 600;
+    border-radius: 10px;
+    padding: 10px 18px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  }
+
+  button.primary {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  button.secondary {
+    background: var(--card);
+    color: var(--ink);
+    border-color: var(--line);
+  }
+
+  button.secondary:hover:not(:disabled) {
+    background: #f2f5f2;
+  }
+
+  button.danger {
+    background: #b42318;
+    color: #fff;
+  }
+
+  button.danger:hover:not(:disabled) {
+    background: #912018;
+  }
+
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Choice cards for Full Install vs Update */
+  .choices {
+    display: grid;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .choice {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    padding: 13px 14px;
+    border: 1.5px solid var(--line);
+    border-radius: 12px;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .choice:has(input:checked) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .choice:has(input:disabled) {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .choice input {
+    margin-top: 3px;
+    accent-color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .choice strong {
+    display: block;
+    font-size: 0.93rem;
+  }
+
+  .choice span {
+    display: block;
+    font-size: 0.83rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Safety checkbox */
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    font-size: 0.86rem;
+    color: var(--muted);
+    margin-bottom: 14px;
+    cursor: pointer;
+  }
+
+  .check input {
+    margin-top: 3px;
+    accent-color: var(--accent);
+  }
+
+  /* Progress */
+  .prog-wrap {
+    margin-top: 14px;
+  }
+
+  .prog-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+
+  progress {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    appearance: none;
+    border: none;
+    background: #e6ece6;
+  }
+
+  progress::-webkit-progress-bar {
+    background: #e6ece6;
+    border-radius: 999px;
+  }
+
+  progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: 999px;
+  }
+
+  .status {
+    margin: 10px 0 0;
+    font-size: 0.85rem;
+    color: var(--muted);
+    min-height: 1.25em;
+  }
+
+  .status.ok { color: var(--accent); font-weight: 600; }
+  .status.err { color: var(--err-ink); font-weight: 600; }
+
+  /* Collapsible secondary tools */
+  details.extra {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin-top: 12px;
+    overflow: hidden;
+  }
+
+  details.extra summary {
+    padding: 13px 16px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  details.extra summary::-webkit-details-marker { display: none; }
+
+  details.extra summary::after {
+    content: "▸";
+    font-size: 0.85rem;
+    transition: transform 0.15s ease;
+  }
+
+  details.extra[open] summary::after {
+    transform: rotate(90deg);
+  }
+
+  .extra-body {
+    padding: 0 16px 16px;
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+  }
+
+  .sub-section {
+    margin-bottom: 14px;
+  }
+
+  .sub-section:last-child {
+    margin-bottom: 0;
+  }
+
+  .sub-label {
+    display: block;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 6px;
+  }
+
+  select {
+    font: inherit;
+    font-size: 0.86rem;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+  }
+
+  pre.log {
+    margin: 10px 0 0;
+    padding: 12px;
+    border-radius: 10px;
+    background: #141a15;
+    color: #d6e4d8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Native accessible confirmation dialog */
+  dialog {
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 22px;
+    max-width: 420px;
+    width: calc(100% - 32px);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18);
+    color: var(--ink);
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    background: rgba(16, 24, 18, 0.45);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  dialog h1 {
+    font-size: 1.08rem;
+    margin: 0 0 8px;
+  }
+
+  dialog p {
+    margin: 0 0 18px;
+    font-size: 0.9rem;
+    color: var(--muted);
+    white-space: pre-line;
+  }
+
+  dialog form {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">A</div>
+      <div>
+        <h1>Avocado OS Installer</h1>
+        <p class="subtitle" id="buildInfo">Metalio E-Ink 4 Plus · Checking local build…</p>
+      </div>
+    </div>
+    <div class="pill" id="connPill">
+      <span class="dot"></span>
+      <span id="connText">Not connected</span>
+    </div>
+  </header>
+
+  <div class="notice" id="browserWarn" hidden>
+    Open this page in <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong> on desktop to connect over USB.
+  </div>
+
+  <div class="notice" id="missingBuildWarn" hidden>
+    No built firmware found yet. Run <code>make firmware</code> in your terminal (or pick a firmware file under <strong>Advanced</strong> below).
+  </div>
+
+  <!-- Step 1: Connect -->
+  <section class="card">
+    <div class="step-head">
+      <h2 class="step-title">
+        <span class="step-num" id="num1">1</span>
+        Connect your e-reader
+      </h2>
+      <span class="done-tag" id="tag1" hidden>Ready ✓</span>
+    </div>
+    <p class="hint">
+      Plug in USB-C, hold <strong>BOOT</strong>, tap <strong>Power</strong>, then release <strong>BOOT</strong>.
+    </p>
+    <div class="row">
+      <button type="button" class="primary" id="btnConnect">Connect Metalio E-Ink</button>
+      <button type="button" class="secondary" id="btnDisconnect" hidden>Disconnect</button>
+    </div>
+    <p class="status" id="connectStatus"></p>
+  </section>
+
+  <!-- Step 2: Backup -->
+  <section class="card">
+    <div class="step-head">
+      <h2 class="step-title">
+        <span class="step-num" id="num2">2</span>
+        Save a backup
+      </h2>
+      <span class="done-tag" id="tag2" hidden>Verified ✓</span>
+    </div>
+    <p class="hint">
+      Saves a verified copy of your current e-reader firmware to your computer so you can always restore it later.
+    </p>
+    <div class="row">
+      <button type="button" class="secondary" id="btnBackup" disabled>Save Backup</button>
+    </div>
+    <div class="prog-wrap" id="backupProgWrap" hidden>
+      <div class="prog-meta">
+        <span id="backupProgLabel">Saving backup…</span>
+        <span id="backupProgPct">0%</span>
+      </div>
+      <progress id="backupProg" value="0" max="100"></progress>
+    </div>
+    <p class="status" id="backupStatus"></p>
+  </section>
+
+  <!-- Step 3: Install or Update -->
+  <section class="card">
+    <div class="step-head">
+      <h2 class="step-title">
+        <span class="step-num" id="num3">3</span>
+        Install Avocado OS
+      </h2>
+      <span class="done-tag" id="tag3" hidden>Installed ✓</span>
+    </div>
+
+    <div class="choices">
+      <label class="choice">
+        <input type="radio" name="installMode" value="full" checked>
+        <div>
+          <strong>Full Install (First Time)</strong>
+          <span>Installs Avocado OS over stock firmware. Keeps your screen calibration, Wi-Fi, and microSD card safe.</span>
+        </div>
+      </label>
+
+      <label class="choice">
+        <input type="radio" name="installMode" value="update">
+        <div>
+          <strong>Update Avocado OS</strong>
+          <span>Fast update for devices already running Avocado OS. Keeps all your settings and books.</span>
+        </div>
+      </label>
+    </div>
+
+    <label class="check">
+      <input type="checkbox" id="chkBackupOk">
+      <span>I have a backup saved (or I'm updating an existing Avocado OS install).</span>
+    </label>
+
+    <div class="row">
+      <button type="button" class="primary" id="btnFlash" disabled>Install Avocado OS</button>
+    </div>
+
+    <div class="prog-wrap" id="flashProgWrap" hidden>
+      <div class="prog-meta">
+        <span id="flashProgLabel">Installing…</span>
+        <span id="flashProgPct">0%</span>
+      </div>
+      <progress id="flashProg" value="0" max="100"></progress>
+    </div>
+    <p class="status" id="flashStatus"></p>
+  </section>
+
+  <!-- Collapsible: Restore from Backup -->
+  <details class="extra">
+    <summary>Restore from a saved backup</summary>
+    <div class="extra-body">
+      <p class="hint" style="margin-bottom:10px;">
+        Choose a <code>metalio-eink4plus-backup-*.bin</code> file saved in Step 2 to return your e-reader to its exact previous state.
+      </p>
+      <div class="row">
+        <input type="file" id="restoreInput" accept=".bin" hidden>
+        <button type="button" class="secondary" id="btnPickRestore">Choose Backup File</button>
+        <button type="button" class="danger" id="btnRestore" disabled>Restore Backup</button>
+      </div>
+      <p class="status" id="restoreStatus"></p>
+    </div>
+  </details>
+
+  <!-- Collapsible: Advanced (hidden by default to keep main UI clutter-free) -->
+  <details class="extra">
+    <summary>Advanced (other firmware file, speed &amp; logs)</summary>
+    <div class="extra-body">
+      <div class="sub-section">
+        <span class="sub-label">Use a different firmware file (optional)</span>
+        <div class="row">
+          <input type="file" id="manualFileInput" accept=".bin,.fontpack" multiple hidden>
+          <button type="button" class="secondary" id="btnPickManual">Choose Firmware File(s)</button>
+          <button type="button" class="secondary" id="btnReloadLocal">Reload Local Build</button>
+        </div>
+        <p class="status" id="manualFileStatus"></p>
+      </div>
+
+      <div class="sub-section">
+        <label class="sub-label" for="baudSelect">USB Transfer Speed</label>
+        <select id="baudSelect">
+          <option value="921600" selected>Fast (921600 — recommended)</option>
+          <option value="460800">Standard (460800 — for longer USB cables)</option>
+          <option value="115200">Safe / Slow (115200)</option>
+        </select>
+      </div>
+
+      <div class="sub-section">
+        <span class="sub-label">Device Boot Log (after restart)</span>
+        <div class="row">
+          <button type="button" class="secondary" id="btnSerialMon">Open Serial Monitor</button>
+          <button type="button" class="secondary" id="btnSerialStop" hidden>Stop Monitor</button>
+          <button type="button" class="secondary" id="btnSaveLog">Save Log</button>
+        </div>
+        <pre class="log" id="console"><code></code></pre>
+      </div>
+    </div>
+  </details>
+</main>
+
+<dialog id="confirmDialog" aria-labelledby="dlgTitle">
+  <h1 id="dlgTitle">Confirm</h1>
+  <p id="dlgBody"></p>
+  <form method="dialog">
+    <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
+    <button type="submit" value="ok" class="primary" id="dlgOkBtn">Continue</button>
+  </form>
+</dialog>
+
+<script>
+/*ESPTOOL_BUNDLE*/
+</script>
+<script>
+"use strict";
+
+const { ESPLoader, Transport } = window.esptoolJs;
+
+const EXPECTED_CHIP = "ESP32-S31";
+const FLASH_BYTES = 16 * 1024 * 1024;
+const BACKUP_CHUNK = 512 * 1024;
+const ADDR = {
+  full: 0x0,
+  bootloader: 0x2000,
+  parttable: 0x8000,
+  ota: 0xd000,
+  app: 0x80000,
+  resources: 0xa80000,
+  fonts: 0xae4000,
+};
+
+const $ = (sel) => document.querySelector(sel);
+
+const state = {
+  port: null,
+  transport: null,
+  loader: null,
+  chipName: null,
+  busy: false,
+  backupDone: false,
+  flashDone: false,
+  versionLabel: "",
+  files: { full: null, bootloader: null, parttable: null, app: null, ota: null, resources: null, fonts: null },
+  restoreFile: null,
+  serialMonPort: null,
+  serialMonReader: null,
+  serialMonStop: false,
+};
+
+/* ---------- Pure JS MD5 (bit-for-bit verification against ESP32-S31 hardware MD5) ---------- */
+function computeMd5(bytes) {
+  const K = new Uint32Array(64);
+  const S = [
+    7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+    5, 9,14,20, 5, 9,14,20, 5, 9,14,20, 5, 9,14,20,
+    4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+    6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21,
+  ];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+  const n = bytes.length;
+  const total = (((n + 8) >>> 6) << 6) + 64;
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const M = new Uint32Array(16);
+  const fullBlocks = (n >>> 6) << 6;
+  const dvMain = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  function roundBlock(dv, off) {
+    for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+      F = (F + A + K[i] + M[g]) >>> 0;
+      A = D; D = C; C = B;
+      B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0;
+    b0 = (b0 + B) >>> 0;
+    c0 = (c0 + C) >>> 0;
+    d0 = (d0 + D) >>> 0;
+  }
+
+  for (let off = 0; off < fullBlocks; off += 64) roundBlock(dvMain, off);
+  const remLen = total - fullBlocks;
+  const tail = new Uint8Array(remLen);
+  tail.set(bytes.subarray(fullBlocks));
+  tail[n - fullBlocks] = 0x80;
+  const dvTail = new DataView(tail.buffer);
+  dvTail.setUint32(remLen - 8, (n * 8) >>> 0, true);
+  dvTail.setUint32(remLen - 4, Math.floor(n / 536870912), true);
+  for (let off = 0; off < remLen; off += 64) roundBlock(dvTail, off);
+
+  return [a0, b0, c0, d0]
+    .map(v => [0, 8, 16, 24].map(s => ((v >>> s) & 255).toString(16).padStart(2, "0")).join(""))
+    .join("");
+}
+
+async function computeSha256Hex(bytes) {
+  if (window.crypto && crypto.subtle) {
+    const dig = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(dig)).map(b => b.toString(16).padStart(2, "0")).join("");
+  }
+  return "(MD5 verified)";
+}
+
+function timestampTag() {
+  const d = new Date();
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function logLine(msg) {
+  const el = $("#console code");
+  const ts = new Date().toLocaleTimeString([], { hour12: false });
+  el.textContent += `[${ts}] ${msg}\n`;
+  $("#console").scrollTop = $("#console").scrollHeight;
+}
+
+function logRaw(chunk) {
+  const el = $("#console code");
+  el.textContent += chunk;
+  $("#console").scrollTop = $("#console").scrollHeight;
+}
+
+function setStatus(id, text, cls = "") {
+  const el = $(id);
+  el.textContent = text;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 1500);
+}
+
+function askConfirm(title, body, okLabel = "Continue") {
+  return new Promise((resolve) => {
+    const dlg = $("#confirmDialog");
+    $("#dlgTitle").textContent = title;
+    $("#dlgBody").textContent = body;
+    $("#dlgOkBtn").textContent = okLabel;
+    dlg.returnValue = "";
+    const onClose = () => {
+      dlg.removeEventListener("close", onClose);
+      const ok = dlg.returnValue === "ok";
+      dlg.returnValue = "";
+      resolve(ok);
+    };
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+  });
+}
+
+/* ---------- Automatic Firmware Classification (invisible to user) ---------- */
+function classifyBinary(name, data) {
+  const n = name.toLowerCase();
+  if (n === "bootloader.bin" && data.length >= 4096 && data.length <= 0x6000 && data[0] === 0xE9) {
+    return { role: "bootloader", address: ADDR.bootloader };
+  }
+  if (n === "partition-table.bin" && data.length >= 32 && data.length <= 0x1000 && data[0] === 0xAA && data[1] === 0x50) {
+    return { role: "parttable", address: ADDR.parttable };
+  }
+  if (n === "ota_data_initial.bin" || (n.includes("ota_data") && data.length === 8192)) {
+    return { role: "ota", address: ADDR.ota };
+  }
+  if (n === "resources.bin" && data.length > 0 && data.length <= 400 * 1024) {
+    return { role: "resources", address: ADDR.resources };
+  }
+  if ((n === "font.fontpack" || n.includes("fonts")) && data.length > 0 && data.length <= 5 * 1024 * 1024) {
+    return { role: "fonts", address: ADDR.fonts };
+  }
+  if (data[0] !== 0xE9 && data.length > 0x80000 && data[0x2000] === 0xE9 &&
+      (n.includes("full") || n.includes("backup") || data[0x8000] === 0xAA)) {
+    return { role: "full", address: ADDR.full };
+  }
+  if (data.length >= 4096 && data.length <= 5 * 1024 * 1024 && data[0] === 0xE9) {
+    return { role: "app", address: ADDR.app };
+  }
+  return null;
+}
+
+function hasSafeFullSegments() {
+  return !!(state.files.bootloader && state.files.parttable && state.files.ota && state.files.app);
+}
+
+function buildFlashPlan() {
+  const mode = (document.querySelector("input[name=installMode]:checked") || {}).value || "full";
+  if (mode === "update") {
+    if (!state.files.app) return { error: "Update image is not loaded yet." };
+    const parts = [];
+    if (state.files.ota) parts.push({ ...state.files.ota, address: ADDR.ota });
+    parts.push({ ...state.files.app, address: ADDR.app });
+    if (state.files.resources) parts.push({ ...state.files.resources, address: ADDR.resources });
+    if (state.files.fonts) parts.push({ ...state.files.fonts, address: ADDR.fonts });
+    return { mode, parts };
+  }
+  if (hasSafeFullSegments()) {
+    const parts = [
+      { ...state.files.bootloader, address: ADDR.bootloader },
+      { ...state.files.parttable, address: ADDR.parttable },
+      { ...state.files.ota, address: ADDR.ota },
+      { ...state.files.app, address: ADDR.app },
+    ];
+    if (state.files.resources) parts.push({ ...state.files.resources, address: ADDR.resources });
+    if (state.files.fonts) parts.push({ ...state.files.fonts, address: ADDR.fonts });
+    return { mode: "full", parts, preservesNvs: true };
+  }
+  if (state.files.full) {
+    return { mode: "full", parts: [{ ...state.files.full, address: ADDR.full }], preservesNvs: false };
+  }
+  return { error: "No firmware loaded yet." };
+}
+
+function updateUI() {
+  const hasSerial = ("serial" in navigator);
+  const connected = !!state.loader;
+
+  $("#browserWarn").hidden = hasSerial;
+  $("#connPill").classList.toggle("connected", connected);
+  $("#connText").textContent = connected ? "Connected" : "Not connected";
+
+  $("#num1").classList.toggle("done", connected);
+  $("#tag1").hidden = !connected;
+  $("#num2").classList.toggle("done", state.backupDone);
+  $("#tag2").hidden = !state.backupDone;
+  $("#num3").classList.toggle("done", state.flashDone);
+  $("#tag3").hidden = !state.flashDone;
+
+  $("#btnConnect").disabled = !hasSerial || state.busy || connected || !!state.serialMonPort;
+  $("#btnConnect").hidden = connected;
+  $("#btnDisconnect").hidden = !connected;
+  $("#btnDisconnect").disabled = state.busy;
+  $("#baudSelect").disabled = state.busy || connected;
+
+  $("#btnBackup").disabled = state.busy || !connected;
+
+  const canFull = hasSafeFullSegments() || !!state.files.full;
+  const canUpdate = !!state.files.app;
+  const fullRadio = document.querySelector("input[name=installMode][value=full]");
+  const updRadio = document.querySelector("input[name=installMode][value=update]");
+  fullRadio.disabled = !canFull;
+  updRadio.disabled = !canUpdate;
+
+  if (fullRadio.checked && !canFull && canUpdate) updRadio.checked = true;
+  if (updRadio.checked && !canUpdate && canFull) fullRadio.checked = true;
+
+  const mode = (document.querySelector("input[name=installMode]:checked") || {}).value || "full";
+  $("#btnFlash").textContent = mode === "update" ? "Update Avocado OS" : "Install Avocado OS";
+
+  const plan = buildFlashPlan();
+  $("#btnFlash").disabled = state.busy || !connected || !!plan.error || !$("#chkBackupOk").checked;
+  $("#btnRestore").disabled = state.busy || !connected || !state.restoreFile;
+  $("#btnSerialMon").disabled = !hasSerial || state.busy || connected || !!state.serialMonPort;
+  $("#btnSerialStop").hidden = !state.serialMonPort;
+}
+
+/* ---------- Auto-load ready build from local server ---------- */
+async function autoLoadLocalBuild() {
+  if (location.protocol === "file:") {
+    $("#buildInfo").textContent = "Metalio E-Ink 4 Plus · Pick firmware under Advanced";
+    $("#missingBuildWarn").hidden = false;
+    updateUI();
+    return;
+  }
+  try {
+    const r = await fetch("/api/builds", { cache: "no-store" });
+    if (!r.ok) throw new Error("No local build");
+    const data = await r.json();
+    if (!data || !Array.isArray(data.files) || data.files.length === 0) {
+      throw new Error("Empty build list");
+    }
+
+    const roles = new Set(data.files.map(x => x.role));
+    const hasSegs = roles.has("bootloader") && roles.has("parttable") && roles.has("ota") && roles.has("app");
+    const toFetch = hasSegs ? data.files.filter(x => x.role !== "full") : data.files;
+
+    state.files = { full: null, bootloader: null, parttable: null, app: null, ota: null, resources: null, fonts: null };
+    for (const item of toFetch) {
+      const fr = await fetch(`/builds/${encodeURIComponent(item.file)}`, { cache: "no-store" });
+      if (!fr.ok) throw new Error(`Missing ${item.file}`);
+      const buf = new Uint8Array(await fr.arrayBuffer());
+      if (item.sha256 && window.crypto && crypto.subtle) {
+        const digest = await crypto.subtle.digest("SHA-256", buf);
+        const hex = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+        if (hex !== String(item.sha256).toLowerCase()) {
+          throw new Error(`Checksum mismatch on ${item.file}`);
+        }
+      }
+      const parsedAddr = typeof item.address === "string" ? parseInt(item.address, 16) : NaN;
+      if (item.role && Number.isFinite(parsedAddr) && item.role in state.files) {
+        state.files[item.role] = { name: item.file, data: buf, address: parsedAddr };
+      } else {
+        const info = classifyBinary(item.file, buf);
+        if (info) {
+          state.files[info.role] = { name: item.file, data: buf, address: info.address };
+        }
+      }
+    }
+
+    state.versionLabel = `${data.os || "Avocado OS"} v${data.version || "0.7.0"}`;
+    $("#buildInfo").textContent = `Metalio E-Ink 4 Plus · Ready: ${state.versionLabel}`;
+    $("#missingBuildWarn").hidden = true;
+    logLine(`Auto-loaded ${state.versionLabel} (${toFetch.length} verified files).`);
+  } catch (err) {
+    $("#buildInfo").textContent = "Metalio E-Ink 4 Plus · No local build found";
+    $("#missingBuildWarn").hidden = false;
+    logLine(`Local build check: ${err && err.message ? err.message : err}`);
+  }
+  updateUI();
+}
+
+/* ---------- Step 1: Connect ---------- */
+async function connectDevice() {
+  if (state.busy || state.loader) return;
+  state.busy = true;
+  setStatus("#connectStatus", "Connecting…");
+  updateUI();
+
+  try {
+    const port = await navigator.serial.requestPort();
+    const baud = parseInt($("#baudSelect").value, 10) || 921600;
+    const transport = new Transport(port, true);
+    const terminal = {
+      clean() {},
+      writeLine: (d) => logLine(String(d)),
+      write: (d) => logRaw(String(d)),
+    };
+    const loader = new ESPLoader({ transport, baudrate: baud, romBaudrate: 115200, terminal });
+    const desc = await loader.main();
+    const chipName = loader.chip ? loader.chip.CHIP_NAME : "Unknown";
+
+    if (chipName !== EXPECTED_CHIP) {
+      await transport.disconnect();
+      throw new Error(`Wrong device detected (${chipName}). Only Metalio E-Ink 4 Plus (${EXPECTED_CHIP}) is allowed.`);
+    }
+
+    state.port = port;
+    state.transport = transport;
+    state.loader = loader;
+    state.chipName = desc;
+    setStatus("#connectStatus", "Connected to Metalio E-Ink 4 Plus.", "ok");
+    logLine(`Connected & verified: ${desc}`);
+  } catch (err) {
+    if (err && err.name === "NotFoundError") {
+      setStatus("#connectStatus", "");
+    } else {
+      const msg = err && err.message ? err.message : String(err);
+      setStatus("#connectStatus", `Could not connect: ${msg}`, "err");
+      logLine(`Connect error: ${msg}`);
+    }
+    try { if (state.transport) await state.transport.disconnect(); } catch (_) {}
+    state.port = null; state.transport = null; state.loader = null; state.chipName = null;
+  } finally {
+    state.busy = false;
+    updateUI();
+  }
+}
+
+async function disconnectDevice() {
+  if (state.busy) return;
+  try { if (state.transport) await state.transport.disconnect(); } catch (_) {}
+  state.port = null;
+  state.transport = null;
+  state.loader = null;
+  state.chipName = null;
+  setStatus("#connectStatus", "Disconnected.");
+  updateUI();
+}
+
+/* ---------- Step 2: Verified 16 MiB Backup ---------- */
+async function runBackup() {
+  if (state.busy || !state.loader) return;
+  state.busy = true;
+  updateUI();
+
+  const prog = $("#backupProg");
+  $("#backupProgWrap").hidden = false;
+  prog.value = 0;
+  $("#backupProgPct").textContent = "0%";
+  $("#backupProgLabel").textContent = "Reading current firmware…";
+  setStatus("#backupStatus", "Do not unplug the USB cable…");
+  logLine("Starting 16 MiB verified backup…");
+
+  try {
+    const fullImage = new Uint8Array(FLASH_BYTES);
+    for (let offset = 0; offset < FLASH_BYTES; offset += BACKUP_CHUNK) {
+      const len = Math.min(BACKUP_CHUNK, FLASH_BYTES - offset);
+      const chunk = await state.loader.readFlash(offset, len, (_pkt, done) => {
+        const pct = Math.min(99, Math.floor(((offset + done) / FLASH_BYTES) * 100));
+        prog.value = pct;
+        $("#backupProgPct").textContent = `${pct}%`;
+      });
+      if (chunk.length !== len) {
+        throw new Error("Incomplete read. Try a slower USB speed under Advanced.");
+      }
+      fullImage.set(chunk, offset);
+    }
+
+    $("#backupProgLabel").textContent = "Verifying backup integrity…";
+    const chipMd5 = (await state.loader.flashMd5sum(0, FLASH_BYTES)).toLowerCase();
+    const localMd5 = computeMd5(fullImage).toLowerCase();
+    if (chipMd5 !== localMd5) {
+      throw new Error("Backup verification mismatch. Try Standard (460800) speed under Advanced.");
+    }
+
+    const sha256 = await computeSha256Hex(fullImage);
+    const fname = `metalio-eink4plus-backup-${timestampTag()}.bin`;
+    downloadBlob(new Blob([fullImage], { type: "application/octet-stream" }), fname);
+    setTimeout(() => {
+      downloadBlob(
+        new Blob([`${sha256}  ${fname}\n# Hardware MD5: ${localMd5}\n`], { type: "text/plain" }),
+        `${fname}.sha256`
+      );
+    }, 450);
+
+    prog.value = 100;
+    $("#backupProgPct").textContent = "100%";
+    $("#backupProgLabel").textContent = "Backup verified and saved";
+    state.backupDone = true;
+    $("#chkBackupOk").checked = true;
+    setStatus("#backupStatus", `Saved ${fname} (verified bit-for-bit). Keep it in a safe folder.`, "ok");
+    logLine(`Backup complete: ${fname} (MD5 ${localMd5})`);
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    setStatus("#backupStatus", `Backup failed: ${msg}`, "err");
+    logLine(`Backup failed: ${msg}`);
+  } finally {
+    state.busy = false;
+    updateUI();
+  }
+}
+
+/* ---------- Step 3: Install or Update ---------- */
+async function runInstall() {
+  if (state.busy || !state.loader) return;
+  const plan = buildFlashPlan();
+  if (plan.error) {
+    setStatus("#flashStatus", plan.error, "err");
+    return;
+  }
+
+  const isUpdate = plan.mode === "update";
+  const title = isUpdate ? "Update Avocado OS?" : "Install Avocado OS?";
+  const body = isUpdate
+    ? `This will update your Metalio E-Ink 4 Plus to ${state.versionLabel || "Avocado OS"}.\n\nYour settings, Wi-Fi, calibration, and books stay untouched. Do not unplug USB until finished.`
+    : `This will install ${state.versionLabel || "Avocado OS"} onto your Metalio E-Ink 4 Plus.\n\nYour screen calibration, Wi-Fi, and microSD card stay safe. Do not unplug USB until finished.`;
+
+  const ok = await askConfirm(title, body, isUpdate ? "Update Now" : "Install Now");
+  if (!ok) return;
+
+  state.busy = true;
+  state.flashDone = false;
+  updateUI();
+
+  const prog = $("#flashProg");
+  $("#flashProgWrap").hidden = false;
+  prog.value = 0;
+  $("#flashProgPct").textContent = "0%";
+  $("#flashProgLabel").textContent = isUpdate ? "Updating Avocado OS…" : "Installing Avocado OS…";
+  setStatus("#flashStatus", "Do not unplug the USB cable…");
+  logLine(`Starting ${plan.mode} (${plan.parts.length} parts)…`);
+
+  try {
+    const totalBytes = plan.parts.reduce((s, p) => s + p.data.length, 0);
+    const offsets = plan.parts.map((_, idx) => plan.parts.slice(0, idx).reduce((s, x) => s + x.data.length, 0));
+
+    await state.loader.writeFlash({
+      fileArray: plan.parts.map(p => ({ data: p.data, address: p.address })),
+      flashMode: "keep",
+      flashFreq: "keep",
+      flashSize: "keep",
+      eraseAll: false,
+      compress: true,
+      reportProgress: (idx, written, size) => {
+        const frac = written / Math.max(1, size);
+        const pct = Math.min(99, Math.floor(((offsets[idx] + frac * plan.parts[idx].data.length) / totalBytes) * 100));
+        prog.value = pct;
+        $("#flashProgPct").textContent = `${pct}%`;
+      },
+      calculateMD5Hash: (img) => {
+        $("#flashProgLabel").textContent = "Verifying installation…";
+        return computeMd5(img);
+      },
+    });
+
+    prog.value = 100;
+    $("#flashProgPct").textContent = "100%";
+    $("#flashProgLabel").textContent = "Verified! Restarting e-reader…";
+
+    try { await state.loader.after("hard_reset"); } catch (_) {}
+    try { await state.transport.disconnect(); } catch (_) {}
+    state.port = null; state.transport = null; state.loader = null; state.chipName = null;
+    state.flashDone = true;
+
+    setStatus("#flashStatus", "Done! Avocado OS is installed and your Metalio E-Ink 4 Plus is restarting. You may unplug USB.", "ok");
+    logLine("Flash verified and device reset.");
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    setStatus("#flashStatus", `Installation failed: ${msg}`, "err");
+    logLine(`Flash error: ${msg}`);
+  } finally {
+    state.busy = false;
+    updateUI();
+  }
+}
+
+/* ---------- Restore Backup ---------- */
+async function runRestore() {
+  if (state.busy || !state.loader || !state.restoreFile) return;
+  const f = state.restoreFile;
+  const ok = await askConfirm(
+    "Restore Backup?",
+    `This will restore "${f.name}" to your Metalio E-Ink 4 Plus.\n\nDo not unplug USB until finished.`,
+    "Restore Now"
+  );
+  if (!ok) return;
+
+  state.busy = true;
+  updateUI();
+  setStatus("#restoreStatus", "Restoring backup — do not unplug USB…");
+  logLine(`Restoring ${f.name}…`);
+
+  try {
+    await state.loader.writeFlash({
+      fileArray: [{ data: f.data, address: 0x0 }],
+      flashMode: "keep",
+      flashFreq: "keep",
+      flashSize: "keep",
+      eraseAll: false,
+      compress: true,
+      reportProgress: (_idx, written, size) => {
+        const pct = Math.min(99, Math.floor((written / Math.max(1, size)) * 100));
+        setStatus("#restoreStatus", `Restoring backup… ${pct}% (do not unplug)`);
+      },
+      calculateMD5Hash: (img) => computeMd5(img),
+    });
+
+    try { await state.loader.after("hard_reset"); } catch (_) {}
+    try { await state.transport.disconnect(); } catch (_) {}
+    state.port = null; state.transport = null; state.loader = null; state.chipName = null;
+    setStatus("#restoreStatus", "Backup restored and verified! Your e-reader is restarting.", "ok");
+    logLine("Backup restored cleanly.");
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    setStatus("#restoreStatus", `Restore failed: ${msg}`, "err");
+    logLine(`Restore error: ${msg}`);
+  } finally {
+    state.busy = false;
+    updateUI();
+  }
+}
+
+/* ---------- Manual File Override (under Advanced) ---------- */
+async function handleManualFiles(fileList) {
+  const parsed = [];
+  for (const f of fileList) {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    const info = classifyBinary(f.name, buf);
+    if (!info) {
+      logLine(`Ignored unrecognized file: ${f.name}`);
+      continue;
+    }
+    parsed.push({ role: info.role, name: f.name, data: buf, address: info.address });
+  }
+  if (parsed.length > 0) {
+    state.files = { full: null, bootloader: null, parttable: null, app: null, ota: null, resources: null, fonts: null };
+    for (const item of parsed) {
+      state.files[item.role] = { name: item.name, data: item.data, address: item.address };
+    }
+    state.versionLabel = "Custom Firmware";
+    $("#buildInfo").textContent = `Metalio E-Ink 4 Plus · Custom file loaded`;
+    $("#missingBuildWarn").hidden = true;
+    setStatus("#manualFileStatus", `Loaded ${parsed.length} firmware file(s). Ready in Step 3.`, "ok");
+  } else {
+    setStatus("#manualFileStatus", "Not a valid Metalio E-Ink 4 Plus firmware file.", "err");
+  }
+  updateUI();
+}
+
+/* ---------- Serial Monitor (under Advanced) ---------- */
+async function startSerialMonitor() {
+  if (state.busy || state.loader || state.serialMonPort) return;
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    state.serialMonPort = port;
+    state.serialMonStop = false;
+    updateUI();
+    logLine("--- Serial Monitor started (115200 baud) ---");
+
+    const decoder = new TextDecoderStream();
+    const closed = port.readable.pipeTo(decoder.writable).catch(() => {});
+    const reader = decoder.readable.getReader();
+    state.serialMonReader = reader;
+
+    while (!state.serialMonStop) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) logRaw(value);
+    }
+    try { reader.releaseLock(); } catch (_) {}
+    await closed;
+    await port.close();
+  } catch (err) {
+    if (!err || err.name !== "NotFoundError") {
+      logLine(`Serial Monitor: ${err && err.message ? err.message : err}`);
+    }
+  } finally {
+    state.serialMonPort = null;
+    state.serialMonReader = null;
+    state.serialMonStop = false;
+    logLine("--- Serial Monitor stopped ---");
+    updateUI();
+  }
+}
+
+async function stopSerialMonitor() {
+  state.serialMonStop = true;
+  try { if (state.serialMonReader) await state.serialMonReader.cancel(); } catch (_) {}
+}
+
+/* ---------- Wire Events ---------- */
+$("#btnConnect").addEventListener("click", connectDevice);
+$("#btnDisconnect").addEventListener("click", disconnectDevice);
+$("#btnBackup").addEventListener("click", runBackup);
+$("#btnFlash").addEventListener("click", runInstall);
+$("#btnRestore").addEventListener("click", runRestore);
+$("#btnSerialMon").addEventListener("click", startSerialMonitor);
+$("#btnSerialStop").addEventListener("click", stopSerialMonitor);
+$("#btnReloadLocal").addEventListener("click", autoLoadLocalBuild);
+
+$("#btnSaveLog").addEventListener("click", () => {
+  downloadBlob(new Blob([$("#console code").textContent], { type: "text/plain" }), `avocado-installer-log-${timestampTag()}.txt`);
+});
+
+$("#btnPickManual").addEventListener("click", () => $("#manualFileInput").click());
+$("#manualFileInput").addEventListener("change", (e) => {
+  handleManualFiles([...e.target.files]);
+  e.target.value = "";
+});
+
+$("#btnPickRestore").addEventListener("click", () => $("#restoreInput").click());
+$("#restoreInput").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  const data = new Uint8Array(await f.arrayBuffer());
+  if (data.length !== FLASH_BYTES || data[0x2000] !== 0xE9) {
+    state.restoreFile = null;
+    setStatus("#restoreStatus", "That file is not a valid 16 MiB Metalio E-Ink 4 Plus backup.", "err");
+  } else {
+    state.restoreFile = { name: f.name, data };
+    setStatus("#restoreStatus", `Ready to restore: ${f.name}`, "ok");
+  }
+  updateUI();
+});
+
+document.querySelectorAll("input[name=installMode]").forEach(r => r.addEventListener("change", updateUI));
+$("#chkBackupOk").addEventListener("change", updateUI);
+
+updateUI();
+autoLoadLocalBuild();
+</script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+name: Release Firmware & Plugins
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Simulator Unit Tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libharfbuzz-dev libfreetype-dev libcurl4-openssl-dev libjpeg-dev libpng-dev zlib1g-dev
+          make -j$(nproc) test
+
+      - name: Build ESP32-S31 Firmware & Calculator Plugin
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1
+          target: esp32s31
+          command: |
+            ./firmware/tools/build_firmware.sh
+            RISCV_CC=$(which riscv32-esp-elf-gcc) make -C plugins/calculator
+            cp plugins/calculator/app.elf build-fw/out/calculator-app.elf
+            cp plugins/calculator/manifest.json build-fw/out/calculator-manifest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build-fw/out/avocado-app-*.bin
+            build-fw/out/avocado-full-*.bin
+            build-fw/out/manifest.json
+            build-fw/out/SHA256SUMS.txt
+            build-fw/out/calculator-app.elf
+            build-fw/out/calculator-manifest.json

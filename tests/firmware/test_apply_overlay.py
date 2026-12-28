@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Dry-run verification that apply_overlay.py stages upstream/cloudzao cleanly without missing anchors."""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[2]
+    cloudzao = root / "upstream" / "cloudzao"
+    if not cloudzao.exists():
+        print("SKIP: upstream/cloudzao not present")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="avocado_overlay_test_") as td:
+        stage = Path(td) / "stage"
+        env = dict(os.environ)
+        env["AVOCADO_STAGE_DIR"] = str(stage)
+        proc = subprocess.run(
+            [sys.executable, str(root / "firmware" / "tools" / "apply_overlay.py")],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(proc.stdout)
+            print(proc.stderr, file=sys.stderr)
+            raise AssertionError(f"apply_overlay.py failed with exit code {proc.returncode}")
+
+        # 1. Verify VERSION lockstep between VERSION, staged version.txt, and OtaInfo::running_version
+        ver = (root / "VERSION").read_text(encoding="utf-8").strip()
+        assert (stage / "version.txt").read_text(encoding="utf-8").strip() == ver
+        hal_h = (root / "avocado" / "hal" / "avocado_hal.h").read_text(encoding="utf-8")
+        assert f'running_version = "{ver}"' in hal_h
+
+        # 2. Verify heavy wipe LUTs removed, timer pacing active, and 12-band 85 Hz 1-pass spatial sweep active.
+        sw_h = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "spatial_wipe.h").read_text(encoding="utf-8")
+        assert "band<12" in sw_h and "band_lut[15]" in sw_h and "for(int g=1;g<16;++g) band_lut[g*17]=0" in sw_h
+        wf_c = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "waveforms" / "my_waveform.c").read_text(encoding="utf-8")
+        assert "my_waveform_wipe_reveal" not in wf_c and "my_waveform_wipe_gl" not in wf_c
+        rlcd = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "output_lcd" / "render_lcd.c").read_text(encoding="utf-8")
+        assert "spatial_wipe.h" in rlcd and "epd_spatial_line" in rlcd and "vTaskDelay(0)" not in rlcd
+        assert "pace_timer_cb" in rlcd and "xSemaphoreTake(s_pace_sem" in rlcd
+        epd_hdr = (stage / "main" / "ui" / "common" / "drawing" / "adapter" / "epd_refresh.h").read_text(encoding="utf-8")
+        assert "Fade," not in epd_hdr
+        epd_ref = (stage / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "epd_refresh.cc").read_text(encoding="utf-8")
+        assert "EpdComposeFadeFrame" not in epd_ref and "FullRefreshBeforeFrame" not in epd_ref
+        assert "effect_fb" not in epd_ref and "effect_source_fb" not in epd_ref
+        assert "MODE_SPATIAL_WIPE_GL" in epd_ref and "EpdWipeOrient(" in epd_ref and "force_full_wf" in epd_ref
+        assert "phases += 11;" in epd_ref and "Transition(" not in epd_ref
+        assert "my_waveform_gray8()" not in epd_ref
+        assert "bool wave = false" in epd_hdr
+
+        # 3. Verify priority 7, immediate refr wake, input check, and dead startup/poweroff cleanup (Items 4, 6, 9, 11)
+        lv_epd = (stage / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "lv_adapter_epdiy.cc").read_text(encoding="utf-8")
+        assert 'FirmwareCreateTask(DisplayTickTask, "lv_epdiy_tick", 32 * 1024, nullptr, 7' in lv_epd
+        assert "AvocadoOnDisplayTick();" in lv_epd and "AvocadoFlushPendingHaptic();" in lv_epd and "drain_touch();" in lv_epd
+        assert "s_wake_refr_timer" in lv_epd and "lv_timer_ready(rt)" in lv_epd
+        assert "DisplayUiCreateStartup(" not in lv_epd
+        assert lv_epd.index("AvocadoShouldPreserveSleepOnPowerOff()") < lv_epd.index("DisplayUiPreparePowerOff()")
+        disp_cc = (stage / "main" / "ui" / "common" / "drawing" / "display.cc").read_text(encoding="utf-8")
+        assert "LvAdapterEpdiy_WakeTick" in disp_cc
+        inp_h = (stage / "main" / "boards" / "common" / "input" / "input.h").read_text(encoding="utf-8")
+        inp_cc = (stage / "main" / "boards" / "common" / "input" / "input.cc").read_text(encoding="utf-8")
+        assert "InputHasPendingEvents" in inp_h and "InputHasPendingEvents" in inp_cc
+
+        # 4. Verify standby touch hibernate & non-blocking BatteryGauge (Items 7 & 14)
+        ti_c = (stage / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.c").read_text(encoding="utf-8")
+        assert "s_hibernated" in ti_c and "FT_REG_PMODE" in ti_c
+        pwr_cc = (stage / "main" / "boards" / "common" / "power" / "topology" / "eink4_plus_power_hw.cc").read_text(encoding="utf-8")
+        assert "avocado_s31_standby_sleep_once" in pwr_cc and "touch_input_set_hibernate" not in pwr_cc
+        bg_cc = (stage / "main" / "boards" / "common" / "power" / "battery_gauge" / "battery_gauge.cc").read_text(encoding="utf-8")
+        assert bg_cc.count("std::try_to_lock") == 2
+        bt_cc = (stage / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.cc").read_text(encoding="utf-8")
+        assert "kBtDmaDescNum = 8" in bt_cc and "55100" in bt_cc
+        aud_cc = (stage / "main" / "boards" / "common" / "audio" / "audio_codec.cc").read_text(encoding="utf-8")
+        assert "if (output_volume_.load() == volume)" in aud_cc
+
+        # 5. Verify CMakelists & every source listed in avocado_sources.cmake exists in stage
+        av_cmake = (stage / "main" / "avocado_sources.cmake").read_text(encoding="utf-8")
+        for line in av_cmake.splitlines():
+            s = line.strip().strip('"')
+            if s.endswith((".cc", ".c")) and not s.startswith("#"):
+                assert (stage / "main" / s).exists(), f"Missing staged source: {s}"
+
+    print("PASS: test_apply_overlay")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
