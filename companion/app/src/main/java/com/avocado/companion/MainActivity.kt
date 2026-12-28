@@ -3,27 +3,20 @@ package com.avocado.companion
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.TabletAndroid
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -32,22 +25,22 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.avocado.companion.ui.MainViewModel
+import com.avocado.companion.ui.components.FolioNavBar
+import com.avocado.companion.ui.components.NavTab
+import com.avocado.companion.ui.components.ProgressLine
+import com.avocado.companion.ui.components.Space
 import com.avocado.companion.ui.screens.BookDetailScreen
 import com.avocado.companion.ui.screens.ClippingsScreen
 import com.avocado.companion.ui.screens.DeviceScreen
 import com.avocado.companion.ui.screens.LibraryScreen
 import com.avocado.companion.ui.screens.StatsScreen
-import com.avocado.companion.ui.theme.AvocadoSage
-import com.avocado.companion.ui.theme.AvocadoSoft
 import com.avocado.companion.ui.theme.AvocadoTheme
-import com.avocado.companion.ui.theme.BorderGray
-import com.avocado.companion.ui.theme.CardWhite
-import com.avocado.companion.ui.theme.InkBlack
-import com.avocado.companion.ui.theme.MutedGray
+import com.avocado.companion.ui.theme.Folio
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,6 +52,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+private val AppTabs = listOf(
+    NavTab("Library", Icons.AutoMirrored.Outlined.LibraryBooks),
+    NavTab("Clippings", Icons.Outlined.FormatQuote),
+    NavTab("Stats", Icons.Outlined.BarChart),
+    NavTab("Device", Icons.Outlined.TabletAndroid)
+)
 
 @Composable
 private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
@@ -103,81 +103,32 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     }
 
     if (openBook != null) {
-        BookDetailScreen(
-            vm = vm,
-            book = openBook,
-            categories = categories,
-            allBooks = books,
-            allClippings = clippings,
-            onBack = { selectedBookPath = null }
-        )
+        Box(Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+            BookDetailScreen(
+                vm = vm,
+                book = openBook,
+                categories = categories,
+                allBooks = books,
+                allClippings = clippings,
+                onBack = { selectedBookPath = null }
+            )
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(Space.lg)
+            )
+        }
         return
     }
 
-    val navColors = NavigationBarItemDefaults.colors(
-        selectedIconColor = InkBlack,
-        selectedTextColor = InkBlack,
-        indicatorColor = AvocadoSoft,
-        unselectedIconColor = MutedGray,
-        unselectedTextColor = MutedGray
-    )
-
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 1.dp, color = BorderGray)
-                NavigationBar(containerColor = CardWhite, tonalElevation = 0.dp) {
-                    NavigationBarItem(
-                        selected = currentTab == 0,
-                        onClick = { currentTab = 0 },
-                        colors = navColors,
-                        icon = { Icon(Icons.AutoMirrored.Outlined.LibraryBooks, contentDescription = "Library") },
-                        label = { Text("Library") }
-                    )
-                    NavigationBarItem(
-                        selected = currentTab == 1,
-                        onClick = { currentTab = 1 },
-                        colors = navColors,
-                        icon = { Icon(Icons.Outlined.FormatQuote, contentDescription = "Clippings") },
-                        label = { Text("Clippings") }
-                    )
-                    NavigationBarItem(
-                        selected = currentTab == 2,
-                        onClick = { currentTab = 2 },
-                        colors = navColors,
-                        icon = { Icon(Icons.Outlined.BarChart, contentDescription = "Stats") },
-                        label = { Text("Stats") }
-                    )
-                    NavigationBarItem(
-                        selected = currentTab == 3,
-                        onClick = { currentTab = 3 },
-                        colors = navColors,
-                        icon = { Icon(Icons.Outlined.TabletAndroid, contentDescription = "Device") },
-                        label = { Text("Device") }
-                    )
-                }
-            }
-        }
-    ) { pad ->
-        Column(modifier = Modifier.fillMaxSize().padding(pad)) {
+    Box(modifier = Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+        Column(modifier = Modifier.fillMaxSize()) {
             if (busyMsg != null || metadataProgress != null) {
                 val mp = metadataProgress
-                if (mp != null && mp.second > 0) {
-                    LinearProgressIndicator(
-                        progress = { (mp.first.toFloat() / mp.second.toFloat()).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AvocadoSage,
-                        trackColor = AvocadoSoft
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AvocadoSage,
-                        trackColor = AvocadoSoft
-                    )
-                }
+                val frac = if (mp != null && mp.second > 0) (mp.first.toFloat() / mp.second.toFloat()).coerceIn(0f, 1f) else null
+                ProgressLine(
+                    progress = frac,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = Space.gutter, vertical = 2.dp)
+                )
             }
             Box(modifier = Modifier.weight(1f)) {
                 when (currentTab) {
@@ -217,5 +168,19 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 }
             }
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = Space.navClearance + Space.sm, start = Space.gutter, end = Space.gutter)
+        )
+
+        FolioNavBar(
+            tabs = AppTabs,
+            selected = currentTab,
+            onSelect = { currentTab = it },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
     }
 }

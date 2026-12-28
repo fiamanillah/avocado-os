@@ -1,0 +1,421 @@
+package com.avocado.companion.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FontDownload
+import androidx.compose.material.icons.outlined.InsertDriveFile
+import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.avocado.companion.data.sync.DeviceSettingsSnapshot
+import com.avocado.companion.data.sync.KoSyncConfig
+import com.avocado.companion.data.sync.PluginInfoDto
+import com.avocado.companion.data.sync.RemoteFsItem
+import com.avocado.companion.ui.MainViewModel
+import com.avocado.companion.ui.components.ButtonStyle
+import com.avocado.companion.ui.components.CardTone
+import com.avocado.companion.ui.components.CategoryPicker
+import com.avocado.companion.ui.components.ChipRow
+import com.avocado.companion.ui.components.Eyebrow
+import com.avocado.companion.ui.components.FolioButton
+import com.avocado.companion.ui.components.FolioCard
+import com.avocado.companion.ui.components.FolioDialog
+import com.avocado.companion.ui.components.FolioTextField
+import com.avocado.companion.ui.components.IconAction
+import com.avocado.companion.ui.components.ListRow
+import com.avocado.companion.ui.components.Notice
+import com.avocado.companion.ui.components.SectionLabel
+import com.avocado.companion.ui.components.SegmentedControl
+import com.avocado.companion.ui.components.Space
+import com.avocado.companion.ui.components.Tag
+import com.avocado.companion.ui.components.ToggleRow
+import com.avocado.companion.ui.theme.Folio
+
+@Composable
+internal fun SendBookWorkspace(vm: MainViewModel, availableCategories: List<String>) {
+    var category by remember { mutableStateOf("Uncategorized") }
+    var optimize by remember { mutableStateOf(true) }
+    var stripFonts by remember { mutableStateOf(false) }
+    var grayscale by remember { mutableStateOf(true) }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            vm.sendBookWithOptimization(uri, category, optimize, stripFonts, grayscale)
+        }
+    }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("E-Ink EPUB Optimizer", color = Folio.Leaf)
+        Text(
+            "Shrink oversized EPUBs on your phone before uploading so page turns stay fast on ESP32-S31.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Folio.InkSoft
+        )
+        CategoryPicker(
+            selected = category,
+            options = availableCategories,
+            onSelect = { category = it },
+            onCreate = { vm.createCategory(it) }
+        )
+        ToggleRow("Optimize EPUB for E-Ink", optimize, { optimize = it })
+        if (optimize) {
+            ToggleRow("Grayscale covers & illustrations", grayscale, { grayscale = it })
+            ToggleRow("Strip embedded fonts", stripFonts, { stripFonts = it })
+        }
+        FolioButton(
+            text = "Choose & Upload Book",
+            icon = Icons.Outlined.UploadFile,
+            onClick = { picker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+internal fun KoSyncWorkspace(
+    vm: MainViewModel,
+    config: KoSyncConfig,
+    statusNote: String,
+    savedUrls: List<String>
+) {
+    var serverUrl by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
+    var user by remember(config.user) { mutableStateOf(config.user) }
+    var pass by remember(config.pass) { mutableStateOf(config.pass) }
+    var matchByFilename by remember(config.matchByFilename) { mutableStateOf(config.matchByFilename) }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("KOReader Cross-Sync", color = Folio.Leaf)
+        if (savedUrls.isNotEmpty()) {
+            ChipRow(
+                items = savedUrls,
+                selected = serverUrl,
+                onSelect = { serverUrl = it },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+            )
+        }
+        FolioTextField(serverUrl, { serverUrl = it }, label = "Server URL", placeholder = "https://sync.koreader.rocks")
+        FolioTextField(user, { user = it }, label = "Username")
+        FolioTextField(pass, { pass = it }, label = "Password", isPassword = true)
+        ToggleRow("Match books by filename", matchByFilename, { matchByFilename = it })
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            FolioButton(
+                text = "Test Login",
+                style = ButtonStyle.Secondary,
+                onClick = { vm.verifyKoSyncServer(serverUrl, user, pass, registerNew = false) },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+            FolioButton(
+                text = "Register",
+                style = ButtonStyle.Secondary,
+                onClick = { vm.verifyKoSyncServer(serverUrl, user, pass, registerNew = true) },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            FolioButton(
+                text = "Save & Push",
+                onClick = { vm.updateAndSyncKoSync(serverUrl, user, pass, true, matchByFilename) },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+            FolioButton(
+                text = "Sync All",
+                icon = Icons.Outlined.Sync,
+                style = ButtonStyle.Primary,
+                onClick = { vm.crossSyncAll() },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+        }
+        if (statusNote.isNotBlank()) {
+            Notice(statusNote)
+        }
+    }
+}
+
+@Composable
+internal fun FilesAndFontsWorkspace(
+    vm: MainViewModel,
+    fsItems: List<RemoteFsItem>,
+    settings: DeviceSettingsSnapshot?
+) {
+    val roots = listOf("books", "fonts", "dict", "apps")
+    var rootIdx by remember { mutableIntStateOf(0) }
+    val root = roots[rootIdx]
+    var currentDir by remember { mutableStateOf("") }
+    var showNewFolder by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+
+    val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.uploadGenericAsset(uri, "fonts")
+    }
+    val dictPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.uploadGenericAsset(uri, "dict")
+    }
+
+    LaunchedEffect(root, currentDir) { vm.loadFs(root, currentDir) }
+
+    if (showNewFolder) {
+        FolioDialog(
+            title = "New Folder",
+            eyebrow = "/$root/$currentDir",
+            onDismiss = { showNewFolder = false; newFolderName = "" },
+            confirmLabel = "Create",
+            confirmEnabled = newFolderName.isNotBlank(),
+            onConfirm = {
+                val clean = newFolderName.trim().replace("/", "_")
+                val path = if (currentDir.isBlank()) clean else "$currentDir/$clean"
+                if (clean.isNotEmpty()) vm.mkdirFs(root, path, currentDir)
+                newFolderName = ""
+                showNewFolder = false
+            }
+        ) {
+            FolioTextField(newFolderName, { newFolderName = it }, label = "Folder Name")
+        }
+    }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("SD Card Browser", color = Folio.Leaf)
+        SegmentedControl(
+            options = listOf("Books", "Fonts", "Dict", "Apps"),
+            selectedIndex = rootIdx,
+            onSelect = { rootIdx = it; currentDir = "" }
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            FolioButton(
+                text = "Upload Font",
+                icon = Icons.Outlined.FontDownload,
+                style = ButtonStyle.Secondary,
+                onClick = { fontPicker.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+            FolioButton(
+                text = "Upload Dict",
+                icon = Icons.Outlined.MenuBook,
+                style = ButtonStyle.Secondary,
+                onClick = { dictPicker.launch(arrayOf("*/*")) },
+                modifier = Modifier.weight(1f),
+                compact = true
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Eyebrow("/$root/${currentDir}", color = Folio.InkSoft, modifier = Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                if (currentDir.isNotBlank()) {
+                    FolioButton(
+                        text = "Up",
+                        style = ButtonStyle.Ghost,
+                        compact = true,
+                        onClick = { currentDir = currentDir.substringBeforeLast('/', "") }
+                    )
+                }
+                IconAction(Icons.Outlined.CreateNewFolder, "New folder", { showNewFolder = true })
+            }
+        }
+    }
+
+    if (settings != null && settings.availableFonts.isNotEmpty() && root == "fonts") {
+        SectionLabel("Active Reading Font")
+        ChipRow(
+            items = settings.availableFonts,
+            selected = settings.readingFont,
+            onSelect = { f -> vm.applyDeviceSettings(mapOf("reading_font" to f)) }
+        )
+    }
+
+    SectionLabel("Entries (${fsItems.size})")
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        if (fsItems.isEmpty()) {
+            Text("Directory is empty.", style = MaterialTheme.typography.bodySmall, color = Folio.InkFaint)
+        } else {
+            fsItems.forEachIndexed { idx, item ->
+                if (idx > 0) HorizontalDivider(color = Folio.Rule)
+                ListRow(
+                    title = item.name,
+                    subtitle = if (item.isDir) "Folder" else "${item.kb} KB",
+                    icon = if (item.isDir) Icons.Outlined.Folder else Icons.Outlined.InsertDriveFile,
+                    onClick = if (item.isDir) {
+                        { currentDir = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}" }
+                    } else null,
+                    trailing = {
+                        IconAction(
+                            icon = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete",
+                            tint = Folio.Clay,
+                            onClick = {
+                                val rel = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}"
+                                vm.deleteFs(root, rel, currentDir)
+                            }
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
+    var catalog by remember { mutableStateOf<List<PluginInfoDto>>(emptyList()) }
+    var installed by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var catalogNote by remember { mutableStateOf("Tap Refresh to load SD-card plugins from GitHub.") }
+    var otaMsg by remember { mutableStateOf("") }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Eyebrow("SD-Card Plugins", color = Folio.Leaf)
+                Text("RISC-V App Catalog", style = MaterialTheme.typography.titleMedium, color = Folio.Ink)
+            }
+            FolioButton(
+                text = "Refresh",
+                icon = Icons.Outlined.CloudDownload,
+                style = ButtonStyle.Secondary,
+                compact = true,
+                onClick = {
+                    catalogNote = "Loading catalog…"
+                    vm.refreshPluginsCatalog { cat, inst, msg ->
+                        catalog = cat
+                        installed = inst
+                        catalogNote = msg
+                    }
+                }
+            )
+        }
+        Text(catalogNote, style = MaterialTheme.typography.bodySmall, color = Folio.InkFaint)
+        catalog.forEach { item ->
+            val isInst = installed.contains(item.id)
+            FolioCard(tone = CardTone.Sunken, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Extension, null, tint = Folio.Leaf)
+                            Text(item.name, style = MaterialTheme.typography.titleSmall, color = Folio.Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Tag("v${item.version}")
+                        }
+                        if (item.description.isNotBlank()) {
+                            Text(item.description, style = MaterialTheme.typography.bodySmall, color = Folio.InkSoft)
+                        }
+                    }
+                    FolioButton(
+                        text = if (isInst) "Remove" else "Install",
+                        style = if (isInst) ButtonStyle.Danger else ButtonStyle.Primary,
+                        compact = true,
+                        onClick = {
+                            if (isInst) {
+                                vm.removeDevicePlugin(item.id) { ok ->
+                                    if (ok) installed = installed - item.id
+                                }
+                            } else {
+                                vm.installGithubPlugin(item) { ok, msg ->
+                                    if (ok) installed = installed + item.id
+                                    catalogNote = msg
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("Firmware OTA", color = Folio.Leaf)
+        Text("Push Latest GitHub Release", style = MaterialTheme.typography.titleMedium, color = Folio.Ink)
+        Text(
+            "Downloads the latest ESP32-S31 release binary from GitHub and pushes it directly to your e-reader over Wi-Fi.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Folio.InkSoft
+        )
+        FolioButton(
+            text = "Push Latest Firmware to E-Reader",
+            icon = Icons.Outlined.SystemUpdate,
+            onClick = {
+                otaMsg = "Checking GitHub…"
+                vm.pushFirmwareOta(onStep = { otaMsg = it }) { _, msg -> otaMsg = msg }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (otaMsg.isNotBlank()) {
+            Notice(otaMsg)
+        }
+    }
+}
+
+@Composable
+internal fun GoalsAndPowerWorkspace(vm: MainViewModel, settings: DeviceSettingsSnapshot?) {
+    var dailyGoal by remember(settings?.dailyGoalMin) { mutableStateOf((settings?.dailyGoalMin ?: 30).toString()) }
+    var yearlyGoal by remember(settings?.yearlyBookGoal) { mutableStateOf((settings?.yearlyBookGoal ?: 24).toString()) }
+    var standbyMin by remember(settings?.standbyMin) { mutableStateOf((settings?.standbyMin ?: 5).toString()) }
+    var poweroffMin by remember(settings?.poweroffMin) { mutableStateOf((settings?.poweroffMin ?: 0).toString()) }
+    var faceDownSleep by remember(settings?.faceDownSleep) { mutableStateOf(settings?.faceDownSleep ?: true) }
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("Reading Goals & Power", color = Folio.Leaf)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            FolioTextField(dailyGoal, { dailyGoal = it }, label = "Daily (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+            FolioTextField(yearlyGoal, { yearlyGoal = it }, label = "Yearly (books)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+            FolioTextField(standbyMin, { standbyMin = it }, label = "Sleep (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+            FolioTextField(poweroffMin, { poweroffMin = it }, label = "Power-Off (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
+        }
+        ToggleRow(
+            title = "Face-Down Auto-Sleep",
+            subtitle = "Sleep immediately when placed face-down to stop pocket taps",
+            checked = faceDownSleep,
+            onCheckedChange = { faceDownSleep = it }
+        )
+        FolioButton(
+            text = "Apply Settings to E-Reader",
+            onClick = {
+                vm.applyDeviceSettings(
+                    mapOf(
+                        "daily_goal_min" to dailyGoal,
+                        "yearly_book_goal" to yearlyGoal,
+                        "standby_min" to standbyMin,
+                        "poweroff_min" to poweroffMin,
+                        "face_down_sleep" to if (faceDownSleep) "1" else "0"
+                    )
+                )
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}

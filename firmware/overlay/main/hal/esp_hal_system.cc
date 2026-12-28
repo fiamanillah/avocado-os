@@ -372,6 +372,14 @@ void EspHal::power_off() {
         PowerPolicy::GetInstance().Release(PowerNeed::StandbyInhibit);
         standby_inhibit_held_ = false;
     }
+    // AvocadoApp already painted its Powered Off screen; cut hardware rails directly without CloudZao's ShowPoweredOffScreen().
+    restore_sd_after_sleep();
+    (void)power_hw_prepare_power_off();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    for (int i = 0; i < 10; ++i) {
+        (void)power_hw_power_off_pulse();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
     PowerPolicy::GetInstance().RequestPowerOff();
 }
 

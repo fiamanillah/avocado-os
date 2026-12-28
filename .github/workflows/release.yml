@@ -58,15 +58,13 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug assembleRelease
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/avocado-companion-debug.apk
-          cp app/build/outputs/apk/release/app-release-unsigned.apk app/build/outputs/apk/avocado-companion-release-unsigned.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: companion-apk
           path: |
-            companion/app/build/outputs/apk/avocado-companion-debug.apk
-            companion/app/build/outputs/apk/avocado-companion-release-unsigned.apk
+            companion/app/build/outputs/apk/debug/avocado-companion-v*.apk
+            companion/app/build/outputs/apk/release/avocado-companion-v*.apk
 
   publish-release:
     needs: [build-firmware, build-companion]

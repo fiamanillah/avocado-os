@@ -17,6 +17,18 @@
 
 ---
 
+## [v0.8.38] — 2026-12-28
+- **Agent / Author**: Antigravity AI (Standby Wake Fix, Folio Companion UI Redesign & Unified Versioning)
+- **Summary**: Fixed the long-standby wake failure requiring a forced power-button restart, completed the Folio editorial UI redesign across all companion screens, and aligned Android APK versioning with `VERSION`.
+- **Root Cause**:
+  1. `poweroff_timeout_min` defaulted to 60 min and `EspHal::power_off()` invoked `PowerPolicy::RequestPowerOff()` -> `LvAdapterEpdiy::ShowPoweredOffScreen()`, which disabled all `lv_indev_t` input devices before timing out/rolling back or cutting power; additionally `avocado_s31_standby_sleep_once()` missed `ESP_ERR_SLEEP_REJECT` button presses when GPIO2 went low during sleep entry.
+- **Changes**:
+  - Set default `poweroff_timeout_min = 0` in `avocado_config.h` (stays in microamp light-sleep standby so a single press wakes immediately); updated `EspHal::power_off()` to cut hardware rails directly via `power_hw_prepare_power_off()` + `power_hw_power_off_pulse()`, and updated `avocado_s31_standby_sleep_once()` in `apply_overlay.py` to read `epd_board_adapter_ioexp_read_port(1)` and `IO_EXPANDER_INT_GPIO` so wake keys are never dropped.
+  - Completed Folio UI redesign across `MainActivity.kt`, `LibraryScreen.kt`, `LibraryDialogs.kt`, `BookDetailScreen.kt`, `BookEditDialog.kt`, `ClippingsScreen.kt`, `StatsScreen.kt`, `DeviceScreen.kt`, `DeviceWorkspaces.kt`, and `DeviceMediaSheets.kt` (removed legacy `AvocadoTheme.kt`).
+  - Wired `companion/app/build.gradle.kts` and `.github/workflows/release.yml` to read `VERSION` (`0.8.38`, `versionCode = 838`) and produce `avocado-companion-v0.8.38-*.apk`.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/core/avocado_config.h`, `firmware/overlay/main/hal/esp_hal_system.cc`, `firmware/tools/apply_overlay.py`, `companion/app/build.gradle.kts`, `.github/workflows/release.yml`, `companion/app/src/main/java/com/avocado/companion/MainActivity.kt`, `companion/app/src/main/java/com/avocado/companion/ui/screens/*`.
+- **Verification**: `make -j$(nproc) test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, `./gradlew testDebugUnitTest assembleDebug assembleRelease`.
+
 ## [v0.8.37] — 2026-12-28
 - **Agent / Author**: Antigravity AI (Quick Controls 4×3, Touch Lock, SD-Card Plugins, Companion Audit & GitHub Wi-Fi OTA)
 - **Summary**: Expanded Quick Controls to a 4×3 grid (moving Settings out of the header), added button-hold Touch Lock (`KeyAction::TouchLock`), moved Calculator out of firmware into a GitHub-installable RISC-V ELF SD plugin, added GitHub Release Wi-Fi OTA, and integrated `companion/` with full firmware API alignment.

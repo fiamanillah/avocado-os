@@ -6,6 +6,13 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val fwVersionFile = rootProject.file("../VERSION")
+val fwVersion = if (fwVersionFile.exists()) fwVersionFile.readText().trim() else "0.8.38"
+val fwParts = fwVersion.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
+val fwVersionCode = (fwParts.getOrElse(0) { 0 } * 10000) +
+    (fwParts.getOrElse(1) { 8 } * 100) +
+    fwParts.getOrElse(2) { 38 }
+
 android {
     namespace = "com.avocado.companion"
     compileSdk = 35
@@ -14,9 +21,13 @@ android {
         applicationId = "com.avocado.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = fwVersionCode
+        versionName = fwVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    base {
+        archivesName.set("avocado-companion-v$fwVersion")
     }
 
     buildTypes {

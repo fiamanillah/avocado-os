@@ -1,66 +1,80 @@
 package com.avocado.companion.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.DailyStatEntity
 import com.avocado.companion.ui.MainViewModel
-import com.avocado.companion.ui.theme.*
+import com.avocado.companion.ui.components.CardTone
+import com.avocado.companion.ui.components.Eyebrow
+import com.avocado.companion.ui.components.FolioCard
+import com.avocado.companion.ui.components.IconAction
+import com.avocado.companion.ui.components.ProgressLine
+import com.avocado.companion.ui.components.ScreenHeader
+import com.avocado.companion.ui.components.ScreenPadding
+import com.avocado.companion.ui.components.SectionLabel
+import com.avocado.companion.ui.components.SegmentedControl
+import com.avocado.companion.ui.components.Space
+import com.avocado.companion.ui.components.StatTile
+import com.avocado.companion.ui.theme.Folio
+import com.avocado.companion.ui.theme.MetricStyle
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.format.TextStyle
 import java.time.temporal.WeekFields
 import java.util.Locale
 
-private data class WeeklyStat(
-    val label: String,
-    val minutes: Int,
-    val pages: Int,
-    val isCurrent: Boolean
-)
-
-private data class GenreStat(
-    val genre: String,
-    val bookCount: Int,
-    val hours: Float
-)
+private data class WeeklyStat(val label: String, val minutes: Int, val pages: Int, val isCurrent: Boolean)
+private data class GenreStat(val genre: String, val bookCount: Int, val hours: Float)
 
 @Composable
-fun StatsScreen(
-    vm: MainViewModel,
-    books: List<BookEntity>,
-    dailyStats: List<DailyStatEntity>
-) {
+fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<DailyStatEntity>) {
     val statsByDate = remember(dailyStats) { dailyStats.associateBy { it.dateKey } }
     val today = remember { LocalDate.now() }
-    var selectedDay by remember(today, statsByDate) { mutableStateOf<Pair<LocalDate, DailyStatEntity?>>(today to statsByDate[today.toString()]) }
-    var showPagesChart by remember { mutableStateOf(true) }
+    var selectedDay by remember(today, statsByDate) { mutableStateOf(today to statsByDate[today.toString()]) }
+    var chartTab by remember { mutableIntStateOf(0) } // 0 = Pages, 1 = Minutes
 
     val totalMinutes = remember(dailyStats) { dailyStats.sumOf { it.minutes } }
     val totalPages = remember(dailyStats) { dailyStats.sumOf { it.pages } }
     val finishedBooks = remember(books) { books.count { it.finished || it.progressPct >= 100 } }
     val readingBooks = remember(books) { books.count { !it.finished && it.progressPct > 0 } }
     val activeDays = remember(dailyStats) { dailyStats.count { it.minutes > 0 || it.pages > 0 } }
-    val dailyGoal = vm.settings.collectAsState().value?.dailyGoalMin ?: 30
+    val settings by vm.settings.collectAsState()
+    val dailyGoal = settings?.dailyGoalMin ?: 30
+    val yearlyGoal = settings?.yearlyBookGoal ?: 24
 
     val (curStreak, bestStreak) = remember(statsByDate, today) {
         var cur = 0
@@ -87,20 +101,17 @@ fun StatsScreen(
     }
 
     val weeklyStats = remember(statsByDate, today) {
-        val currentWeekMonday = today.with(DayOfWeek.MONDAY)
+        val monday = today.with(DayOfWeek.MONDAY)
         (7 downTo 0).map { wAgo ->
-            val start = currentWeekMonday.minusWeeks(wAgo.toLong())
+            val start = monday.minusWeeks(wAgo.toLong())
             var mins = 0
             var pgs = 0
             for (i in 0..6) {
                 val r = statsByDate[start.plusDays(i.toLong()).toString()]
-                if (r != null) {
-                    mins += r.minutes
-                    pgs += r.pages
-                }
+                if (r != null) { mins += r.minutes; pgs += r.pages }
             }
-            val wkNum = start.get(WeekFields.of(Locale.getDefault()).weekOfWeekBasedYear())
-            WeeklyStat("W$wkNum", mins, pgs, isCurrent = wAgo == 0)
+            val wk = start.get(WeekFields.of(Locale.getDefault()).weekOfWeekBasedYear())
+            WeeklyStat("W$wk", mins, pgs, isCurrent = wAgo == 0)
         }
     }
 
@@ -118,389 +129,237 @@ fun StatsScreen(
             .sortedWith(compareByDescending<GenreStat> { it.hours }.thenByDescending { it.bookCount })
     }
 
-    val avgDailyMin = if (activeDays > 0) totalMinutes / activeDays else 0
     val thisWeekPages = weeklyStats.lastOrNull()?.pages ?: 0
     val thisWeekHours = (weeklyStats.lastOrNull()?.minutes ?: 0) / 60f
+    val avgDailyMin = if (activeDays > 0) totalMinutes / activeDays else 0
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(bottom = 16.dp)
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("READING TELEMETRY", style = MonoMetricStyle.copy(fontSize = 10.5.sp), color = AvocadoSage)
-                    Text("Reading Stats", style = MaterialTheme.typography.headlineSmall)
-                }
-                FilledTonalIconButton(onClick = { vm.crossSyncAll() }) {
-                    Icon(Icons.Outlined.Sync, contentDescription = "Sync Stats")
-                }
+    Column(Modifier.fillMaxSize()) {
+        ScreenHeader(
+            title = "Reading Stats",
+            eyebrow = "Telemetry",
+            trailing = {
+                IconAction(Icons.Outlined.Sync, "Sync stats", { vm.crossSyncAll() })
             }
-        }
+        )
 
-        // Obsidian Cyber-Ink Telemetry HUD
-        item {
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = ObsidianHud)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("THIS WEEK VELOCITY", style = MonoMetricStyle.copy(fontSize = 10.sp), color = CyberGlow)
-                            Text(
-                                String.format(Locale.US, "%.1f hrs · %d pages", thisWeekHours, thisWeekPages),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White
-                            )
-                        }
-                        Surface(shape = RoundedCornerShape(8.dp), color = CyberGlow.copy(alpha = 0.16f)) {
-                            Text(
-                                "${avgDailyMin}m/day avg",
-                                style = MonoMetricStyle,
-                                color = CyberGlow,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HeroMetric("HOURS", String.format(Locale.US, "%.1fh", totalMinutes / 60f), Modifier.weight(1f))
-                        HeroMetric("PAGES", "$totalPages", Modifier.weight(1f))
-                        HeroMetric("DONE", "$finishedBooks", Modifier.weight(1f))
-                        HeroMetric("STREAK", "${curStreak}d", Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-
-        // Secondary 2-col Insight Row
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                InsightTile(
-                    icon = Icons.Outlined.AutoStories,
-                    title = "ACTIVE READING",
-                    value = "$readingBooks volumes",
-                    sub = "${books.size} library · $activeDays active days",
-                    modifier = Modifier.weight(1f)
-                )
-                InsightTile(
-                    icon = Icons.Outlined.LocalFireDepartment,
-                    title = "PEAK STREAK",
-                    value = "$bestStreak days",
-                    sub = "Daily target: $dailyGoal min",
-                    accentColor = OchreAccent,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // Weekly Pages / Hours Bar Chart with Toggle
-        item {
-            val maxPages = (weeklyStats.maxOfOrNull { it.pages } ?: 1).coerceAtLeast(10)
-            val maxMins = (weeklyStats.maxOfOrNull { it.minutes } ?: 1).coerceAtLeast(30)
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, BorderGray),
-                colors = CardDefaults.cardColors(containerColor = CardWhite)
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("WEEKLY OUTPUT", style = MonoMetricStyle, color = AvocadoSage)
-                            Text("Last 8 weeks", style = MaterialTheme.typography.labelSmall, color = MutedGray)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(SurfaceWarm)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            SegmentPill("Pages", showPagesChart) { showPagesChart = true }
-                            SegmentPill("Hours", !showPagesChart) { showPagesChart = false }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth().height(136.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        weeklyStats.forEach { wk ->
-                            val rawVal = if (showPagesChart) wk.pages.toFloat() else (wk.minutes / 60f)
-                            val maxVal = if (showPagesChart) maxPages.toFloat() else (maxMins / 60f)
-                            val barH = ((rawVal / maxVal.coerceAtLeast(0.1f)) * 90f).coerceAtLeast(6f)
-                            val labelTop = if (showPagesChart) "${wk.pages}" else String.format(Locale.US, "%.1f", wk.minutes / 60f)
-
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Bottom,
-                                modifier = Modifier.weight(1f).fillMaxHeight()
-                            ) {
-                                Text(
-                                    labelTop,
-                                    style = MonoMetricStyle.copy(fontSize = 10.sp),
-                                    color = if (wk.isCurrent) InkBlack else MutedGray
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .width(18.dp)
-                                        .height(barH.dp)
-                                        .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
-                                        .background(
-                                            when {
-                                                wk.isCurrent && showPagesChart -> ObsidianHud
-                                                wk.isCurrent -> OchreAccent
-                                                showPagesChart -> AvocadoSoft
-                                                else -> OchreSoft
-                                            }
-                                        )
-                                        .then(
-                                            if (!wk.isCurrent) Modifier.border(
-                                                1.dp,
-                                                (if (showPagesChart) AvocadoSage else OchreAccent).copy(alpha = 0.35f),
-                                                RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp)
-                                            ) else Modifier
-                                        )
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    wk.label,
-                                    style = MonoMetricStyle.copy(fontSize = 10.sp),
-                                    color = if (wk.isCurrent) InkBlack else MutedGray
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 16-Week Reading Heat Map
-        item {
-            val currentMonday = today.with(DayOfWeek.MONDAY)
-            val startMonday = currentMonday.minusWeeks(15)
-
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, BorderGray),
-                colors = CardDefaults.cardColors(containerColor = CardWhite)
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("16-WEEK MATRIX", style = MonoMetricStyle, color = AvocadoSage)
-                            Text("Goal ${dailyGoal}m/day · Tap cell", style = MaterialTheme.typography.labelSmall, color = MutedGray)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("0", style = MonoMetricStyle.copy(fontSize = 9.5.sp), color = MutedGray)
-                            listOf(SurfaceWarm, Color(0xFF99F6E4), AvocadoSage, ObsidianHud).forEach { c ->
-                                Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(c))
-                            }
-                            Text("+", style = MonoMetricStyle.copy(fontSize = 9.5.sp), color = MutedGray)
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(end = 6.dp)
-                        ) {
-                            listOf("M", "", "W", "", "F", "", "S").forEach { lbl ->
-                                Box(modifier = Modifier.height(15.dp), contentAlignment = Alignment.Center) {
-                                    Text(lbl, style = MonoMetricStyle.copy(fontSize = 9.5.sp), color = MutedGray)
-                                }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            for (w in 0 until 16) {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    for (d in 0 until 7) {
-                                        val date = startMonday.plusWeeks(w.toLong()).plusDays(d.toLong())
-                                        val isFuture = date.isAfter(today)
-                                        val stat = statsByDate[date.toString()]
-                                        val mins = stat?.minutes ?: 0
-                                        val color = when {
-                                            isFuture -> Color.Transparent
-                                            mins == 0 -> SurfaceWarm
-                                            mins < (dailyGoal / 2).coerceAtLeast(1) -> Color(0xFF99F6E4)
-                                            mins < dailyGoal -> AvocadoSage
-                                            else -> ObsidianHud
-                                        }
-                                        val isSelected = selectedDay.first == date
-                                        Box(
-                                            modifier = Modifier
-                                                .size(15.dp)
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .background(color)
-                                                .then(
-                                                    when {
-                                                        isSelected -> Modifier.border(1.8.dp, OchreAccent, RoundedCornerShape(3.dp))
-                                                        date == today -> Modifier.border(1.2.dp, InkBlack, RoundedCornerShape(3.dp))
-                                                        else -> Modifier
-                                                    }
-                                                )
-                                                .clickable(enabled = !isFuture) { selectedDay = date to stat }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val selDate = selectedDay.first
-                    val selStat = selectedDay.second
-                    val mins = selStat?.minutes ?: 0
-                    val pctGoal = ((mins * 100) / dailyGoal.coerceAtLeast(1)).coerceAtMost(999)
-                    Surface(shape = RoundedCornerShape(8.dp), color = SurfaceWarm, modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "${selDate.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())}, $selDate",
-                                style = MonoMetricStyle,
-                                color = InkBlack
-                            )
-                            Text(
-                                "$mins min · ${selStat?.pages ?: 0}p ($pctGoal%)",
-                                style = MonoMetricStyle,
-                                color = AvocadoSage
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Genres Breakdown
-        item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("GENRE DISTRIBUTION", style = MonoMetricStyle, color = AvocadoSage)
-                Text("${genreStats.size} tracked", style = MonoMetricStyle, color = MutedGray)
-            }
-        }
-
-        if (genreStats.isEmpty()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = ScreenPadding,
+            verticalArrangement = Arrangement.spacedBy(Space.md)
+        ) {
+            // Hero ink velocity card
             item {
-                Card(shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, BorderGray), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
+                FolioCard(tone = CardTone.Ink, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                            Eyebrow("This Week", color = Folio.Lime)
+                            Text(
+                                text = "$thisWeekPages pages",
+                                style = MetricStyle.copy(fontSize = 32.sp),
+                                color = Folio.OnInk
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.1f hrs · %d min/day avg", thisWeekHours, avgDailyMin),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Folio.OnInkFaint
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Folio.OnInk.copy(alpha = 0.12f)
+                        ) {
+                            Eyebrow(
+                                text = "${curStreak}d streak",
+                                color = Folio.Lime,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = Space.xs),
+                        horizontalArrangement = Arrangement.spacedBy(Space.md)
+                    ) {
+                        StatTile("Best Streak", "$bestStreak", unit = "d", modifier = Modifier.weight(1f), onInk = true)
+                        StatTile("Finished", "$finishedBooks", unit = "/ $yearlyGoal", modifier = Modifier.weight(1f), onInk = true)
+                        StatTile("Active", "$readingBooks", unit = "books", modifier = Modifier.weight(1f), onInk = true)
+                        StatTile("Total", "${totalMinutes / 60}", unit = "hrs", modifier = Modifier.weight(1f), onInk = true)
+                    }
+                }
+            }
+
+            // Yearly goal progress
+            item {
+                FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Eyebrow("Yearly Book Goal", color = Folio.Leaf)
+                        Text("$finishedBooks of $yearlyGoal books", style = MaterialTheme.typography.labelLarge, color = Folio.Ink)
+                    }
+                    ProgressLine(progress = if (yearlyGoal > 0) finishedBooks.toFloat() / yearlyGoal else 0f)
                     Text(
-                        "Sync books or fetch metadata to populate genre & reading-hour breakdowns.",
-                        color = MutedGray,
+                        text = "$totalPages lifetime pages across $activeDays active reading days",
                         style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(14.dp)
+                        color = Folio.InkFaint
                     )
                 }
             }
-        } else {
-            val maxHours = genreStats.maxOf { it.hours }.coerceAtLeast(1f)
-            val totalGenreHours = genreStats.sumOf { it.hours.toDouble() }.toFloat().coerceAtLeast(0.1f)
-            items(genreStats) { gs ->
-                val sharePct = ((gs.hours / totalGenreHours) * 100f).toInt()
-                Card(
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, BorderGray),
-                    colors = CardDefaults.cardColors(containerColor = CardWhite)
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(gs.genre, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+
+            // 12-week heatmap
+            item {
+                SectionLabel("12-Week Activity")
+                FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    val currentMonday = remember(today) { today.with(DayOfWeek.MONDAY) }
+                    val startMonday = remember(currentMonday) { currentMonday.minusWeeks(11) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.width(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf("M", "T", "W", "T", "F", "S", "S").forEach { d ->
+                                Box(Modifier.height(14.dp), contentAlignment = Alignment.Center) {
+                                    Eyebrow(d, color = Folio.InkFaint)
+                                }
+                            }
+                        }
+                        for (w in 0 until 12) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                for (dow in 0 until 7) {
+                                    val date = startMonday.plusWeeks(w.toLong()).plusDays(dow.toLong())
+                                    val row = statsByDate[date.toString()]
+                                    val mins = row?.minutes ?: 0
+                                    val isSel = selectedDay.first == date
+                                    val cellColor = when {
+                                        date.isAfter(today) -> Color.Transparent
+                                        mins >= dailyGoal -> Folio.Ink
+                                        mins >= (dailyGoal / 2).coerceAtLeast(10) -> Folio.Leaf
+                                        mins > 0 -> Folio.Lime
+                                        else -> Folio.PaperSunken
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(1f)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(cellColor)
+                                            .then(
+                                                if (isSel) Modifier.border(2.dp, Folio.Clay, RoundedCornerShape(4.dp))
+                                                else Modifier
+                                            )
+                                            .clickable(enabled = !date.isAfter(today)) {
+                                                selectedDay = date to row
+                                            }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = Folio.PaperSunken,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val (d, r) = selectedDay
+                        val dayLabel = "${d.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault())}, ${d.month.getDisplayName(TextStyle.SHORT, Locale.getDefault())} ${d.dayOfMonth}"
+                        Row(
+                            Modifier.padding(horizontal = Space.md, vertical = Space.sm),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(dayLabel, style = MaterialTheme.typography.titleSmall, color = Folio.Ink)
                             Text(
-                                "${gs.bookCount} bk · ${String.format(Locale.US, "%.1fh", gs.hours)} ($sharePct%)",
-                                style = MonoMetricStyle,
-                                color = MutedGray
+                                "${r?.minutes ?: 0} min · ${r?.pages ?: 0} pages",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Folio.Leaf
                             )
                         }
-                        LinearProgressIndicator(
-                            progress = { (gs.hours / maxHours).coerceIn(0.04f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
-                            color = AvocadoSage,
-                            trackColor = SurfaceWarm
-                        )
+                    }
+                }
+            }
+
+            // 8-week bar chart
+            item {
+                SectionLabel("8-Week Trend")
+                FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedControl(
+                        options = listOf("Pages", "Minutes"),
+                        selectedIndex = chartTab,
+                        onSelect = { chartTab = it }
+                    )
+                    val maxVal = remember(weeklyStats, chartTab) {
+                        weeklyStats.maxOfOrNull { if (chartTab == 0) it.pages else it.minutes }?.coerceAtLeast(1) ?: 1
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(128.dp).padding(top = Space.sm),
+                        horizontalArrangement = Arrangement.spacedBy(Space.sm),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        weeklyStats.forEach { ws ->
+                            val v = if (chartTab == 0) ws.pages else ws.minutes
+                            val frac = (v.toFloat() / maxVal.toFloat()).coerceIn(0.06f, 1f)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Bottom
+                            ) {
+                                if (v > 0) {
+                                    Text("$v", style = MaterialTheme.typography.labelSmall, color = Folio.InkSoft, maxLines = 1)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.7f)
+                                        .height((84f * frac).dp)
+                                        .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
+                                        .background(if (ws.isCurrent) Folio.Leaf else Folio.Ink.copy(alpha = 0.78f))
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Eyebrow(ws.label, color = if (ws.isCurrent) Folio.Leaf else Folio.InkFaint)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Genre / Category breakdown
+            if (genreStats.isNotEmpty()) {
+                item {
+                    SectionLabel("Library Breakdown")
+                    FolioCard(modifier = Modifier.fillMaxWidth()) {
+                        val maxHours = genreStats.maxOf { it.hours }.coerceAtLeast(0.1f)
+                        genreStats.take(6).forEach { gs ->
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        gs.genre,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = Folio.Ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        String.format(Locale.US, "%d books · %.1f h", gs.bookCount, gs.hours),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Folio.InkFaint
+                                    )
+                                }
+                                ProgressLine(progress = (gs.hours / maxHours).coerceIn(0.05f, 1f))
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun HeroMetric(label: String, value: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(8.dp),
-        color = Color.White.copy(alpha = 0.08f)
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
-            Text(value, style = MaterialTheme.typography.titleMedium, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
-            Text(label, style = MonoMetricStyle.copy(fontSize = 9.5.sp), color = CyberGlow, maxLines = 1)
-        }
-    }
-}
-
-@Composable
-private fun InsightTile(
-    icon: ImageVector,
-    title: String,
-    value: String,
-    sub: String,
-    modifier: Modifier = Modifier,
-    accentColor: Color = AvocadoSage
-) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, BorderGray),
-        colors = CardDefaults.cardColors(containerColor = CardWhite)
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(15.dp))
-                Text(title, style = MonoMetricStyle.copy(fontSize = 10.sp), color = MutedGray)
-            }
-            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(sub, style = MaterialTheme.typography.labelSmall, color = MutedGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-@Composable
-private fun SegmentPill(label: String, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = if (selected) ObsidianHud else Color.Transparent,
-        modifier = Modifier.clickable(onClick = onClick)
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) CyberGlow else MutedGray,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-        )
     }
 }
