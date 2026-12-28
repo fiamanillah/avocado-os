@@ -182,6 +182,7 @@ void AvocadoApp::process_gdrive_download_tick(uint32_t now_ms) {
             haptic(HapticEvent::Confirm, HapticSource::Any);
             transfer_status_ = "Downloaded '" + fs::path(saved).filename().string() + "' · Ready to read";
             enqueue_book_precache(saved);
+            incoming_fs_changed_.store(true, std::memory_order_release);
             process_incoming_transfers_tick();
         } else {
             transfer_status_ = "Download failed: " + err;

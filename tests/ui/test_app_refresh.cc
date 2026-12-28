@@ -513,6 +513,57 @@ static void test_touch_lock_and_plugin_manager() {
     TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
 }
 
+static void test_companion_api_tick_and_digests() {
+    avocado::test::TempDir tmp("avocado_test_companion_api");
+    make_sample_txt_book(tmp, "books/Alpha.txt");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    int code = 0;
+    std::string ctype, body;
+    // Manifest returns valid TSV without probes
+    TEST_CHECK(app.companion_api_request("GET", "/api/sync/manifest", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("Alpha.txt") != std::string::npos);
+
+    // Progress push + tick() MUST NOT self-deadlock on companion_mu_
+    code = 0;
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/sync/progress?book=Alpha.txt&pct=45&ch=1&pg=2&ts=1700000500&force=1", "",
+        code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("\"ok\":true") != std::string::npos);
+    app.tick(2600);
+
+    // Highlight add sets dirty My Clippings & exposes quote in /api/clippings
+    code = 0;
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/clippings/add",
+        "book=Alpha.txt\nch=1\npg=2\nts=1700000600\ntext=Audit quote\nnote=Note one\n",
+        code, ctype, body));
+    TEST_CHECK(code == 200);
+    app.tick(2700);
+    code = 0;
+    TEST_CHECK(app.companion_api_request("GET", "/api/clippings", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("Audit quote") != std::string::npos);
+
+    // Metadata update commits atomically to book_meta.tsv & My Clippings flushes after cooldown
+    code = 0;
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/book/meta?path=Alpha.txt",
+        "title=Alpha Edited\nauthor=Tester\n",
+        code, ctype, body));
+    TEST_CHECK(code == 200);
+    app.tick(4500);
+    TEST_CHECK(std::filesystem::exists(tmp.str() + "/My Clippings.txt"));
+    TEST_CHECK(std::filesystem::exists(tmp.str() + "/metalio/e-ink/settings/book_meta.tsv"));
+
+    app.on_key(avocado::HardwareKey::BezelHome, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -531,6 +582,7 @@ int main() {
     TEST_CASE("reader_exit_requests_clean_gc", test_reader_exit_requests_clean_gc);
     TEST_CASE("face_down_auto_sleep_and_usb_eject_loading", test_face_down_auto_sleep_and_usb_eject_loading);
     TEST_CASE("touch_lock_and_plugin_manager", test_touch_lock_and_plugin_manager);
+    TEST_CASE("companion_api_tick_and_digests", test_companion_api_tick_and_digests);
 
     reset_lvgl_layers();
     lv_deinit();

@@ -115,8 +115,8 @@ class UsbOtgDeviceTransport(
         )
     }
 
-    override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> = withContext(Dispatchers.IO) {
-        val r = rootDoc() ?: return@withContext emptyList()
+    override suspend fun fetchLibraryResult(offset: Int, limit: Int): Result<List<BookEntity>> = withContext(Dispatchers.IO) {
+        val r = rootDoc() ?: return@withContext Result.failure(java.io.IOException("USB OTG drive disconnected"))
         val settingsDir = findPath(r, "metalio/e-ink/settings")
         val catRows = readText(settingsDir?.findFile("categories.tsv"))
             ?.let { TsvSyncCodec.parseCategoriesTsv(it) }
@@ -134,7 +134,8 @@ class UsbOtgDeviceTransport(
             }
         }
 
-        val booksDir = r.findFile("books") ?: return@withContext emptyList()
+        val booksDir = r.findFile("books")
+            ?: return@withContext Result.failure(java.io.IOException("USB OTG books directory unavailable"))
         val allFiles = mutableListOf<Triple<DocumentFile, String, String>>()
         fun collectWalk(dir: DocumentFile, prefix: String) {
             for (child in dir.listFiles()) {
@@ -152,33 +153,40 @@ class UsbOtgDeviceTransport(
         val sliced = allFiles.sortedBy { it.third.lowercase() }
             .let { list -> if (limit > 0) list.drop(offset.coerceAtLeast(0)).take(limit) else list }
 
-        sliced.map { (child, nm, rel) ->
-            val hash = posHashForRel(rel, posMap)
-            val pos = posMap[hash]
-            val cr = catRows[rel]
-            BookEntity(
-                relPath = rel,
-                fileName = nm,
-                title = pos?.bookTitle?.ifBlank { nm.substringBeforeLast('.') } ?: nm.substringBeforeLast('.'),
-                author = "Unknown Author",
-                category = cr?.category ?: rel.substringBefore('/', "Uncategorized").let { if (it == rel) "Uncategorized" else it },
-                series = cr?.series.orEmpty(),
-                seriesIndex = cr?.seriesIndex ?: 0f,
-                genresCsv = cr?.genres.orEmpty(),
-                progressPct = pos?.progressPct ?: 0,
-                chapterIdx = pos?.chapterIdx ?: 0,
-                pageIdx = pos?.pageIdx ?: 0,
-                readingSeconds = pos?.readingSeconds ?: 0L,
-                finished = pos?.finished ?: false,
-                updatedTs = pos?.updatedTs ?: (child.lastModified() / 1000L),
-                bookmarkCount = pos?.bookmarkCount ?: 0,
-                highlightCount = pos?.highlights?.size ?: 0,
-                sizeBytes = child.length(),
-                bookHash = hash,
-                onDevice = true
-            )
-        }
+        Result.success(
+            sliced.map { (child, nm, rel) ->
+                val normRel = rel.replace('\\', '/').trimStart('/')
+                val relHash = TsvSyncCodec.fnv1a64FilenameHex(normRel)
+                val posKey = posHashForRel(rel, posMap)
+                val pos = posMap[posKey]
+                val cr = catRows[rel]
+                BookEntity(
+                    relPath = rel,
+                    fileName = nm,
+                    title = pos?.bookTitle?.ifBlank { nm.substringBeforeLast('.') } ?: nm.substringBeforeLast('.'),
+                    author = "Unknown Author",
+                    category = cr?.category ?: rel.substringBefore('/', "Uncategorized").let { if (it == rel) "Uncategorized" else it },
+                    series = cr?.series.orEmpty(),
+                    seriesIndex = cr?.seriesIndex ?: 0f,
+                    genresCsv = cr?.genres.orEmpty(),
+                    progressPct = pos?.progressPct ?: 0,
+                    chapterIdx = pos?.chapterIdx ?: 0,
+                    pageIdx = pos?.pageIdx ?: 0,
+                    readingSeconds = pos?.readingSeconds ?: 0L,
+                    finished = pos?.finished ?: false,
+                    updatedTs = pos?.updatedTs ?: (child.lastModified() / 1000L),
+                    bookmarkCount = pos?.bookmarkCount ?: 0,
+                    highlightCount = pos?.highlights?.size ?: 0,
+                    sizeBytes = child.length(),
+                    bookHash = relHash,
+                    onDevice = true
+                )
+            }
+        )
     }
+
+    override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> =
+        fetchLibraryResult(offset, limit).getOrDefault(emptyList())
 
     override suspend fun fetchClippings(): List<ClippingEntity> = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext emptyList()
@@ -407,7 +415,7 @@ class UsbOtgDeviceTransport(
         val r = rootDoc() ?: return@withContext false
         val appDir = ensureDir(r, "apps/$id") ?: return@withContext false
         val elfBytes = runCatching {
-            OkHttpClient().newCall(Request.Builder().url(elfUrl).build()).execute().use { resp ->
+            DeviceDiscovery.sharedInternetClient().newCall(Request.Builder().url(elfUrl).build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.bytes() else null
             }
         }.getOrNull() ?: return@withContext false
@@ -514,6 +522,24 @@ class UsbOtgDeviceTransport(
         return total
     }
 
+    private fun resolveOpfCoverHref(opfXml: String): String {
+        val epub3 = Regex("""properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(opfXml)?.groupValues?.getOrNull(1)
+            ?: Regex("""href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']""", RegexOption.IGNORE_CASE)
+                .find(opfXml)?.groupValues?.getOrNull(1)
+        if (!epub3.isNullOrBlank()) return epub3.substringAfterLast('/')
+        val coverId = Regex("""<meta[^>]*name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(opfXml)?.groupValues?.getOrNull(1).orEmpty()
+        if (coverId.isNotBlank()) {
+            val hrefById = Regex("""<item[^>]*id=["']${Regex.escape(coverId)}["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(opfXml)?.groupValues?.getOrNull(1)
+                ?: Regex("""<item[^>]*href=["']([^"']+)["'][^>]*id=["']${Regex.escape(coverId)}["']""", RegexOption.IGNORE_CASE)
+                    .find(opfXml)?.groupValues?.getOrNull(1)
+            if (!hrefById.isNullOrBlank()) return hrefById.substringAfterLast('/')
+        }
+        return coverId
+    }
+
     override suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
         withContext(Dispatchers.IO) {
             val r = rootDoc() ?: return@withContext null to null
@@ -540,8 +566,7 @@ class UsbOtgDeviceTransport(
                                 }
                                 (opfPath.isNotEmpty() && e.name == opfPath) || (opfPath.isEmpty() && nm.endsWith(".opf")) -> {
                                     opfXml = zis.readBytes().toString(Charsets.UTF_8)
-                                    coverHint = Regex("""<meta[^>]*name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                                        .find(opfXml)?.groupValues?.getOrNull(1).orEmpty()
+                                    coverHint = resolveOpfCoverHref(opfXml)
                                 }
                                 nm.endsWith(".html") || nm.endsWith(".xhtml") || nm.endsWith(".htm") -> {
                                     val sz = e.size
@@ -629,11 +654,7 @@ class UsbOtgDeviceTransport(
                         when {
                             low.endsWith(".opf") -> {
                                 val xml = zis.readBytes().toString(Charsets.UTF_8)
-                                coverHint = Regex("""properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                                    .find(xml)?.groupValues?.getOrNull(1)
-                                    ?: Regex("""href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']""", RegexOption.IGNORE_CASE)
-                                        .find(xml)?.groupValues?.getOrNull(1)
-                                    ?: ""
+                                coverHint = resolveOpfCoverHref(xml)
                             }
                             (low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png")) && low.contains("cover") -> {
                                 val bytes = zis.readBytes()

@@ -50,6 +50,7 @@ import com.avocado.companion.ui.components.SegmentedControl
 import com.avocado.companion.ui.components.Space
 import com.avocado.companion.ui.components.StatTile
 import com.avocado.companion.ui.components.StatusPill
+import com.avocado.companion.ui.components.ToggleRow
 import com.avocado.companion.ui.theme.Folio
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,6 +80,7 @@ fun DeviceScreen(
 ) {
     val wifiToken by vm.wifiToken.collectAsState()
     val localFolderLabel by vm.localFolderLabel.collectAsState()
+    val lightSyncOnly by vm.lightSyncOnly.collectAsState()
     var urlInput by remember(wifiUrl) { mutableStateOf(wifiUrl) }
     var tokenInput by remember(wifiToken) { mutableStateOf(if (wifiToken.length >= 16) "" else wifiToken) }
     var activeWorkspace by remember { mutableStateOf("Transfer") }
@@ -286,6 +288,12 @@ fun DeviceScreen(
                             SendBookWorkspace(vm = vm, availableCategories = availableCategories)
                             FolioCard(modifier = Modifier.fillMaxWidth()) {
                                 Eyebrow("Maintenance", color = Folio.InkSoft)
+                                ToggleRow(
+                                    title = "Light Background Sync",
+                                    subtitle = "Only sync progress, highlights & index on connect (saves e-reader battery)",
+                                    checked = lightSyncOnly,
+                                    onCheckedChange = { vm.setLightSyncOnly(it) }
+                                )
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
                                     FolioButton(
                                         text = "Enrich All",

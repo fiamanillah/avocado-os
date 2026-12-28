@@ -42,8 +42,10 @@ public:
                StatusCallback on_status = nullptr, PrecacheCallback on_precache = nullptr,
                OtaCallback on_ota = nullptr, FsChangedCallback on_fs_changed = nullptr,
                ApiCallback on_api = nullptr, bool require_auth = true);
+    void request_stop();
     void stop();
-    bool is_running() const { return running_.load(); }
+    bool is_running() const { return running_.load(std::memory_order_acquire); }
+    bool stop_requested() const { return stop_requested_.load(std::memory_order_acquire); }
 
     uint16_t port() const { return port_; }
     std::string url() const;
@@ -97,6 +99,7 @@ private:
     std::mutex client_fd_mu_;
     std::mutex stop_mu_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> stop_requested_{false};
     std::atomic<int> uploads_{0};
     std::atomic<uint32_t> requests_{0};
     mutable std::mutex last_mu_;

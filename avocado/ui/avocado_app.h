@@ -396,6 +396,7 @@ private:
     void process_transfer_start_tick(uint32_t now_ms);
     void start_kosync_pull_async(const std::string& path);
     void process_kosync_pull_tick();
+    void process_kosync_push_tick();
     void show_kosync_resume_dialog(const KoSyncProgress& remote);
     void close_kosync_resume_dialog();
     void apply_kosync_remote_progress(const KoSyncProgress& remote);
@@ -506,6 +507,9 @@ private:
     void begin_power_off();
     void execute_key_action(KeyAction action);
     void stop_transfer_services();
+    void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer);
+    void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
+    void refresh_sync_digests_locked();
     void gdrive_enter_folder(const std::string& name, const std::string& id);
     void gdrive_refresh_current();
     void process_gdrive_list_tick();
@@ -559,7 +563,6 @@ private:
     lv_obj_t* gdrive_dl_sub_lbl_ = nullptr;
     lv_obj_t* gdrive_dl_row_bar_ = nullptr;
     UiShaper ui_shaper_;
-    std::string pending_ota_bin_;
     bool is_usb_msc_active() const {
         auto s = hal_.usb_msc_state();
         return s == UsbMscState::ConnectedHost || s == UsbMscState::LocalIdle;
@@ -572,11 +575,11 @@ private:
     UsbMscState last_usb_msc_state_ = UsbMscState::Off;
     uint32_t bt_idle_since_ms_ = 0;
     uint32_t wifi_idle_since_ms_ = 0;
-    bool wifi_on_demand_ = false;
     uint32_t last_accel_poll_ms_ = 0;
     std::string kosync_status_;
     bool kosync_verified_ = false;
     KoSyncPullJob kosync_pull_job_;
+    KoSyncPushJob kosync_push_job_;
     KoSyncProgress kosync_pending_remote_{};
     lv_obj_t* kosync_dialog_backdrop_ = nullptr;
 
@@ -737,9 +740,10 @@ private:
     bool pidx_dirty_ = false;
     bool clippings_dirty_ = false;
     uint32_t clippings_dirty_ms_ = 0;
+    std::atomic<bool> my_clippings_dirty_{false};
+    std::atomic<uint32_t> my_clippings_dirty_ms_{0};
     bool wifi_scan_attempted_ = false;
     std::atomic<bool> incoming_fs_changed_{false};
-    std::string ota_pending_msg_;
     std::string ota_github_status_;
     std::string ota_github_tag_;
     std::string ota_github_bin_url_;
@@ -881,7 +885,9 @@ private:
                               const std::string& body, int& out_code,
                               std::string& out_ctype, std::string& out_body);
     std::mutex companion_mu_;
+    mutable std::mutex cfg_snap_mu_;
     DeviceConfig companion_cfg_snapshot_;
+    bool companion_forget_pending_ = false;
     std::mutex incoming_mu_;
     std::vector<std::string> incoming_books_;
     std::vector<std::pair<std::string, std::string>> incoming_cfg_;
@@ -890,6 +896,9 @@ private:
     bool pending_wifi_off_ = false;
     std::string web_status_json_;
     std::atomic<uint32_t> sync_rev_{1};
+    std::atomic<uint64_t> sync_books_sig_{0};
+    std::atomic<uint64_t> sync_state_sig_{0};
+    std::atomic<uint64_t> sync_clip_sig_{0};
     uint32_t boot_session_id_ = 1;
     uint32_t last_http_burst_ms_ = 0;
     bool library_retry_render_ = false;

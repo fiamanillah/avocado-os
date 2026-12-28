@@ -241,6 +241,16 @@ bool BookProgressStore::load(const std::string& book_path, BookProgress& out) co
             }
         }
     }
+    auto compute_hl_sig = [](const BookProgress& bp) -> uint64_t {
+        uint64_t h = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
+        for (const auto& hl : bp.highlights) {
+            h ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
+            for (unsigned char c : hl.text) { h ^= c; h *= 1099511628211ULL; }
+            h ^= 0xffULL;
+            for (unsigned char c : hl.note) { h ^= c; h *= 1099511628211ULL; }
+        }
+        return h;
+    };
     const bool started = ok && (out.progress_pct > 0 || out.chapter_idx > 0 || out.page_idx > 0 || out.finished);
     summary_cache_[key] = {ok ? out.progress_pct : static_cast<uint8_t>(0),
                            ok ? out.updated_ts : 0ull,
@@ -251,7 +261,8 @@ bool BookProgressStore::load(const std::string& book_path, BookProgress& out) co
                            ok && out.finished,
                            ok,
                            ok ? out.chapter_idx : 0,
-                           ok ? out.page_idx : 0};
+                           ok ? out.page_idx : 0,
+                           ok ? compute_hl_sig(out) : 0ull};
     return ok;
 }
 
@@ -301,7 +312,8 @@ void BookProgressStore::cache_summary(const std::string& book_path, uint8_t pct,
     bool fin = (it != summary_cache_.end()) ? it->second.finished : (pct >= 100);
     int ch = (it != summary_cache_.end()) ? it->second.chapter_idx : 0;
     int pg = (it != summary_cache_.end()) ? it->second.page_idx : 0;
-    summary_cache_[key] = {pct, ts, bm, rsec, hcnt, pct > 0 || fin, fin, true, ch, pg};
+    uint64_t prev_hsig = (it != summary_cache_.end()) ? it->second.hl_sig : 0ull;
+    summary_cache_[key] = {pct, ts, bm, rsec, hcnt, pct > 0 || fin, fin, true, ch, pg, prev_hsig};
 }
 
 void BookProgressStore::preload_dir() const {
@@ -323,14 +335,22 @@ void BookProgressStore::preload_dir() const {
 
         BookProgress bp;
         if (!parse_pos_file(it->path().string(), bp)) continue;
+        uint64_t hsig = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
+        for (const auto& hl : bp.highlights) {
+            hsig ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
+            for (unsigned char c : hl.text) { hsig ^= c; hsig *= 1099511628211ULL; }
+            hsig ^= 0xffULL;
+            for (unsigned char c : hl.note) { hsig ^= c; hsig *= 1099511628211ULL; }
+        }
         const bool started = (bp.progress_pct > 0 || bp.chapter_idx > 0 || bp.page_idx > 0 || bp.finished);
         const BookProgressStore::SummaryEntry se{
             bp.progress_pct, bp.updated_ts, static_cast<uint16_t>(bp.bookmarks.size()),
             bp.reading_seconds, static_cast<uint16_t>(bp.highlights.size()),
-            started, bp.finished, true, bp.chapter_idx, bp.page_idx};
-        summary_cache_[it->path().stem().string()] = se;
+            started, bp.finished, true, bp.chapter_idx, bp.page_idx, hsig};
         if (!bp.book_path.empty()) {
             summary_cache_[hash_book_filename(bp.book_path)] = se;
+        } else {
+            summary_cache_[it->path().stem().string()] = se;
         }
     }
 }
@@ -428,10 +448,17 @@ bool BookProgressStore::save(const std::string& book_path, const BookProgress& p
                      std::chrono::system_clock::now().time_since_epoch())
                      .count());
         }
+        uint64_t hsig = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(prog.highlights.size());
+        for (const auto& hl : prog.highlights) {
+            hsig ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
+            for (unsigned char c : hl.text) { hsig ^= c; hsig *= 1099511628211ULL; }
+            hsig ^= 0xffULL;
+            for (unsigned char c : hl.note) { hsig ^= c; hsig *= 1099511628211ULL; }
+        }
         summary_cache_[hash_book_filename(book_path)] = {
             prog.progress_pct, ts, static_cast<uint16_t>(prog.bookmarks.size()),
             prog.reading_seconds, static_cast<uint16_t>(prog.highlights.size()),
-            started, prog.finished, true, prog.chapter_idx, prog.page_idx};
+            started, prog.finished, true, prog.chapter_idx, prog.page_idx, hsig};
     }
     return ok;
 }

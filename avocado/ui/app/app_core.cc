@@ -147,8 +147,28 @@ uint64_t AvocadoApp::rtc_epoch_sec() const {
 }
 
 void AvocadoApp::sync_companion_cfg_snapshot() {
-    std::lock_guard<std::mutex> lk(companion_mu_);
+    std::lock_guard<std::mutex> lk(cfg_snap_mu_);
+    std::vector<PairedDeviceEntry> pending_paired;
+    if (!companion_forget_pending_) {
+        for (const auto& pd : companion_cfg_snapshot_.paired_devices) {
+            bool known = false;
+            for (const auto& c : cfg_.paired_devices) {
+                if (!pd.token.empty() && c.token == pd.token) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) pending_paired.push_back(pd);
+        }
+    }
     companion_cfg_snapshot_ = cfg_;
+    if (companion_forget_pending_) {
+        companion_cfg_snapshot_.paired_devices.clear();
+    } else {
+        for (const auto& pd : pending_paired) {
+            companion_cfg_snapshot_.add_paired_device(pd.id, pd.name, pd.token);
+        }
+    }
 }
 
 void AvocadoApp::save_config() {
@@ -227,10 +247,15 @@ void AvocadoApp::flush_pending_saves(bool force) {
     }
     if (stats_store_.is_dirty() &&
         (force || static_cast<int32_t>(last_tick_ms_ - stats_dirty_ms_) >= 5000)) {
-        if (stats_store_.save()) {
-            stats_dirty_ms_ = 0;
-        } else {
-            stats_dirty_ms_ = last_tick_ms_;  // Back off 5 s on transient SD error
+        std::unique_lock<std::mutex> clk(companion_mu_, std::defer_lock);
+        if (force) clk.lock();
+        else (void)clk.try_lock();
+        if (clk.owns_lock()) {
+            if (stats_store_.save()) {
+                stats_dirty_ms_ = 0;
+            } else {
+                stats_dirty_ms_ = last_tick_ms_;  // Back off 5 s on transient SD error
+            }
         }
     }
     if (clippings_dirty_ &&
@@ -240,6 +265,17 @@ void AvocadoApp::flush_pending_saves(bool force) {
         progress_store_.sync_book_clippings_files(hal_.sd_root(),
                                                   book_.is_open() ? book_.meta().path : std::string(),
                                                   book_prog_);
+    }
+    if (my_clippings_dirty_.load(std::memory_order_acquire) &&
+        (force || (last_tick_ms_ >= last_http_burst_ms_ && (last_tick_ms_ - last_http_burst_ms_) >= 1500u &&
+                   static_cast<int32_t>(last_tick_ms_ - my_clippings_dirty_ms_.load(std::memory_order_relaxed)) >= 1500))) {
+        std::unique_lock<std::mutex> clk(companion_mu_, std::defer_lock);
+        if (force) clk.lock();
+        else (void)clk.try_lock();
+        if (clk.owns_lock()) {
+            my_clippings_dirty_.store(false, std::memory_order_release);
+            progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
+        }
     }
 }
 
@@ -442,8 +478,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             (last_http_burst_ms_ == 0 || now_ms < last_http_burst_ms_ ||
              (now_ms - last_http_burst_ms_) >= 300000u)) {
             log_event("power", "Transfer idle 5 min -> Wi-Fi & server stopped");
-            stop_transfer_services();
-            show_screen(ScreenId::Home, -1, false);
+            stop_transfer_services_async(ScreenId::Home);
             return;
         }
     }
@@ -806,9 +841,10 @@ void AvocadoApp::tick(uint32_t now_ms) {
     flush_pending_saves(false);
     process_transfer_start_tick(now_ms);
     if (screen_ == ScreenId::Transfer && transfer_mode_ == 2 &&
+        !web_drop_.is_running() &&
         !transfer_start_pending_ && !transfer_start_job_.active.load(std::memory_order_relaxed) &&
         !hal_.epd_busy() &&
-        (last_transfer_ip_poll_ms_ == 0 || now_ms - last_transfer_ip_poll_ms_ >= 500u)) {
+        (last_transfer_ip_poll_ms_ == 0 || now_ms - last_transfer_ip_poll_ms_ >= 1500u)) {
         last_transfer_ip_poll_ms_ = now_ms;
         std::string cur_ip = hal_.local_ip();
         if (cur_ip != last_transfer_ip_) {
@@ -827,6 +863,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
     process_gdrive_download_tick(now_ms);
     process_async_radio_jobs_tick(now_ms);
     process_kosync_pull_tick();
+    process_kosync_push_tick();
     process_lazy_covers_tick();
     // Priority-ordered reader pre-render (+1, -1, +2, -2) & current-chapter pagination (strictly gated on idle EPD + no pending input).
     // Fills all 4 adjacent pages inside the post-turn 320 MHz burst, then lets CPU drop to 40-53 MHz idle.
@@ -984,10 +1021,15 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
                                 !(last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
                                   (last_tick_ms_ - last_activity_ms_) < 500u);
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::BookLoading || screen_ == ScreenId::Loading ||
-        audio_player_.state().playing || recorder_.state() != RecorderState::Idle ||
+        recorder_.state() != RecorderState::Idle ||
         reader_repaginate_pending_ || reader_refresh_only_pending_ ||
         !pending_covers_.empty() || precache_ready || library_retry_render_ ||
         transfer_start_pending_ ||
+        (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
+         (last_tick_ms_ - last_activity_ms_) < 350u)) {
+        return 10u;
+    }
+    const bool any_net_job =
         transfer_start_job_.active.load(std::memory_order_relaxed) ||
         gdrive_job_.active.load(std::memory_order_relaxed) ||
         gdrive_list_job_.active.load(std::memory_order_relaxed) ||
@@ -996,17 +1038,19 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         bt_job_.active.load(std::memory_order_relaxed) ||
         ntp_job_.active.load(std::memory_order_relaxed) ||
         kosync_pull_job_.active.load(std::memory_order_relaxed) ||
-        (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
-         (last_tick_ms_ - last_activity_ms_) < 350u)) {
-        return 10u;
-    }
+        kosync_push_job_.active.load(std::memory_order_relaxed);
+    if (any_net_job) return 80u;
+    if (audio_player_.state().playing) return 250u;
     // Wake cleanly at the exact next minute boundary while awake (zero idle 500 ms polling).
     const uint32_t sec = static_cast<uint32_t>(std::clamp(last_clock_sec_, 0, 59));
     uint32_t wait_ms = (60u - sec) * 1000u + 50u;
-    if (progress_dirty_ || config_dirty_ || keys_dirty_ || stats_store_.is_dirty() || clippings_dirty_) {
+    if (progress_dirty_ || config_dirty_ || keys_dirty_ || stats_store_.is_dirty() ||
+        clippings_dirty_ || my_clippings_dirty_.load(std::memory_order_relaxed)) {
         wait_ms = std::min<uint32_t>(wait_ms, 500u);
     }
-    if (vol_toast_ || (screen_ == ScreenId::Transfer && transfer_mode_ == 2) ||
+    if (vol_toast_ ||
+        (screen_ == ScreenId::Transfer && transfer_mode_ == 2 && !web_drop_.is_running() &&
+         hal_.wifi_enabled() && last_transfer_ip_.empty()) ||
         (screen_ == ScreenId::SettingsDetail && settings_detail_ == 10) ||
         (screen_ == ScreenId::SettingsDetail && settings_detail_ == 4)) {
         wait_ms = std::min<uint32_t>(wait_ms, 500u);

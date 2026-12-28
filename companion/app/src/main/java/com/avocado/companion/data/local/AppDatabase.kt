@@ -41,6 +41,9 @@ interface BookDao {
     @Query("DELETE FROM books WHERE relPath = :relPath")
     suspend fun deleteByRelPath(relPath: String)
 
+    @Query("DELETE FROM books WHERE relPath IN (:relPaths)")
+    suspend fun deleteByRelPaths(relPaths: List<String>)
+
     @Query("DELETE FROM books WHERE onDevice = 1 AND relPath NOT IN (:keepPaths)")
     suspend fun deleteMissingDeviceBooks(keepPaths: List<String>)
 

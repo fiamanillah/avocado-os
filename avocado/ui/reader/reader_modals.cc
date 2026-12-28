@@ -192,25 +192,65 @@ void AvocadoApp::reader_run_kosync() {
         reader_toast_ = "Configure KOReader Sync in Settings first";
         return;
     }
-    std::string hash = cfg_.kosync_match_filename
-                           ? KoSyncClient::document_filename_md5(cfg_.current_book_path)
-                           : KoSyncClient::document_partial_md5(cfg_.current_book_path);
-    KoSyncProgress p;
-    p.document_hash = hash;
-    p.progress_xpath = "ch" + std::to_string(cur_chapter_) + "p" + std::to_string(cur_page_);
-    p.percentage = cfg_.current_book_progress / 100.0f;
-    std::string err;
-    bool was_on = false;
-    if (!ensure_wifi_connected_brief(was_on)) {
-        if (was_on) hal_.set_wifi_enabled(false);
-        kosync_status_ = "Sync failed: No Wi-Fi connection";
-        reader_toast_ = kosync_status_;
+    if (kosync_push_job_.active.load(std::memory_order_acquire)) {
+        reader_toast_ = "Sync already running...";
         return;
     }
-    bool ok = KoSyncClient::push_progress(hal_, cfg_.kosync_url, cfg_.kosync_user, cfg_.kosync_pass, p, &err);
-    if (was_on) hal_.set_wifi_enabled(false);
-    kosync_status_ = ok ? ("Synced (" + hash.substr(0, 8) + "…)") : ("Sync failed: " + err);
-    reader_toast_ = kosync_status_;
+    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
+    kosync_push_job_.cancel.store(false, std::memory_order_relaxed);
+    kosync_push_job_.done.store(false, std::memory_order_relaxed);
+    kosync_push_job_.status.clear();
+    kosync_push_job_.active.store(true, std::memory_order_release);
+
+    const std::string book_path = cfg_.current_book_path;
+    const bool by_name = cfg_.kosync_match_filename;
+    const std::string url = cfg_.kosync_url;
+    const std::string user = cfg_.kosync_user;
+    const std::string pass = cfg_.kosync_pass;
+    const int ch = cur_chapter_;
+    const int pg = cur_page_;
+    const float pct_f = cfg_.current_book_progress / 100.0f;
+
+    kosync_status_ = "Syncing...";
+    reader_toast_ = "Syncing reading progress...";
+
+    kosync_push_job_.worker = std::thread([this, book_path, by_name, url, user, pass, ch, pg, pct_f]() {
+        std::string hash = by_name ? KoSyncClient::document_filename_md5(book_path)
+                                   : KoSyncClient::document_partial_md5(book_path);
+        KoSyncProgress p;
+        p.document_hash = hash;
+        p.progress_xpath = "ch" + std::to_string(ch) + "p" + std::to_string(pg);
+        p.percentage = pct_f;
+        std::string err;
+        bool was_on = false;
+        std::string st;
+        if (kosync_push_job_.cancel.load(std::memory_order_relaxed)) {
+            st = "Sync cancelled";
+        } else if (!ensure_wifi_connected_brief(was_on)) {
+            if (was_on) hal_.set_wifi_enabled(false);
+            st = "Sync failed: No Wi-Fi connection";
+        } else {
+            bool ok = KoSyncClient::push_progress(hal_, url, user, pass, p, &err);
+            if (was_on) hal_.set_wifi_enabled(false);
+            st = ok ? ("Synced (" + hash.substr(0, 8) + "…)") : ("Sync failed: " + err);
+        }
+        kosync_push_job_.status = std::move(st);
+        kosync_push_job_.done.store(true, std::memory_order_release);
+    });
+}
+
+void AvocadoApp::process_kosync_push_tick() {
+    if (!kosync_push_job_.done.exchange(false, std::memory_order_acquire)) return;
+    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
+    kosync_push_job_.active.store(false, std::memory_order_release);
+    if (!kosync_push_job_.status.empty()) {
+        kosync_status_ = kosync_push_job_.status;
+        reader_toast_ = kosync_status_;
+        if (screen_ == ScreenId::Reader && book_.is_open() && reader_modal_ == ReaderModal::None) {
+            lv_obj_clean(root_);
+            render_reader();
+        }
+    }
 }
 
 void AvocadoApp::reader_open_search_keyboard() {

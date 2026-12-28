@@ -133,7 +133,6 @@ public:
 
     static std::string hash_book_filename(const std::string& book_path);
 
-private:
     struct SummaryEntry {
         uint8_t pct = 0;
         uint64_t ts = 0;
@@ -145,7 +144,12 @@ private:
         bool exists = false;
         int chapter_idx = 0;
         int page_idx = 0;
+        uint64_t hl_sig = 0;
     };
+    const std::unordered_map<std::string, SummaryEntry>& cached_summaries() const { return summary_cache_; }
+    bool dir_preloaded() const { return dir_preloaded_; }
+
+private:
     std::string record_path(const std::string& book_path) const;
     std::string settings_dir_;
     mutable std::unordered_map<std::string, SummaryEntry> summary_cache_;

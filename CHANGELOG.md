@@ -17,6 +17,21 @@
 
 ---
 
+## [v0.8.42] — 2026-12-28
+- **Agent / Author**: Antigravity AI (v5 Cooperative Stop Transfer, Staged Priority Delta Sync & Full Audit Hardening #1–#20)
+- **Summary**: Fixed Stop Transfer & Turn Wi-Fi Off UI hangs, replaced heavy library syncs with RAM FNV-1a fingerprints + compact TSV HashMap diffing on Android, removed Coil cover burst storms, hardened concurrency/battery/atomicity across 20 audit findings, redesigned the Android Folio adaptive/monochrome icon, and added the mandatory ESP32-S31 low-power feasibility gate to `AGENTS.md`.
+- **Root Cause**:
+  1. `stop_transfer_services()` held/waited behind synchronous SD scans, blocked on `WebDropServer::stop()` `recv` timeouts, left `WaitForConnected(12000)` uncancelled, and had a self-deadlock on `companion_mu_` inside `process_incoming_transfers_tick()`.
+  2. `MainViewModel.coverUrlForBook()` fed live `/api/book/cover` URLs straight to Coil on scrolling grids, while missing-manifest/error fallbacks could prune Room or ignore `clipSig`.
+- **Changes**:
+  - **Firmware (`avocado/` + `firmware/overlay/`)**: Cooperative `WebDropServer::request_stop()` / `!running_` aborts in `accept()`, headers, `send_all()`, `read_body_with_deadline()`, and `/api/ota`; unconditional `web_drop_.stop()`; `stop_transfer_services_async()` & `Hal::cancel_wifi_connect()` with `200 ms` `connect_wifi()` slices and `wifi_mu_`; isolated `cfg_snap_mu_` for non-blocking key presses & pairing; RAM `books_sig`/`state_sig`/`clip_sig` digests + `hl_sig` + compact `GET /api/sync/manifest`; atomic `book_meta.tsv` writes; deferred `My Clippings.txt` export; async `reader_run_kosync()`; relaxed `suggested_idle_ms()` (`80 ms` jobs, `250 ms` audio, gated 500 ms IP poll); unified `fnv1a_64` & `apply_incoming_cfg_batch()`.
+  - **Android (`companion/`)**: Removed ESP32 live cover URLs from `coverUrlForBook()`; Stage 0 instant connect + cancellable Priority 1–3 sync (`syncStagedPriorityDelta` + opt-in throttled `syncPriorityCoversAndEpubs`) with non-blocking **Stop Sync** bar & **Light Background Sync** toggle; safe fallback pruning & `401`/`429` handling; O(N) `HashMap` manifest diff without hash-collision theft; unified EPUB2/EPUB3 OTG cover matcher; single-pass SAF `catalog.tsv` + batched Room transactions (`deleteByRelPaths`); redesigned Folio Ink adaptive/monochrome launcher icons.
+  - **Docs (`AGENTS.md`, `companion/AGENTS.md`)**: Added Section 2.0 Mandatory ESP32-S31 Low-Power & Performance Feasibility Gate.
+- **Files Modified**: `VERSION`, `AGENTS.md`, `companion/AGENTS.md`, `avocado/hal/avocado_hal.h`, `avocado/core/avocado_util.h`, `avocado/engine/epub/book_progress.{h,cc}`, `avocado/engine/transfer/web_drop_server.{h,cc}`, `avocado/ui/{avocado_app.h,avocado_app_types.h}`, `avocado/ui/app/{app_core,app_navigation}.cc`, `avocado/ui/library/library_sheet.cc`, `avocado/ui/reader/{reader_engine,reader_modals}.cc`, `avocado/ui/transfer/{companion_api,transfer_screen,gdrive_ui}.cc`, `firmware/overlay/main/{avocado_esp_hal.h,hal/esp_hal_radio.cc}`, `companion/app/src/...`, `tests/...`.
+- **Verification**: `make -j$(nproc) test`, `make -j$(nproc) test-asan`, `./gradlew testDebugUnitTest assembleDebug --no-daemon`, `./firmware/tools/build_firmware.sh`, APK install & hardware flash, and GitHub release `v0.8.42`.
+
+---
+
 ## [v0.8.39] — 2026-12-28
 - **Agent / Author**: Antigravity AI (Fast Wakeup, TouchLock Bezel Fix, Companion E-Book Reader & Cross-Sync)
 - **Summary**: Accelerated sleep wakeup, kept bottom capacitive bezel buttons working while Touch Lock is enabled, added an offline EPUB/TXT reader + bidirectional cross-sync in the companion app & firmware, and redesigned the Library top bar.

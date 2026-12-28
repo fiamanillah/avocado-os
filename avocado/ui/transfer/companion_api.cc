@@ -16,17 +16,92 @@ namespace fs = std::filesystem;
 
 namespace avocado {
 
+void AvocadoApp::refresh_sync_digests_locked() {
+    uint64_t bsig = 0x517cc1b727220a95ULL ^ static_cast<uint64_t>(cached_library_books_.size());
+    for (const auto& f : cached_library_books_) {
+        uint64_t e = fnv1a_64(f.rel_path);
+        e ^= f.size_bytes * 0x9e3779b97f4a7c15ULL;
+        e ^= (f.mtime_sec << 17) | (f.mtime_sec >> 47);
+        bsig ^= e;
+    }
+    uint64_t ssig = 0x9e3779b97f4a7c15ULL;
+    uint64_t csig = 0x243f6a8885a308d3ULL;
+    size_t valid_summaries = 0;
+    for (const auto& kv : progress_store_.cached_summaries()) {
+        if (!kv.second.exists) continue;
+        ++valid_summaries;
+        const auto& se = kv.second;
+        uint64_t kh = fnv1a_64(kv.first);
+        uint64_t row = kh ^ (static_cast<uint64_t>(se.pct) << 1) ^ (se.ts << 9) ^
+                       (static_cast<uint64_t>(se.chapter_idx) * 0xbf58476d1ce4e5b9ULL) ^
+                       (static_cast<uint64_t>(se.page_idx) * 0x94d049bb133111ebULL) ^
+                       (static_cast<uint64_t>(se.reading_seconds) << 19) ^
+                       (static_cast<uint64_t>(se.highlight_count) << 27) ^
+                       (static_cast<uint64_t>(se.bookmark_count) << 41) ^
+                       (se.finished ? 0x8000000000000000ULL : 0ULL);
+        ssig ^= row;
+        if (se.highlight_count > 0 || se.hl_sig != 0) {
+            csig += (kh ^ se.hl_sig ^ (se.ts << 13));
+        }
+    }
+    ssig ^= static_cast<uint64_t>(valid_summaries) * 0x94d049bb133111ebULL;
+    for (const auto& kv : category_store_.entries()) {
+        uint32_t sidx_bits = 0;
+        std::memcpy(&sidx_bits, &kv.second.series_index, sizeof(sidx_bits));
+        uint64_t ch = fnv1a_64(kv.first) ^ fnv1a_64(kv.second.category, 0x94d049bb133111ebULL) ^
+                      fnv1a_64(kv.second.series, 0xbf58476d1ce4e5b9ULL) ^
+                      fnv1a_64(kv.second.genres, 0x517cc1b727220a95ULL) ^
+                      (static_cast<uint64_t>(sidx_bits) << 23);
+        ssig ^= ch;
+    }
+    sync_books_sig_.store(bsig ? bsig : 1ULL, std::memory_order_relaxed);
+    sync_state_sig_.store(ssig ? ssig : 1ULL, std::memory_order_relaxed);
+    sync_clip_sig_.store(csig ? csig : 1ULL, std::memory_order_relaxed);
+}
+
+void AvocadoApp::stop_transfer_services_async(ScreenId return_screen) {
+    hal_.cancel_wifi_connect();
+    web_drop_.request_stop();
+    show_loading_screen(icons::ICON_WIFI, "Stopping Transfer…",
+                        "Turning Wi-Fi off cleanly",
+                        [this, return_screen]() {
+                            stop_transfer_services();
+                            show_screen(return_screen, -1, false);
+                        });
+}
+
 void AvocadoApp::stop_transfer_services() {
     transfer_start_pending_ = false;
+    hal_.cancel_wifi_connect();
+    web_drop_.request_stop();
     transfer_start_job_.cancel.store(true, std::memory_order_relaxed);
     if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
     transfer_start_job_.active.store(false, std::memory_order_release);
     transfer_start_job_.done.store(false, std::memory_order_release);
-    if (web_drop_.is_running()) {
-        web_drop_.stop();
+    const bool had_web_drop = web_drop_.is_running();
+    web_drop_.stop();
+    if (had_web_drop) {
         hal_.log("transfer", "Web Drop server stopped cleanly");
     }
-    process_incoming_transfers_tick();
+    // Drain all queued config/pair/book-delete items safely; defer full SD scans to lazy Library open.
+    {
+        std::vector<std::pair<std::string, std::string>> cfg_batch;
+        bool need_book_refresh = false;
+        {
+            std::lock_guard<std::mutex> lk(incoming_mu_);
+            if (!incoming_cfg_.empty()) cfg_batch.swap(incoming_cfg_);
+            if (!incoming_books_.empty()) {
+                incoming_books_.clear();
+                need_book_refresh = true;
+            }
+            incoming_precache_all_ = false;
+        }
+        apply_incoming_cfg_batch(cfg_batch);
+        if (incoming_fs_changed_.exchange(false, std::memory_order_acq_rel) || need_book_refresh) {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            library_cache_valid_ = false;
+        }
+    }
     flush_pending_saves(true);
     gdrive_list_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_list_job_.worker.joinable()) gdrive_list_job_.worker.join();
@@ -41,6 +116,106 @@ void AvocadoApp::stop_transfer_services() {
         enable_usb_msc(false);
     }
     transfer_mode_ = 0;
+}
+
+void AvocadoApp::apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch) {
+    if (cfg_batch.empty()) return;
+    for (const auto& kv : cfg_batch) {
+        const auto& k = kv.first;
+        const auto& v = kv.second;
+        if (k == "gdrive_folder_id") {
+            std::string fid = GDriveClient::extract_folder_id(v);
+            cfg_.gdrive_folder_id = fid;
+            if (!fid.empty()) cfg_.add_gdrive_folder("Google Drive", fid);
+        } else if (k == "gdrive_add_folder") {
+            auto bar = v.find('|');
+            std::string nm = (bar == std::string::npos) ? "" : v.substr(0, bar);
+            std::string fid = GDriveClient::extract_folder_id((bar == std::string::npos) ? v : v.substr(bar + 1));
+            if (!fid.empty()) cfg_.add_gdrive_folder(nm, fid);
+        } else if (k == "gdrive_remove_folder") {
+            cfg_.remove_gdrive_folder(v);
+        } else if (k == "gdrive_api_key") cfg_.gdrive_api_key = v;
+        else if (k == "kosync_url") cfg_.kosync_url = v;
+        else if (k == "kosync_user") cfg_.kosync_user = v;
+        else if (k == "kosync_pass") cfg_.kosync_pass = v;
+        else if (k == "kosync_enabled") cfg_.kosync_enabled = (v == "1" || v == "true" || v == "on");
+        else if (k == "kosync_match_filename") cfg_.kosync_match_filename = (v == "1" || v == "true" || v == "on");
+        else if (k == "daily_goal_min") cfg_.daily_goal_min = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 5, 240));
+        else if (k == "yearly_book_goal") cfg_.yearly_book_goal = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 1, 365));
+        else if (k == "standby_min") cfg_.standby_timeout_sec = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 60) * 60);
+        else if (k == "poweroff_min") cfg_.poweroff_timeout_min = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 480));
+        else if (k == "face_down_sleep") {
+            cfg_.face_down_sleep = (v == "1" || v == "true" || v == "on");
+            face_down_since_ms_ = 0;
+            sync_accel_power();
+        }
+        else if (k == "owner_name") cfg_.owner_name = v;
+        else if (k == "owner_contact") cfg_.owner_contact = v;
+        else if (k == "owner_message") cfg_.owner_message = v;
+        else if (k == "fl_enabled") {
+            cfg_.frontlight.enabled = (v == "1" || v == "true" || v == "on");
+            hal_.set_frontlight(cfg_.frontlight);
+        } else if (k == "fl_brightness") {
+            cfg_.frontlight.brightness = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 100));
+            hal_.set_frontlight(cfg_.frontlight);
+        } else if (k == "fl_warmth") {
+            cfg_.frontlight.warmth = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 100));
+            hal_.set_frontlight(cfg_.frontlight);
+        } else if (k == "refresh_mode") {
+            cfg_.refresh_mode = static_cast<RefreshMode>(std::clamp(std::atoi(v.c_str()), 0, 2));
+            hal_.set_refresh_mode(cfg_.refresh_mode);
+        } else if (k == "full_refresh_interval") {
+            cfg_.full_refresh_interval = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 30));
+            hal_.set_full_refresh_interval(cfg_.full_refresh_interval);
+        } else if (k == "sleep_style") {
+            cfg_.sleep_style = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 3));
+            hal_.set_preserve_sleep_on_poweroff(cfg_.sleep_style == 0 || cfg_.sleep_style == 1);
+        } else if (k == "selected_wallpaper") {
+            cfg_.selected_wallpaper = v;
+        } else if (k == "lock_show_clock") cfg_.lock_show_clock = (v == "1" || v == "true" || v == "on");
+        else if (k == "lock_show_progress") cfg_.lock_show_progress = (v == "1" || v == "true" || v == "on");
+        else if (k == "lock_show_owner") cfg_.lock_show_owner = (v == "1" || v == "true" || v == "on");
+        else if (k == "lock_show_battery") cfg_.lock_show_battery = (v == "1" || v == "true" || v == "on");
+        else if (k == "reading_font") {
+            cfg_.reading_font = v;
+            configure_page_renderer();
+        } else if (k == "ui_font") {
+            set_ui_font(v);
+        } else if (k == "__deleted_book__") {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            close_book_if_matches(v);
+            library_cache_valid_ = false;
+            if (cfg_.current_book_path == v ||
+                (!cfg_.current_book_path.empty() &&
+                 BookProgressStore::hash_book_filename(cfg_.current_book_path) ==
+                     BookProgressStore::hash_book_filename(v))) {
+                select_next_active_book(v);
+            }
+        } else if (k == "__pair_device__") {
+            auto b1 = v.find('|');
+            auto b2 = (b1 == std::string::npos) ? std::string::npos : v.find('|', b1 + 1);
+            if (b1 != std::string::npos && b2 != std::string::npos) {
+                cfg_.add_paired_device(v.substr(0, b1), v.substr(b1 + 1, b2 - b1 - 1), v.substr(b2 + 1));
+                {
+                    std::lock_guard<std::mutex> slk(cfg_snap_mu_);
+                    companion_forget_pending_ = false;
+                }
+                web_drop_.set_trusted_tokens(cfg_.paired_tokens());
+                save_config_now();
+            }
+        } else if (k == "__forget_paired__") {
+            cfg_.paired_devices.clear();
+            {
+                std::lock_guard<std::mutex> slk(cfg_snap_mu_);
+                companion_forget_pending_ = false;
+            }
+            web_drop_.set_trusted_tokens({});
+            save_config_now();
+        }
+        sync_rev_.fetch_add(1, std::memory_order_relaxed);
+        log_event("config", "Updated " + k + " via Web Manager");
+    }
+    save_config();
 }
 
 void AvocadoApp::process_incoming_transfers_tick() {
@@ -62,95 +237,7 @@ void AvocadoApp::process_incoming_transfers_tick() {
             incoming_dict_reload_ = false;
         }
     }
-    if (!cfg_batch.empty()) {
-        for (const auto& kv : cfg_batch) {
-            const auto& k = kv.first;
-            const auto& v = kv.second;
-            if (k == "gdrive_folder_id") {
-                std::string fid = GDriveClient::extract_folder_id(v);
-                cfg_.gdrive_folder_id = fid;
-                if (!fid.empty()) cfg_.add_gdrive_folder("Google Drive", fid);
-            } else if (k == "gdrive_add_folder") {
-                auto bar = v.find('|');
-                std::string nm = (bar == std::string::npos) ? "" : v.substr(0, bar);
-                std::string fid = GDriveClient::extract_folder_id((bar == std::string::npos) ? v : v.substr(bar + 1));
-                if (!fid.empty()) cfg_.add_gdrive_folder(nm, fid);
-            } else if (k == "gdrive_remove_folder") {
-                cfg_.remove_gdrive_folder(v);
-            } else if (k == "gdrive_api_key") cfg_.gdrive_api_key = v;
-            else if (k == "kosync_url") cfg_.kosync_url = v;
-            else if (k == "kosync_user") cfg_.kosync_user = v;
-            else if (k == "kosync_pass") cfg_.kosync_pass = v;
-            else if (k == "kosync_enabled") cfg_.kosync_enabled = (v == "1" || v == "true" || v == "on");
-            else if (k == "kosync_match_filename") cfg_.kosync_match_filename = (v == "1" || v == "true" || v == "on");
-            else if (k == "daily_goal_min") cfg_.daily_goal_min = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 5, 240));
-            else if (k == "yearly_book_goal") cfg_.yearly_book_goal = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 1, 365));
-            else if (k == "standby_min") cfg_.standby_timeout_sec = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 60) * 60);
-            else if (k == "poweroff_min") cfg_.poweroff_timeout_min = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 480));
-            else if (k == "face_down_sleep") {
-                cfg_.face_down_sleep = (v == "1" || v == "true" || v == "on");
-                face_down_since_ms_ = 0;
-                sync_accel_power();
-            }
-            else if (k == "owner_name") cfg_.owner_name = v;
-            else if (k == "owner_contact") cfg_.owner_contact = v;
-            else if (k == "owner_message") cfg_.owner_message = v;
-            else if (k == "fl_enabled") {
-                cfg_.frontlight.enabled = (v == "1" || v == "true" || v == "on");
-                hal_.set_frontlight(cfg_.frontlight);
-            } else if (k == "fl_brightness") {
-                cfg_.frontlight.brightness = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 100));
-                hal_.set_frontlight(cfg_.frontlight);
-            } else if (k == "fl_warmth") {
-                cfg_.frontlight.warmth = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 100));
-                hal_.set_frontlight(cfg_.frontlight);
-            } else if (k == "refresh_mode") {
-                cfg_.refresh_mode = static_cast<RefreshMode>(std::clamp(std::atoi(v.c_str()), 0, 2));
-                hal_.set_refresh_mode(cfg_.refresh_mode);
-            } else if (k == "full_refresh_interval") {
-                cfg_.full_refresh_interval = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 30));
-                hal_.set_full_refresh_interval(cfg_.full_refresh_interval);
-            } else if (k == "sleep_style") {
-                cfg_.sleep_style = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 3));
-                hal_.set_preserve_sleep_on_poweroff(cfg_.sleep_style == 0 || cfg_.sleep_style == 1);
-            } else if (k == "selected_wallpaper") {
-                cfg_.selected_wallpaper = v;
-            } else if (k == "lock_show_clock") cfg_.lock_show_clock = (v == "1" || v == "true" || v == "on");
-            else if (k == "lock_show_progress") cfg_.lock_show_progress = (v == "1" || v == "true" || v == "on");
-            else if (k == "lock_show_owner") cfg_.lock_show_owner = (v == "1" || v == "true" || v == "on");
-            else if (k == "lock_show_battery") cfg_.lock_show_battery = (v == "1" || v == "true" || v == "on");
-            else if (k == "reading_font") {
-                cfg_.reading_font = v;
-                configure_page_renderer();
-            } else if (k == "ui_font") {
-                set_ui_font(v);
-            } else if (k == "__deleted_book__") {
-                close_book_if_matches(v);
-                library_cache_valid_ = false;
-                if (cfg_.current_book_path == v ||
-                    (!cfg_.current_book_path.empty() &&
-                     BookProgressStore::hash_book_filename(cfg_.current_book_path) ==
-                         BookProgressStore::hash_book_filename(v))) {
-                    select_next_active_book(v);
-                }
-            } else if (k == "__pair_device__") {
-                auto b1 = v.find('|');
-                auto b2 = (b1 == std::string::npos) ? std::string::npos : v.find('|', b1 + 1);
-                if (b1 != std::string::npos && b2 != std::string::npos) {
-                    cfg_.add_paired_device(v.substr(0, b1), v.substr(b1 + 1, b2 - b1 - 1), v.substr(b2 + 1));
-                    web_drop_.set_trusted_tokens(cfg_.paired_tokens());
-                    save_config_now();
-                }
-            } else if (k == "__forget_paired__") {
-                cfg_.paired_devices.clear();
-                web_drop_.set_trusted_tokens({});
-                save_config_now();
-            }
-            sync_rev_.fetch_add(1, std::memory_order_relaxed);
-            log_event("config", "Updated " + k + " via Web Manager");
-        }
-        save_config();
-    }
+    apply_incoming_cfg_batch(cfg_batch);
     bool saw_audio = false;
     bool saw_book = false;
     bool saw_wallpaper = false;
@@ -178,7 +265,8 @@ void AvocadoApp::process_incoming_transfers_tick() {
                 enqueue_precache_targets(p);
             }
             if (saw_book) {
-                library_cache_valid_ = false;
+                refresh_library_cache_unlocked(false);
+                refresh_sync_digests_locked();
                 sync_rev_.fetch_add(1, std::memory_order_relaxed);
             }
             if (saw_wallpaper) {
@@ -208,7 +296,8 @@ void AvocadoApp::process_incoming_transfers_tick() {
             category_store_.load(true);
             progress_store_.invalidate_cache();
             progress_store_.preload_dir();
-            refresh_library_cache(true);
+            refresh_library_cache_unlocked(true);
+            refresh_sync_digests_locked();
             audio_cache_valid_ = false;
             wallpapers_cache_valid_ = false;
             sync_rev_.fetch_add(1, std::memory_order_relaxed);
@@ -277,24 +366,24 @@ void AvocadoApp::process_incoming_transfers_tick() {
     if (web_drop_.is_running() &&
         (last_web_status_ms_ == 0 || last_tick_ms_ < last_web_status_ms_ ||
          (last_tick_ms_ - last_web_status_ms_) >= 1500u)) {
-        last_web_status_ms_ = last_tick_ms_;
-        auto bat = hal_.get_battery();
-        auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
-        size_t books_cnt = cached_library_books_.size();
-        {
-            std::unique_lock<std::mutex> clk(companion_mu_, std::try_to_lock);
-            if (clk.owns_lock()) books_cnt = library_index_.entries().size();
+        std::unique_lock<std::mutex> clk(companion_mu_, std::try_to_lock);
+        if (clk.owns_lock()) {
+            last_web_status_ms_ = last_tick_ms_;
+            auto bat = hal_.get_battery();
+            auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
+            size_t books_cnt = !library_index_.entries().empty() ? library_index_.entries().size()
+                                                                 : cached_library_books_.size();
+            char js[256];
+            std::snprintf(js, sizeof(js),
+                          "{\"mode\":\"%s\",\"battery\":%u,\"books\":%zu,\"audio\":%zu,"
+                          "\"today_min\":%u,\"streak\":%u,\"cache_queue\":%zu",
+                          is_power_saver() ? "Light Mode" : "Full Mode",
+                          static_cast<unsigned>(bat.percent), books_cnt, cached_audio_count_,
+                          static_cast<unsigned>(st.today_minutes), static_cast<unsigned>(st.current_streak),
+                          precache_jobs_.size());
+            std::lock_guard<std::mutex> lk(incoming_mu_);
+            web_status_json_ = js;
         }
-        char js[256];
-        std::snprintf(js, sizeof(js),
-                      "{\"mode\":\"%s\",\"battery\":%u,\"books\":%zu,\"audio\":%zu,"
-                      "\"today_min\":%u,\"streak\":%u,\"cache_queue\":%zu",
-                      is_power_saver() ? "Light Mode" : "Full Mode",
-                      static_cast<unsigned>(bat.percent), books_cnt, cached_audio_count_,
-                      static_cast<unsigned>(st.today_minutes), static_cast<unsigned>(st.current_streak),
-                      precache_jobs_.size());
-        std::lock_guard<std::mutex> lk(incoming_mu_);
-        web_status_json_ = js;
     }
 }
 
@@ -333,6 +422,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         ss << "[";
         bool first = true;
         for (size_t idx = start_i; idx < end_i; ++idx) {
+            if (web_drop_.stop_requested()) return false;
             const auto& f = cached_library_books_[idx];
             BookMeta meta = library_index_.get_or_probe(f.full_path, f.size_bytes, f.mtime_sec, false);
             const auto* ce = category_store_.find(f.rel_path);
@@ -475,20 +565,29 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             }
             map[rel] = std::move(sm);
             fs::create_directories(paths_.settings_dir(), ec);
-            std::ofstream out(meta_tsv, std::ios::trunc);
+            const std::string tmp_meta = meta_tsv + ".tmp";
             bool ok = false;
-            if (out) {
-                out << "# rel_path\ttitle\tauthor\tlanguage\tpublisher\tpublish_year\tisbn\tgenres\tseries\tseries_index\tpage_count\tdescription\n";
-                for (const auto& kv : map) {
-                    const auto& x = kv.second;
-                    out << clean_tsv(kv.first) << '\t' << clean_tsv(x.title) << '\t' << clean_tsv(x.author) << '\t'
-                        << clean_tsv(x.language) << '\t' << clean_tsv(x.publisher) << '\t' << clean_tsv(x.publish_year) << '\t'
-                        << clean_tsv(x.isbn) << '\t' << clean_tsv(x.genres) << '\t' << clean_tsv(x.series) << '\t'
-                        << x.series_index << '\t' << x.page_count << '\t' << clean_tsv(x.description) << '\n';
+            {
+                std::ofstream out(tmp_meta, std::ios::trunc);
+                if (out) {
+                    out << "# rel_path\ttitle\tauthor\tlanguage\tpublisher\tpublish_year\tisbn\tgenres\tseries\tseries_index\tpage_count\tdescription\n";
+                    for (const auto& kv : map) {
+                        const auto& x = kv.second;
+                        out << clean_tsv(kv.first) << '\t' << clean_tsv(x.title) << '\t' << clean_tsv(x.author) << '\t'
+                            << clean_tsv(x.language) << '\t' << clean_tsv(x.publisher) << '\t' << clean_tsv(x.publish_year) << '\t'
+                            << clean_tsv(x.isbn) << '\t' << clean_tsv(x.genres) << '\t' << clean_tsv(x.series) << '\t'
+                            << x.series_index << '\t' << x.page_count << '\t' << clean_tsv(x.description) << '\n';
+                    }
+                    out.flush();
+                    ok = out.good();
                 }
-                ok = out.good();
             }
-            if (ok) sync_rev_.fetch_add(1, std::memory_order_relaxed);
+            if (ok) ok = atomic_replace_file(tmp_meta, meta_tsv);
+            if (!ok) fs::remove(tmp_meta, ec);
+            if (ok) {
+                refresh_sync_digests_locked();
+                sync_rev_.fetch_add(1, std::memory_order_relaxed);
+            }
             out_body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
             if (!ok) out_code = 500;
             return true;
@@ -630,7 +729,10 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             category_store_.clear_and_replace(std::move(rows));
         }
         bool ok = category_store_.save();
-        if (ok) sync_rev_.fetch_add(1, std::memory_order_relaxed);
+        if (ok) {
+            refresh_sync_digests_locked();
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
+        }
         incoming_fs_changed_.store(true, std::memory_order_release);
         out_body = ok ? "{\"ok\":true}" : "{\"ok\":false}";
         if (!ok) out_code = 500;
@@ -641,6 +743,56 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         auto qm = target.find('?');
         return (qm == std::string::npos) ? target : target.substr(0, qm);
     }();
+    if (method == "GET" && qpath == "/api/sync/manifest") {
+        std::lock_guard<std::mutex> lk(companion_mu_);
+        if (!library_cache_valid_) refresh_library_cache_unlocked(false);
+        if (!progress_store_.dir_preloaded()) progress_store_.preload_dir();
+        category_store_.load();
+        refresh_sync_digests_locked();
+        auto clean_tsv = [](std::string s) {
+            for (char& ch : s) {
+                if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            }
+            return s;
+        };
+        std::ostringstream ss;
+        ss << "# rel_path\thash\tsize\tmtime\tpct\tch\tpg\tfin\trsec\tts\thl\tbmk\tcat\n";
+        for (const auto& f : cached_library_books_) {
+            if (web_drop_.stop_requested()) return false;
+            const auto* ce = category_store_.find(f.rel_path);
+            std::string series = ce ? ce->series : "";
+            std::string genres = ce ? ce->genres : "";
+            std::string cat = category_store_.resolve_category(f.rel_path, series, genres);
+            uint8_t pct = 0;
+            uint64_t ts = 0;
+            uint16_t bmk = 0;
+            bool started = false;
+            bool finished = false;
+            uint32_t rsec = 0;
+            uint16_t hcnt = 0;
+            int ch_idx = 0;
+            int pg_idx = 0;
+            progress_store_.get_summary(f.full_path, pct, ts, &bmk, &started, &finished, &rsec, &hcnt, &ch_idx, &pg_idx);
+            finished = finished || pct >= 100;
+            ss << clean_tsv(f.rel_path) << '\t'
+               << BookProgressStore::hash_book_filename(f.full_path) << '\t'
+               << f.size_bytes << '\t'
+               << f.mtime_sec << '\t'
+               << static_cast<int>(pct) << '\t'
+               << ch_idx << '\t'
+               << pg_idx << '\t'
+               << (finished ? 1 : 0) << '\t'
+               << rsec << '\t'
+               << ts << '\t'
+               << hcnt << '\t'
+               << bmk << '\t'
+               << clean_tsv(cat) << '\n';
+        }
+        out_ctype = "text/tab-separated-values; charset=utf-8";
+        out_body = ss.str();
+        return true;
+    }
+
     if (method == "GET" && qpath == "/api/clippings") {
         std::lock_guard<std::mutex> lk(companion_mu_);
         std::unordered_map<std::string, std::pair<std::string, std::string>> fb;
@@ -653,6 +805,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::ostringstream ss;
         ss << "[";
         for (size_t i = 0; i < all.size(); ++i) {
+            if (web_drop_.stop_requested()) return false;
             if (i > 0) ss << ",";
             const auto& h = all[i];
             std::string rel = (h.book_path.rfind(bdir, 0) == 0)
@@ -742,8 +895,10 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         if (bp.updated_ts == 0) bp.updated_ts = ts;
         bool saved = progress_store_.save(full, bp);
         if (saved) {
-            progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
+            my_clippings_dirty_ms_.store(last_tick_ms_, std::memory_order_relaxed);
+            my_clippings_dirty_.store(true, std::memory_order_release);
             BookProgressStore::export_koreader_sdr(full, bp);
+            refresh_sync_digests_locked();
             sync_rev_.fetch_add(1, std::memory_order_relaxed);
             incoming_fs_changed_.store(true, std::memory_order_release);
         } else {
@@ -782,11 +937,13 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             out_body = "{\"ok\":false,\"error\":\"Clipping not found\"}";
             return true;
         }
-        progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
+        my_clippings_dirty_ms_.store(last_tick_ms_, std::memory_order_relaxed);
+        my_clippings_dirty_.store(true, std::memory_order_release);
         BookProgress bp;
         if (progress_store_.load(full, bp)) {
             BookProgressStore::export_koreader_sdr(full, bp);
         }
+        refresh_sync_digests_locked();
         sync_rev_.fetch_add(1, std::memory_order_relaxed);
         incoming_fs_changed_.store(true, std::memory_order_release);
         out_body = "{\"ok\":true}";
@@ -805,7 +962,10 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         {
             std::lock_guard<std::mutex> lk(companion_mu_);
             removed = progress_store_.remove_record_and_sdr(full);
-            progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
+            my_clippings_dirty_ms_.store(last_tick_ms_, std::memory_order_relaxed);
+            my_clippings_dirty_.store(true, std::memory_order_release);
+            refresh_sync_digests_locked();
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> ilk(incoming_mu_);
@@ -875,7 +1035,10 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         bp.updated_ts = (ts > 0) ? ts : rtc_epoch_sec();
         bool saved = progress_store_.save(full, bp);
         BookProgressStore::export_koreader_sdr(full, bp);
-        if (saved) sync_rev_.fetch_add(1, std::memory_order_relaxed);
+        if (saved) {
+            refresh_sync_digests_locked();
+            sync_rev_.fetch_add(1, std::memory_order_relaxed);
+        }
         incoming_fs_changed_.store(true, std::memory_order_release);
         if (!saved) {
             out_code = 500;
@@ -895,12 +1058,16 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
     }
 
     if (method == "GET" && target.rfind("/api/stats", 0) == 0) {
-        std::lock_guard<std::mutex> lk(companion_mu_);
-        if (!stats_store_.is_dirty()) {
-            stats_store_.load(true);
+        uint16_t dg = 20;
+        uint16_t yg = 12;
+        {
+            std::lock_guard<std::mutex> slk(cfg_snap_mu_);
+            dg = companion_cfg_snapshot_.daily_goal_min;
+            yg = companion_cfg_snapshot_.yearly_book_goal;
         }
+        std::lock_guard<std::mutex> lk(companion_mu_);
         const auto today = hal_.get_time();
-        const auto sum = stats_store_.summarize(today, companion_cfg_snapshot_.daily_goal_min);
+        const auto sum = stats_store_.summarize(today, dg);
         std::ostringstream ss;
         ss << "{\"today_minutes\":" << sum.today_minutes
            << ",\"today_pages\":" << sum.today_pages
@@ -914,8 +1081,8 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
            << ",\"active_days\":" << sum.active_days
            << ",\"books_finished_year\":" << sum.books_finished_year
            << ",\"books_finished_total\":" << sum.books_finished_total
-           << ",\"daily_goal_min\":" << companion_cfg_snapshot_.daily_goal_min
-           << ",\"yearly_book_goal\":" << companion_cfg_snapshot_.yearly_book_goal
+           << ",\"daily_goal_min\":" << dg
+           << ",\"yearly_book_goal\":" << yg
            << ",\"days\":[";
         // Include raw reading_stats.tsv lines parsed from disk so multi-month heatmaps work on Android
         std::ifstream sf(paths_.settings_dir() + "/reading_stats.tsv");
@@ -942,7 +1109,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
     if (method == "GET" && target.rfind("/api/settings", 0) == 0) {
         DeviceConfig snap;
         {
-            std::lock_guard<std::mutex> lk(companion_mu_);
+            std::lock_guard<std::mutex> lk(cfg_snap_mu_);
             snap = companion_cfg_snapshot_;
         }
         auto fonts = paths_.list_fonts();
@@ -1047,8 +1214,9 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
 
     if (method == "POST" && target.rfind("/api/pair/forget", 0) == 0) {
         {
-            std::lock_guard<std::mutex> lk(companion_mu_);
+            std::lock_guard<std::mutex> lk(cfg_snap_mu_);
             companion_cfg_snapshot_.paired_devices.clear();
+            companion_forget_pending_ = true;
         }
         {
             std::lock_guard<std::mutex> ilk(incoming_mu_);
@@ -1072,7 +1240,8 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::string dev_name = clean_pair_part(WebDropServer::query_param(target, "name"), "Avocado Companion");
         std::string tok = WebDropServer::mint_device_token();
         {
-            std::lock_guard<std::mutex> lk(companion_mu_);
+            std::lock_guard<std::mutex> lk(cfg_snap_mu_);
+            companion_forget_pending_ = false;
             companion_cfg_snapshot_.add_paired_device(dev_id, dev_name, tok);
             web_drop_.set_trusted_tokens(companion_cfg_snapshot_.paired_tokens());
         }
@@ -1096,6 +1265,27 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
 
 bool AvocadoApp::start_web_drop_server() {
     sync_companion_cfg_snapshot();
+    {
+        std::lock_guard<std::mutex> lk(companion_mu_);
+        if (!library_cache_valid_) refresh_library_cache_unlocked(false);
+        if (!progress_store_.dir_preloaded()) progress_store_.preload_dir();
+        category_store_.load();
+        refresh_sync_digests_locked();
+        auto bat = hal_.get_battery();
+        auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
+        size_t books_cnt = !library_index_.entries().empty() ? library_index_.entries().size()
+                                                             : cached_library_books_.size();
+        char js[256];
+        std::snprintf(js, sizeof(js),
+                      "{\"mode\":\"%s\",\"battery\":%u,\"books\":%zu,\"audio\":%zu,"
+                      "\"today_min\":%u,\"streak\":%u,\"cache_queue\":%zu",
+                      is_power_saver() ? "Light Mode" : "Full Mode",
+                      static_cast<unsigned>(bat.percent), books_cnt, cached_audio_count_,
+                      static_cast<unsigned>(st.today_minutes), static_cast<unsigned>(st.current_streak),
+                      precache_jobs_.size());
+        std::lock_guard<std::mutex> ilk(incoming_mu_);
+        web_status_json_ = js;
+    }
     auto on_cfg = [this](const std::string& k, const std::string& v) {
         std::lock_guard<std::mutex> lk(incoming_mu_);
         incoming_cfg_.emplace_back(k, v);
@@ -1119,23 +1309,25 @@ bool AvocadoApp::start_web_drop_server() {
         if (base.empty()) {
             base = "{\"mode\":\"Full Mode\",\"battery\":84,\"books\":0,\"audio\":0,\"today_min\":0,\"streak\":0,\"cache_queue\":0";
         }
+        auto hex64 = [](uint64_t v) {
+            char b[17];
+            std::snprintf(b, sizeof(b), "%016llx", static_cast<unsigned long long>(v));
+            return std::string(b);
+        };
         return base + ",\"sync_rev\":" + std::to_string(sync_rev_.load(std::memory_order_relaxed)) +
-               ",\"boot_id\":" + std::to_string(boot_session_id_) + "}";
+               ",\"boot_id\":" + std::to_string(boot_session_id_) +
+               ",\"books_sig\":\"" + hex64(sync_books_sig_.load(std::memory_order_relaxed)) + "\"" +
+               ",\"state_sig\":\"" + hex64(sync_state_sig_.load(std::memory_order_relaxed)) + "\"" +
+               ",\"clip_sig\":\"" + hex64(sync_clip_sig_.load(std::memory_order_relaxed)) + "\"}";
     };
     auto on_precache = [this]() {
         std::lock_guard<std::mutex> lk(incoming_mu_);
         incoming_precache_all_ = true;
     };
     auto on_ota = [this](const std::string& bin_path, std::string& out_msg) -> bool {
-        {
-            std::lock_guard<std::mutex> lk(incoming_mu_);
-            ota_pending_msg_ = "Installing firmware update... Do not power off.";
-        }
         std::string err;
         if (!hal_.ota_apply_file(bin_path, &err)) {
             out_msg = err.empty() ? "OTA apply failed" : err;
-            std::lock_guard<std::mutex> lk(incoming_mu_);
-            ota_pending_msg_.clear();
             return false;
         }
         out_msg = "Firmware validated & staged to inactive OTA slot. Rebooting...";

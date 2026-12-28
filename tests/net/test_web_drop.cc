@@ -4,10 +4,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include "avocado/engine/transfer/web_drop_server.h"
 #include "tests/test_common.h"
@@ -370,9 +372,97 @@ static void test_security_headers_and_rate_limit() {
     srv.stop();
 }
 
+static void test_cooperative_stop_abort_and_manifest() {
+    avocado::WebDropServer srv;
+    avocado::test::TempDir tmp("web_drop_stop");
+    fs::create_directories(tmp.path() / "books");
+    auto on_api = [](const std::string& method, const std::string& target, const std::string&,
+                     int& out_code, std::string& out_ctype, std::string& out_body) -> bool {
+        if (method == "GET" && target == "/api/sync/manifest") {
+            out_code = 200;
+            out_ctype = "text/tab-separated-values; charset=utf-8";
+            out_body = "# v5\nDune.epub\t1111222233334444\t1024\t1700000000\t42\t3\t1\t0\t120\t1700000100\t2\t1\tSci-Fi\n";
+            return true;
+        }
+        return false;
+    };
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, on_api, true));
+    TEST_CHECK(srv.is_running());
+
+    // 1. /api/sync/manifest returns TSV cleanly
+    std::string man_resp = raw_http_send(
+        srv.port(),
+        "GET /api/sync/manifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Avocado-Token: " +
+            srv.auth_token() + "\r\n\r\n");
+    TEST_CHECK(man_resp.find("200 OK") != std::string::npos);
+    TEST_CHECK(man_resp.find("Dune.epub\t1111222233334444") != std::string::npos);
+
+    // 2. Cooperative stop aborts a stalled HTTP body reader rapidly (< 500 ms instead of waiting seconds for timeout)
+    int stalled_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_CHECK(stalled_fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(srv.port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    TEST_CHECK(::connect(stalled_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    std::string partial_post =
+        "POST /upload?name=slow.epub HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nContent-Length: 65536\r\n\r\n";
+    ssize_t sent = ::send(stalled_fd, partial_post.data(), partial_post.size(), 0);
+    TEST_CHECK(sent == static_cast<ssize_t>(partial_post.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    auto t0 = std::chrono::steady_clock::now();
+    srv.request_stop();
+    srv.stop();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    ::close(stalled_fd);
+    TEST_CHECK(!srv.is_running());
+    TEST_CHECK(elapsed_ms < 500);
+
+    // 3. Cooperative stop also aborts a stalled pre-header client AND partial /api/ota upload rapidly
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, on_api, true));
+    addr.sin_port = htons(srv.port());
+    int prehdr_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_CHECK(prehdr_fd >= 0);
+    TEST_CHECK(::connect(prehdr_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    const char* half_hdr = "GET /api/status HT";
+    TEST_CHECK(::send(prehdr_fd, half_hdr, std::strlen(half_hdr), 0) == static_cast<ssize_t>(std::strlen(half_hdr)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    auto t1 = std::chrono::steady_clock::now();
+    srv.request_stop();
+    srv.stop();
+    auto prehdr_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t1).count();
+    ::close(prehdr_fd);
+    TEST_CHECK(!srv.is_running() && prehdr_ms < 500);
+
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, on_api, true));
+    addr.sin_port = htons(srv.port());
+    int ota_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    TEST_CHECK(ota_fd >= 0);
+    TEST_CHECK(::connect(ota_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    std::string partial_ota =
+        "POST /api/ota?name=fw.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nContent-Length: 131072\r\n\r\n";
+    TEST_CHECK(::send(ota_fd, partial_ota.data(), partial_ota.size(), 0) == static_cast<ssize_t>(partial_ota.size()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    auto t2 = std::chrono::steady_clock::now();
+    srv.request_stop();
+    srv.stop();
+    auto ota_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t2).count();
+    ::close(ota_fd);
+    TEST_CHECK(!srv.is_running() && ota_ms < 500);
+}
+
 int main() {
     TEST_CASE("sanitize_filename_edge_cases", test_sanitize_filename_edge_cases);
     TEST_CASE("live_web_drop_api_and_security", test_live_web_drop_api_and_security);
     TEST_CASE("security_headers_and_rate_limit", test_security_headers_and_rate_limit);
+    TEST_CASE("cooperative_stop_abort_and_manifest", test_cooperative_stop_abort_and_manifest);
     return avocado::test::finish("test_web_drop");
 }

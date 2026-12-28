@@ -38,6 +38,7 @@ Version is read automatically from root `../VERSION` in `app/build.gradle.kts`.
 
 ## Key Contracts & Invariants
 
+0. **Firmware Low-Power Gate (`../AGENTS.md` Section 2.0)**: The Metalio E-Ink 4 Plus is a constrained, battery-first ESP32-S31 device. **Do all heavy lifting (Manifest `HashMap` diffing, book search/sorting, online metadata scraping, cover decoding/caching, ZIP optimization) on Android's CPU**, keep device sync strictly priority-staged (`Status -> Manifest TSV -> Clipping/Stats -> Opt-in throttled media`), and **STOP + warn the user** before adding any phone feature that triggers polling storms, unthrottled Coil `/api/book/cover` bursts, or heavy FatFS scans on the e-reader.
 1. **Cross-device reading position**: Android uses paragraph indices (`pageIdx`) while firmware E-Ink uses rendered page indices. Always pass normalized `chapterFrac` (`cfrac` in `0..1`) when pushing from Android Reader, and check `CompanionPrefs.getSavedReaderParagraphIfCurrent()` when opening so device progress maps cleanly via `EpubReaderEngine.mapProgressPctToChapterAndFrac()`.
 2. **Reading time tracking**: `updateReaderProgress()` adds incremental `addSeconds` inside a `Mutex`; never pass cumulative session elapsed seconds.
 3. **Highlight deletion**: Always pass `(bookRelPath, highlightIdx, chapterIdx, text)` so firmware (`remove_highlight_match`) and USB SAF match by chapter+text even when indices shift, and enqueue failed/offline deletes in `pending_clip_deletes` before pulling clippings from device.

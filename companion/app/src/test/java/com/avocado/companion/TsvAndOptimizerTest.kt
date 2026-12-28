@@ -5,6 +5,7 @@ import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.data.remote.PublicBookMetadata
 import com.avocado.companion.data.sync.BookSyncRepository
 import com.avocado.companion.data.sync.DeviceBookMeta
+import com.avocado.companion.data.sync.DeviceStatus
 import com.avocado.companion.data.sync.PluginInfoDto
 import com.avocado.companion.data.sync.TsvSyncCodec
 import com.avocado.companion.data.sync.parseWifiUrlAndToken
@@ -357,5 +358,156 @@ class TsvAndOptimizerTest {
         )
         assertTrue(prefixOk)
         assertTrue(!updated.contains("highlight="))
+    }
+
+    @Test
+    fun parseSyncManifestAndHashMapDiffHandlesAlignedMovedNewAndRemoved() {
+        val rawTsv = """
+            # header comment
+            Dune.epub	aaaa111122223333	2048	1700000000	40	2	5	0	300	1700000050	1	0	Sci-Fi
+            Fantasy/Mistborn.epub	bbbb111122223333	4096	1700000000	75	8	1	0	900	1700000900	4	2	Fantasy
+            NewBook.epub	cccc111122223333	1024	1700000100	0	0	0	0	0	0	0	0	Uncategorized
+        """.trimIndent()
+
+        val manifest = TsvSyncCodec.parseSyncManifestTsv(rawTsv)
+        assertEquals(3, manifest.size)
+        assertEquals("Fantasy/Mistborn.epub", manifest[1].relPath)
+        assertEquals(75, manifest[1].progressPct)
+
+        val local = listOf(
+            BookEntity(
+                relPath = "Dune.epub",
+                fileName = "Dune.epub",
+                title = "Dune",
+                author = "Frank Herbert",
+                category = "Sci-Fi",
+                progressPct = 40,
+                chapterIdx = 2,
+                pageIdx = 5,
+                readingSeconds = 300,
+                updatedTs = 1700000050,
+                highlightCount = 1,
+                bookmarkCount = 0,
+                sizeBytes = 2048,
+                bookHash = "aaaa111122223333",
+                onDevice = true
+            ),
+            // Moved on device from root to Fantasy/, matched via bookHash + progress updated
+            BookEntity(
+                relPath = "Mistborn.epub",
+                fileName = "Mistborn.epub",
+                title = "Mistborn",
+                author = "Brandon Sanderson",
+                category = "Uncategorized",
+                progressPct = 50,
+                chapterIdx = 5,
+                pageIdx = 2,
+                readingSeconds = 600,
+                updatedTs = 1700000100,
+                highlightCount = 2,
+                bookmarkCount = 1,
+                sizeBytes = 4096,
+                bookHash = "bbbb111122223333",
+                onDevice = true
+            ),
+            // Deleted on device
+            BookEntity(
+                relPath = "OldRemoved.epub",
+                fileName = "OldRemoved.epub",
+                title = "Old",
+                author = "Someone",
+                bookHash = "dddd111122223333",
+                onDevice = true
+            ),
+            // Phone-only local book must NEVER be marked removed
+            BookEntity(
+                relPath = "PhoneOnly.epub",
+                fileName = "PhoneOnly.epub",
+                title = "Local",
+                author = "Phone",
+                bookHash = "eeee111122223333",
+                onDevice = false
+            )
+        )
+
+        val diff = TsvSyncCodec.diffManifestBooks(local, manifest)
+        assertEquals(1, diff.alignedCount)
+        assertEquals(listOf("NewBook.epub"), diff.newRemoteEntries.map { it.relPath })
+        assertEquals(1, diff.updatedEntities.size)
+        assertEquals("Fantasy/Mistborn.epub", diff.updatedEntities[0].relPath)
+        assertEquals(75, diff.updatedEntities[0].progressPct)
+        assertEquals("Fantasy", diff.updatedEntities[0].category)
+        assertEquals(listOf("Mistborn.epub", "OldRemoved.epub"), diff.removedRelPaths)
+        assertEquals(listOf("Sci-Fi", "Fantasy", "Uncategorized"), diff.categoriesChanged)
+    }
+
+    @Test
+    fun diffManifestBooksDoesNotStealPresentBookOnHashCollision() {
+        val rawTsv = """
+            B/readme.txt	sharedhash123456	512	1700000100	0	0	0	0	0	0	0	0	Docs
+            A/readme.txt	sharedhash123456	512	1700000000	55	3	2	0	420	1700000050	1	0	Notes
+        """.trimIndent()
+        val manifest = TsvSyncCodec.parseSyncManifestTsv(rawTsv)
+        val local = listOf(
+            BookEntity(
+                relPath = "A/readme.txt",
+                fileName = "readme.txt",
+                title = "Readme A",
+                author = "Author A",
+                category = "Notes",
+                progressPct = 55,
+                chapterIdx = 3,
+                pageIdx = 2,
+                readingSeconds = 420,
+                updatedTs = 1700000050,
+                highlightCount = 1,
+                sizeBytes = 512,
+                bookHash = "sharedhash123456",
+                localCoverPath = "/covers/a.img",
+                onDevice = true
+            )
+        )
+        val diff = TsvSyncCodec.diffManifestBooks(local, manifest)
+        assertEquals(1, diff.alignedCount)
+        assertEquals(listOf("B/readme.txt"), diff.newRemoteEntries.map { it.relPath })
+        assertTrue(diff.updatedEntities.isEmpty())
+        assertTrue(diff.removedRelPaths.isEmpty())
+    }
+
+    @Test
+    fun digestAlignmentRequiresMatchingClipSigAndEmptyFallbackAbortsPrune() {
+        val status = DeviceStatus(
+            connected = true,
+            booksCount = 12,
+            booksSig = "1111111111111111",
+            stateSig = "2222222222222222",
+            clipSig = "3333333333333333"
+        )
+        assertTrue(
+            BookSyncRepository.isDigestAligned(
+                status = status,
+                deviceBookCount = 12,
+                totalLocalBooks = 12,
+                lastBooksSig = "1111111111111111",
+                lastStateSig = "2222222222222222",
+                lastClipSig = "3333333333333333",
+                pushedLocal = false
+            )
+        )
+        // Stale clipSig MUST NOT skip clipping sync even when booksSig + stateSig match
+        assertTrue(
+            !BookSyncRepository.isDigestAligned(
+                status = status,
+                deviceBookCount = 12,
+                totalLocalBooks = 12,
+                lastBooksSig = "1111111111111111",
+                lastStateSig = "2222222222222222",
+                lastClipSig = "staleclip00000000",
+                pushedLocal = false
+            )
+        )
+        // Empty fallback library list while device status claims booksCount > 0 MUST abort prune
+        assertTrue(BookSyncRepository.isUnsafeEmptyFallback(remoteCount = 0, statusBooksCount = 12))
+        assertTrue(!BookSyncRepository.isUnsafeEmptyFallback(remoteCount = 0, statusBooksCount = 0))
     }
 }

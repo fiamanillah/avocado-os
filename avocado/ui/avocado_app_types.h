@@ -163,6 +163,14 @@ struct KoSyncPullJob {
     std::thread worker;
 };
 
+struct KoSyncPushJob {
+    std::atomic<bool> active{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> cancel{false};
+    std::string status;
+    std::thread worker;
+};
+
 struct AsyncWifiScanJob {
     std::atomic<bool> active{false};
     std::atomic<bool> done{false};

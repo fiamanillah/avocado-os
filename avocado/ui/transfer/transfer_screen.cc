@@ -245,8 +245,9 @@ void AvocadoApp::render_transfer() {
                 lv_obj_add_event_cb(fbtn, [](lv_event_t* e) {
                     auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                     {
-                        std::lock_guard<std::mutex> lk(a->companion_mu_);
+                        std::lock_guard<std::mutex> lk(a->cfg_snap_mu_);
                         a->companion_cfg_snapshot_.paired_devices.clear();
+                        a->companion_forget_pending_ = false;
                     }
                     a->cfg_.paired_devices.clear();
                     a->web_drop_.set_trusted_tokens({});
@@ -279,10 +280,13 @@ void AvocadoApp::render_transfer() {
         ui::label(box, "Leaving this screen automatically stops the server & Wi-Fi.", f_sm(), ui::muted());
 
         lv_obj_t* stop_b = lv_button_create(box);
+        lv_obj_set_size(stop_b, ui::kShellContentW, 56);
+        lv_obj_set_ext_click_area(stop_b, 8);
         lv_obj_add_style(stop_b, &st_btn_solid_, 0);
-        ui::label(stop_b, "Stop Transfer & Turn Wi-Fi Off", f_sm(), ui::paper());
+        lv_obj_center(ui::label(stop_b, "Stop Transfer & Turn Wi-Fi Off", f_sm(), ui::paper()));
         lv_obj_add_event_cb(stop_b, [](lv_event_t* e) {
-            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->go_back();
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            a->stop_transfer_services_async(ScreenId::Transfer);
         }, LV_EVENT_CLICKED, this);
         return;
     }

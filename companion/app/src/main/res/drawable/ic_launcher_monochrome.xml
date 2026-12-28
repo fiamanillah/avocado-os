@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Even-odd negative-space monochrome silhouette for Android 13+ themed launchers -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M56.2,27.2C60.5,23.2 66.5,23.5 69.2,26.8C65.8,30.2 60.2,30.4 56.2,27.2Z" />
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="
+            M54,28C47.5,28 34,42 34,60C34,72.5 42.5,81 54,81C65.5,81 74,72.5 74,60C74,42 60.5,28 54,28Z
+            M54,36C50,36 41.5,46.2 41.5,59C41.5,67.5 46.8,73.5 54,73.5C61.2,73.5 66.5,67.5 66.5,59C66.5,46.2 58,36 54,36Z
+            M44,60.5a10,10 0,1 0,20 0a10,10 0,1 0,-20 0z
+            M48,58C50,57.1 52,57.5 53.3,58.6V65C52,64.1 50,63.7 48,64.6Z
+            M54.7,58.6C56,57.5 58,57.1 60,58V64.6C58,63.7 56,64.1 54.7,65Z" />
+</vector>

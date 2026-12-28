@@ -146,9 +146,10 @@ const char* http_status_phrase(int code) {
     }
 }
 
-bool send_all(int fd, const char* data, size_t len) {
+bool send_all(int fd, const char* data, size_t len, const std::atomic<bool>* running = nullptr) {
     size_t sent = 0;
     while (sent < len) {
+        if (running && !running->load(std::memory_order_acquire)) return false;
         ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
@@ -157,7 +158,8 @@ bool send_all(int fd, const char* data, size_t len) {
 }
 
 void send_response(int fd, int code, const char* status, const char* ctype,
-                   const std::string& body, const char* extra_hdr = nullptr) {
+                   const std::string& body, const char* extra_hdr = nullptr,
+                   const std::atomic<bool>* running = nullptr) {
     std::ostringstream ss;
     ss << "HTTP/1.1 " << code << " " << status << "\r\n"
        << "Content-Type: " << ctype << "\r\n"
@@ -167,19 +169,21 @@ void send_response(int fd, int code, const char* status, const char* ctype,
     ss << "Content-Length: " << body.size() << "\r\n"
        << "Connection: close\r\n\r\n";
     std::string hdr = ss.str();
-    if (!send_all(fd, hdr.data(), hdr.size())) return;
+    if (!send_all(fd, hdr.data(), hdr.size(), running)) return;
     if (!body.empty()) {
-        send_all(fd, body.data(), body.size());
+        send_all(fd, body.data(), body.size(), running);
     }
 }
 
 bool read_body_with_deadline(int fd, std::string& io_buf, size_t content_len,
                              std::chrono::steady_clock::time_point deadline,
                              const std::string& body_head,
-                             std::function<bool(const char*, size_t)> sink) {
+                             std::function<bool(const char*, size_t)> sink,
+                             const std::atomic<bool>* running = nullptr) {
     size_t got = std::min(body_head.size(), content_len);
     if (got > 0 && !sink(body_head.data(), got)) return false;
     while (got < content_len) {
+        if (running && !running->load(std::memory_order_acquire)) return false;
         if (std::chrono::steady_clock::now() >= deadline) return false;
         ssize_t n = ::recv(fd, io_buf.data(), std::min(io_buf.size(), content_len - got), 0);
         if (n <= 0) return false;
@@ -300,6 +304,7 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
         return false;
     }
 
+    stop_requested_.store(false, std::memory_order_release);
     running_.store(true);
 #ifdef AVOCADO_TARGET_ESP32S31
     SemaphoreHandle_t sem = xSemaphoreCreateBinary();
@@ -329,9 +334,32 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
     return true;
 }
 
+void WebDropServer::request_stop() {
+    stop_requested_.store(true, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+    if (listen_fd_ >= 0) {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+    }
+    std::lock_guard<std::mutex> clk(client_fd_mu_);
+    const int cfd = active_client_fd_.load(std::memory_order_acquire);
+    if (cfd >= 0) {
+        ::shutdown(cfd, SHUT_RDWR);
+    }
+}
+
 void WebDropServer::stop() {
     std::lock_guard<std::mutex> slk(stop_mu_);
-    if (!running_.exchange(false)) return;
+    stop_requested_.store(true, std::memory_order_release);
+    const bool was_running = running_.exchange(false);
+    if (!was_running && listen_fd_ < 0
+#ifdef AVOCADO_TARGET_ESP32S31
+        && esp_done_.load(std::memory_order_acquire) == nullptr
+#else
+        && !thread_.joinable()
+#endif
+    ) {
+        return;
+    }
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
     }
@@ -386,9 +414,18 @@ void WebDropServer::serve_loop() {
         if (r <= 0 || !running_.load()) continue;
         int cfd = ::accept(lfd, nullptr, nullptr);
         if (cfd >= 0) {
+            bool stop_now = false;
             {
                 std::lock_guard<std::mutex> clk(client_fd_mu_);
-                active_client_fd_.store(cfd, std::memory_order_release);
+                if (!running_.load(std::memory_order_acquire)) {
+                    stop_now = true;
+                } else {
+                    active_client_fd_.store(cfd, std::memory_order_release);
+                }
+            }
+            if (stop_now) {
+                ::close(cfd);
+                break;
             }
             handle_client(cfd, io_buf);
             {
@@ -437,6 +474,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     std::string req;
     size_t hdr_end = std::string::npos;
     while (req.size() < kMaxHeaderBytes) {
+        if (!running_.load(std::memory_order_acquire)) return;
         if (std::chrono::steady_clock::now() >= hdr_deadline) return;
         size_t want = std::min(buf.size(), kMaxHeaderBytes - req.size());
         ssize_t n = ::recv(fd, buf.data(), want, 0);
@@ -514,8 +552,9 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 std::string tail;
                 tail.reserve(content_len - req_body.size());
                 if (!read_body_with_deadline(fd, buf, content_len - req_body.size(), deadline, "",
-                                             [&](const char* p, size_t n) { tail.append(p, n); return true; })) {
-                    send_response(fd, 400, "Bad Request", "text/plain", "Incomplete API body");
+                                             [&](const char* p, size_t n) { tail.append(p, n); return true; },
+                                             &running_)) {
+                    send_response(fd, 400, "Bad Request", "text/plain", "Incomplete API body", nullptr, &running_);
                     return;
                 }
                 req_body.append(tail);
@@ -525,7 +564,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         std::string out_ctype = "application/json";
         std::string out_body;
         if (on_api_(method, target, req_body, out_code, out_ctype, out_body)) {
-            send_response(fd, out_code, http_status_phrase(out_code), out_ctype.c_str(), out_body);
+            send_response(fd, out_code, http_status_phrase(out_code), out_ctype.c_str(), out_body, nullptr, &running_);
             return;
         }
     }
@@ -769,10 +808,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             << "X-Content-Type-Options: nosniff\r\n"
             << "Connection: close\r\n\r\n";
         std::string hs = hdr.str();
-        send_all(fd, hs.data(), hs.size());
+        send_all(fd, hs.data(), hs.size(), &running_);
         char chunk[4096];
-        while (f.read(chunk, sizeof(chunk)) || f.gcount() > 0) {
-            if (!send_all(fd, chunk, static_cast<size_t>(f.gcount()))) break;
+        while (running_.load(std::memory_order_acquire) && (f.read(chunk, sizeof(chunk)) || f.gcount() > 0)) {
+            if (!send_all(fd, chunk, static_cast<size_t>(f.gcount()), &running_)) break;
         }
         return;
     }
@@ -849,7 +888,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 [&](const char* p, size_t n) {
                     out.write(p, static_cast<std::streamsize>(n));
                     return out.good();
-                });
+                },
+                &running_);
             if (!ok_body || !out.good()) {
                 out.close();
                 fs::remove(part_path, ec);
@@ -916,7 +956,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                     }
                     out.write(p, static_cast<std::streamsize>(n));
                     return out.good();
-                });
+                },
+                &running_);
             if (!ok_body || !out.good()) {
                 out.close();
                 fs::remove(part_path, ec);

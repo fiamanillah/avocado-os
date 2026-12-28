@@ -70,6 +70,10 @@ void AvocadoApp::go_back() {
             gdrive_files_.clear();
             gdrive_page_ = 0;
         }
+        if (transfer_mode_ == 1 || transfer_mode_ == 2) {
+            stop_transfer_services_async(ScreenId::Transfer);
+            return;
+        }
         stop_transfer_services();
         show_screen(ScreenId::Transfer, -1, false);
         return;
@@ -195,6 +199,8 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             } else {
                 recorder_.stop_all();
                 flush_pending_saves(true);
+                hal_.cancel_wifi_connect();
+                web_drop_.request_stop();
                 stop_transfer_services();
                 if ((cfg_.wifi_auto_off_sleep || is_power_saver()) && hal_.wifi_enabled()) {
                     hal_.set_wifi_enabled(false);
@@ -268,7 +274,6 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             close_quickbar(false);
             close_library_sheet(false);
             close_reader_modal(false);
-            stop_transfer_services();
             if (screen_ == ScreenId::Reader || progress_dirty_) {
                 save_current_progress();
             }
@@ -558,6 +563,12 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         hal_.set_orientation_auto(cfg_.orientation_auto);
     }
     if (id != ScreenId::Transfer && screen_ == ScreenId::Transfer) {
+        hal_.cancel_wifi_connect();
+        web_drop_.request_stop();
+        if (id != ScreenId::Sleep && id != ScreenId::Loading && (transfer_mode_ == 1 || transfer_mode_ == 2)) {
+            stop_transfer_services_async(id);
+            return;
+        }
         stop_transfer_services();
     }
     if (id != ScreenId::AudiobookPlayer && screen_ == ScreenId::AudiobookPlayer) {

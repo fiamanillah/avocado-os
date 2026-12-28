@@ -48,6 +48,8 @@ AvocadoApp::~AvocadoApp() {
     if (gdrive_list_job_.worker.joinable()) gdrive_list_job_.worker.join();
     kosync_pull_job_.cancel.store(true, std::memory_order_relaxed);
     if (kosync_pull_job_.worker.joinable()) kosync_pull_job_.worker.join();
+    kosync_push_job_.cancel.store(true, std::memory_order_relaxed);
+    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
     if (wifi_scan_job_.worker.joinable()) wifi_scan_job_.worker.join();
     if (wifi_connect_job_.worker.joinable()) wifi_connect_job_.worker.join();
     if (bt_job_.worker.joinable()) bt_job_.worker.join();
@@ -122,7 +124,8 @@ void AvocadoApp::refresh_library_cache(bool sync_index) {
 
 void AvocadoApp::release_all_sd_handles() {
     // Stop network/transfer workers that might touch /sdcard
-    if (web_drop_.is_running()) web_drop_.stop();
+    hal_.cancel_wifi_connect();
+    web_drop_.stop();
     gdrive_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_job_.worker.joinable()) gdrive_job_.worker.join();
     gdrive_job_.active.store(false, std::memory_order_release);

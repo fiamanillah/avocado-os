@@ -70,7 +70,10 @@ class WifiDeviceTransport(
                     todayMin = obj["today_min"]?.jsonPrimitive?.intOrNull ?: 0,
                     streak = obj["streak"]?.jsonPrimitive?.intOrNull ?: 0,
                     syncRev = obj["sync_rev"]?.jsonPrimitive?.intOrNull ?: 0,
-                    bootId = obj["boot_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                    bootId = obj["boot_id"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    booksSig = obj["books_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    stateSig = obj["state_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    clipSig = obj["clip_sig"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 )
             }
         }
@@ -89,36 +92,47 @@ class WifiDeviceTransport(
 
     override suspend fun ping(): DeviceStatus? = pingResult().getOrNull()
 
-    override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> = withContext(Dispatchers.IO) {
-        val url = if (limit > 0) "${baseUrl()}/api/library?offset=$offset&limit=$limit" else "${baseUrl()}/api/library"
-        val body = get(url) ?: return@withContext emptyList()
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return@withContext emptyList()
-        arr.mapNotNull { el ->
-            val o = el.jsonObject
-            val rel = o["rel_path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            BookEntity(
-                relPath = rel,
-                fileName = rel.substringAfterLast('/'),
-                title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { rel.substringAfterLast('/') },
-                author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Unknown Author" },
-                category = o["category"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Uncategorized" },
-                series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
-                genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                progressPct = o["progress_pct"]?.jsonPrimitive?.intOrNull ?: 0,
-                chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                readingSeconds = o["reading_seconds"]?.jsonPrimitive?.longOrNull ?: 0L,
-                finished = o["finished"]?.jsonPrimitive?.booleanOrNull ?: false,
-                updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                bookmarkCount = o["bookmark_count"]?.jsonPrimitive?.intOrNull ?: 0,
-                highlightCount = o["highlight_count"]?.jsonPrimitive?.intOrNull ?: 0,
-                sizeBytes = o["size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
-                bookHash = o["hash"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                onDevice = true
-            )
-        }
+    override suspend fun fetchSyncManifest(): List<ManifestBookRow>? = withContext(Dispatchers.IO) {
+        val body = getResult("${baseUrl()}/api/sync/manifest").getOrNull() ?: return@withContext null
+        TsvSyncCodec.parseSyncManifestTsv(body)
     }
+
+    override suspend fun fetchLibraryResult(offset: Int, limit: Int): Result<List<BookEntity>> =
+        withContext(Dispatchers.IO) {
+            val url = if (limit > 0) "${baseUrl()}/api/library?offset=$offset&limit=$limit" else "${baseUrl()}/api/library"
+            val body = getResult(url).getOrElse { return@withContext Result.failure(it) }
+            runCatching {
+                val arr = json.parseToJsonElement(body).jsonArray
+                arr.mapNotNull { el ->
+                    val o = el.jsonObject
+                    val rel = o["rel_path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    BookEntity(
+                        relPath = rel,
+                        fileName = rel.substringAfterLast('/'),
+                        title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { rel.substringAfterLast('/') },
+                        author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Unknown Author" },
+                        category = o["category"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Uncategorized" },
+                        series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
+                        genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        progressPct = o["progress_pct"]?.jsonPrimitive?.intOrNull ?: 0,
+                        chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                        pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                        readingSeconds = o["reading_seconds"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        finished = o["finished"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        bookmarkCount = o["bookmark_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                        highlightCount = o["highlight_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                        sizeBytes = o["size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        bookHash = o["hash"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        onDevice = true
+                    )
+                }
+            }
+        }
+
+    override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> =
+        fetchLibraryResult(offset, limit).getOrDefault(emptyList())
 
     override suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = withContext(Dispatchers.IO) {
         val body = get("${baseUrl()}/api/clippings")
@@ -210,6 +224,7 @@ class WifiDeviceTransport(
                 .post(file.asRequestBody("application/octet-stream".toMediaType()))
                 .build()
             http.newCall(req).execute().use { r ->
+                if (r.code == 401) onUnauthorized()
                 r.isSuccessful to (r.body?.string().orEmpty())
             }
         }.getOrElse { false to (it.message ?: "Upload failed") }
@@ -237,6 +252,7 @@ class WifiDeviceTransport(
         runCatching {
             val url = "${baseUrl()}/api/fs/download?root=${enc(root)}&path=${enc(path)}"
             http.newCall(reqBuilder(url).build()).execute().use { r ->
+                if (r.code == 401) onUnauthorized()
                 if (r.isSuccessful) r.body?.bytes() else null
             }
         }.getOrNull()
@@ -246,6 +262,7 @@ class WifiDeviceTransport(
         runCatching {
             val url = "${baseUrl()}/api/fs/download?root=${enc(root)}&path=${enc(path)}"
             http.newCall(reqBuilder(url).build()).execute().use { r ->
+                if (r.code == 401) onUnauthorized()
                 if (!r.isSuccessful) return@use false
                 val inp = r.body?.byteStream() ?: return@use false
                 destFile.parentFile?.mkdirs()
@@ -365,24 +382,31 @@ class WifiDeviceTransport(
         postText("${baseUrl()}/api/clippings/add", body) != null
     }
 
-    override suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? =
+    override suspend fun fetchBookMetadataResult(relPath: String): Result<DeviceBookMeta?> =
         withContext(Dispatchers.IO) {
-            val body = get("${baseUrl()}/api/book/meta?path=${enc(relPath)}") ?: return@withContext null
-            val o = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
-            DeviceBookMeta(
-                title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                language = o["language"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                publisher = o["publisher"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                publishYear = o["publish_year"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                isbn = o["isbn"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
-                estimatedPages = o["estimated_pages"]?.jsonPrimitive?.intOrNull ?: 0,
-                description = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val res = getResult("${baseUrl()}/api/book/meta?path=${enc(relPath)}")
+            val body = res.getOrElse { return@withContext Result.failure(it) }
+            val o = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                ?: return@withContext Result.success(null)
+            Result.success(
+                DeviceBookMeta(
+                    title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    language = o["language"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    publisher = o["publisher"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    publishYear = o["publish_year"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    isbn = o["isbn"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
+                    estimatedPages = o["estimated_pages"]?.jsonPrimitive?.intOrNull ?: 0,
+                    description = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                )
             )
         }
+
+    override suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? =
+        fetchBookMetadataResult(relPath).getOrNull()
 
     override suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean =
         withContext(Dispatchers.IO) {
@@ -404,21 +428,45 @@ class WifiDeviceTransport(
             postText("${baseUrl()}/api/book/meta?path=${enc(relPath)}", lines.joinToString("\n")) != null
         }
 
-    override suspend fun fetchBookCoverBytes(relPath: String): ByteArray? = withContext(Dispatchers.IO) {
+    override suspend fun fetchBookCoverOutcome(relPath: String): CoverFetchOutcome = withContext(Dispatchers.IO) {
         runCatching {
             val url = "${baseUrl()}/api/book/cover?path=${enc(relPath)}"
             http.newCall(reqBuilder(url).build()).execute().use { r ->
-                if (r.isSuccessful) r.body?.bytes()?.takeIf { it.size > 64 } else null
+                when {
+                    r.code == 401 -> {
+                        onUnauthorized()
+                        CoverFetchOutcome.Error(PairingTokenRequiredException())
+                    }
+                    r.code == 429 -> CoverFetchOutcome.Error(TooManyRequestsException())
+                    r.code == 404 -> CoverFetchOutcome.Missing
+                    r.isSuccessful -> {
+                        val bytes = r.body?.bytes()?.takeIf { it.size > 64 }
+                        if (bytes != null) CoverFetchOutcome.Bytes(bytes) else CoverFetchOutcome.Missing
+                    }
+                    else -> CoverFetchOutcome.Error(java.io.IOException("HTTP ${r.code}"))
+                }
             }
-        }.getOrNull()
+        }.getOrElse { CoverFetchOutcome.Error(it) }
     }
 
-    private fun get(url: String): String? = runCatching {
+    override suspend fun fetchBookCoverBytes(relPath: String): ByteArray? =
+        (fetchBookCoverOutcome(relPath) as? CoverFetchOutcome.Bytes)?.data
+
+    private fun getResult(url: String): Result<String> = runCatching {
         http.newCall(reqBuilder(url).build()).execute().use { r ->
-            if (r.code == 401) onUnauthorized()
-            if (r.isSuccessful) r.body?.string() else null
+            when {
+                r.code == 401 -> {
+                    onUnauthorized()
+                    throw PairingTokenRequiredException()
+                }
+                r.code == 429 -> throw TooManyRequestsException()
+                !r.isSuccessful -> throw java.io.IOException("HTTP ${r.code}")
+                else -> r.body?.string().orEmpty()
+            }
         }
-    }.getOrNull()
+    }
+
+    private fun get(url: String): String? = getResult(url).getOrNull()
 
     private fun postText(url: String, body: String): String? = runCatching {
         val req = reqBuilder(url)

@@ -165,22 +165,25 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
         }
     }
     book_.load_chapter(cur_chapter_, cur_paragraphs_);
-    if (book_prog_.chapter_frac >= 0.0f) {
+    auto paginate_at_frac = [&](float frac) {
         auto known_it = chapter_page_counts_.find(cur_chapter_);
-        if (book_prog_.chapter_frac <= 0.0f) {
+        if (frac <= 0.0f) {
             cur_page_ = 0;
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
         } else if (known_it != chapter_page_counts_.end() && known_it->second > 1) {
             const int est_pg = std::clamp(
-                static_cast<int>(std::lround(book_prog_.chapter_frac * (known_it->second - 1))),
+                static_cast<int>(std::lround(frac * (known_it->second - 1))),
                 0, known_it->second - 1);
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, est_pg);
             cur_page_ = std::clamp(est_pg, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
         } else {
             renderer_.paginate(cur_paragraphs_, cur_pages_);
             const int max_pg = std::max(0, static_cast<int>(cur_pages_.size()) - 1);
-            cur_page_ = std::clamp(static_cast<int>(std::lround(book_prog_.chapter_frac * max_pg)), 0, max_pg);
+            cur_page_ = std::clamp(static_cast<int>(std::lround(frac * max_pg)), 0, max_pg);
         }
+    };
+    if (book_prog_.chapter_frac >= 0.0f) {
+        paginate_at_frac(book_prog_.chapter_frac);
         book_prog_.chapter_frac = -1.0f;
         book_prog_.page_idx = cur_page_;
     } else if (book_prog_.chapter_idx == 0 && book_prog_.page_idx == 0 && book_prog_.progress_pct > 0 &&
@@ -193,21 +196,7 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
             cur_chapter_ = std::clamp(mch, 0, std::max(0, book_.chapter_count() - 1));
             book_.load_chapter(cur_chapter_, cur_paragraphs_);
         }
-        auto known_it = chapter_page_counts_.find(cur_chapter_);
-        if (cf <= 0.0f) {
-            cur_page_ = 0;
-            renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
-        } else if (known_it != chapter_page_counts_.end() && known_it->second > 1) {
-            const int est_pg = std::clamp(
-                static_cast<int>(std::lround(cf * (known_it->second - 1))),
-                0, known_it->second - 1);
-            renderer_.paginate_begin(cur_paragraphs_, cur_pages_, est_pg);
-            cur_page_ = std::clamp(est_pg, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
-        } else {
-            renderer_.paginate(cur_paragraphs_, cur_pages_);
-            const int max_pg = std::max(0, static_cast<int>(cur_pages_.size()) - 1);
-            cur_page_ = std::clamp(static_cast<int>(std::lround(cf * max_pg)), 0, max_pg);
-        }
+        paginate_at_frac(cf);
     } else {
         renderer_.paginate_begin(cur_paragraphs_, cur_pages_, cur_page_);
         cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));

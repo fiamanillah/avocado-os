@@ -65,6 +65,7 @@ public:
     std::string local_ip() const override;
     std::vector<WifiNetwork> scan_wifi() override;
     bool connect_wifi(const std::string& ssid, const std::string& password) override;
+    void cancel_wifi_connect() override;
     bool forget_wifi(const std::string& ssid) override;
 
     void set_bt_audio_mode(BtAudioMode mode) override;
@@ -183,10 +184,12 @@ private:
     int16_t vcom_mv_ = -1600;
     bool epd_rail_autocut_ = true;
 
+    mutable std::mutex wifi_mu_;
+    std::atomic<bool> wifi_abort_{false};
     std::atomic<bool> wifi_on_{false};
     std::atomic<bool> wifi_power_held_{false};
     std::atomic<bool> wifi_ap_on_{false};
-    bool wifi_ap_power_held_ = false;
+    std::atomic<bool> wifi_ap_power_held_{false};
     std::atomic<bool> bt_audio_inited_{false};
     std::once_flag bt_init_once_;
     std::atomic<bool> bt_reset_attempted_{false};

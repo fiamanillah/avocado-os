@@ -144,7 +144,7 @@ class LocalLibraryStore(
         writeBytes(metaDir, CATALOG_FILE_NAME, "text/tab-separated-values", body.toByteArray(Charsets.UTF_8))
     }
 
-    private data class CatalogEntry(
+    data class CatalogEntry(
         val docRelPath: String,
         val size: Long,
         val mtime: Long,
@@ -173,6 +173,15 @@ class LocalLibraryStore(
             if (it.bookHash.isNotBlank()) hashes += it.bookHash
         }
         rels to hashes
+    }
+
+    suspend fun flushCatalogEntries(updates: Map<String, CatalogEntry>) = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext
+        val root = rootDoc() ?: return@withContext
+        val (metaDir, _) = ensureMetadataDirs(root) ?: return@withContext
+        val catalog = readCatalog(metaDir)
+        catalog.putAll(updates)
+        writeCatalog(metaDir, catalog)
     }
 
     suspend fun hasBook(book: BookEntity): Boolean = withContext(Dispatchers.IO) {
@@ -216,7 +225,8 @@ class LocalLibraryStore(
     suspend fun saveBookAndMetadata(
         book: BookEntity,
         sourceFile: File,
-        coverFile: File? = null
+        coverFile: File? = null,
+        deferredCatalog: MutableMap<String, CatalogEntry>? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val root = rootDoc() ?: return@withContext false
         if (!sourceFile.exists() || sourceFile.length() <= 16L) return@withContext false
@@ -232,15 +242,20 @@ class LocalLibraryStore(
             writeFileStream(coversDir, "$hash.jpg", "image/jpeg", coverFile)
         }
 
-        val catalog = readCatalog(metaDir)
-        catalog[docRel] = CatalogEntry(
+        val entry = CatalogEntry(
             docRelPath = docRel,
             size = written.length(),
             mtime = written.lastModified(),
             bookRelPath = book.relPath,
             bookHash = hash
         )
-        writeCatalog(metaDir, catalog)
+        if (deferredCatalog != null) {
+            deferredCatalog[docRel] = entry
+        } else {
+            val catalog = readCatalog(metaDir)
+            catalog[docRel] = entry
+            writeCatalog(metaDir, catalog)
+        }
         true
     }
 
@@ -267,6 +282,19 @@ class LocalLibraryStore(
         val existingBooks = bookDao.getAll()
         val byRel = existingBooks.associateBy { it.relPath }
         val byHash = existingBooks.filter { it.bookHash.isNotBlank() }.associateBy { it.bookHash }
+        val byFormatted = HashMap<String, BookEntity>(existingBooks.size * 2 + 1)
+        val byRootFile = HashMap<String, BookEntity>()
+        val bySizeTitle = HashMap<Pair<Long, String>, BookEntity>()
+        for (it in existingBooks) {
+            val (bCat, bFmt) = formatStructuredSubpath(it.category, it.title, it.author, it.fileName)
+            byFormatted["$bCat/$bFmt".lowercase()] = it
+            if (it.relPath.equals(it.fileName, ignoreCase = true)) {
+                byRootFile[it.fileName.lowercase()] = it
+            }
+            if (it.sizeBytes > 0L && it.title.isNotBlank()) {
+                bySizeTitle[it.sizeBytes to it.title.lowercase()] = it
+            }
+        }
 
         val discoveredFiles = mutableListOf<Triple<DocumentFile, String, String>>() // doc, relDocPath, topFolderCat
         fun walk(dir: DocumentFile, relPrefix: String, topCat: String) {
@@ -286,6 +314,9 @@ class LocalLibraryStore(
 
         var discoveredCount = 0
         val nextCatalog = linkedMapOf<String, CatalogEntry>()
+        val pendingBooks = mutableListOf<BookEntity>()
+        val existingCatNames = categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
+        val newCategories = linkedMapOf<String, CategoryEntity>()
 
         for ((doc, docRel, topCat) in discoveredFiles) {
             val size = doc.length()
@@ -322,12 +353,9 @@ class LocalLibraryStore(
                 val matchedExisting = prevCat?.bookRelPath?.let { byRel[it] }
                     ?: byRel[docRel]
                     ?: byHash[hash]
-                    ?: existingBooks.firstOrNull {
-                        val (bCat, bFmt) = formatStructuredSubpath(it.category, it.title, it.author, it.fileName)
-                        docRel.equals("$bCat/$bFmt", ignoreCase = true) ||
-                            (it.relPath.equals(it.fileName, ignoreCase = true) && topCat.isBlank() && it.fileName.equals(fileName, ignoreCase = true)) ||
-                            (it.sizeBytes == size && it.title.equals(title, ignoreCase = true))
-                    }
+                    ?: byFormatted[docRel.lowercase()]
+                    ?: (if (topCat.isBlank()) byRootFile[fileName.lowercase()] else null)
+                    ?: bySizeTitle[size to title.lowercase()]
 
                 val relPath = matchedExisting?.relPath ?: docRel
                 var localFilePath = matchedExisting?.localFilePath.orEmpty()
@@ -385,9 +413,9 @@ class LocalLibraryStore(
                         updatedTs = (mtime / 1000L).takeIf { it > 0L } ?: (System.currentTimeMillis() / 1000L)
                     )
                 }
-                bookDao.upsert(finalBook)
-                if (finalBook.category.isNotBlank()) {
-                    categoryDao.upsert(CategoryEntity(name = finalBook.category))
+                pendingBooks += finalBook
+                if (finalBook.category.isNotBlank() && existingCatNames.add(finalBook.category.lowercase())) {
+                    newCategories[finalBook.category] = CategoryEntity(name = finalBook.category)
                 }
                 nextCatalog[docRel] = CatalogEntry(
                     docRelPath = docRel,
@@ -401,6 +429,8 @@ class LocalLibraryStore(
             }
         }
 
+        if (pendingBooks.isNotEmpty()) bookDao.upsertAll(pendingBooks)
+        if (newCategories.isNotEmpty()) categoryDao.upsertAll(newCategories.values.toList())
         writeCatalog(metaDir, nextCatalog)
         LocalScanResult(discoveredCount, discoveredFiles.size, folderDisplayName())
     }

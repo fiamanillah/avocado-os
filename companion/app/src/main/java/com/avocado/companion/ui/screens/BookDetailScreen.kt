@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +73,12 @@ fun BookDetailScreen(
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
+
+    LaunchedEffect(book.relPath, isConnected) {
+        if (isConnected && book.localCoverPath.isBlank()) {
+            vm.ensureBookCoverIfMissing(book)
+        }
+    }
 
     var showEditDialog by remember { mutableStateOf(false) }
     var showDeleteSyncConfirm by remember { mutableStateOf(false) }

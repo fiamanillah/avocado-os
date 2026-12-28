@@ -154,11 +154,23 @@ void EspHal::send_bt_uart_at(const char* cmd) {
 // Wi-Fi (On-Demand Only)
 // ============================================================================
 
+void EspHal::cancel_wifi_connect() {
+    wifi_abort_.store(true, std::memory_order_release);
+}
+
 void EspHal::set_wifi_enabled(bool on) {
+    if (!on) wifi_abort_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> wlk(wifi_mu_);
     auto& ws = WifiStation::GetInstance();
     if (on) {
-        if (wifi_ap_on_) {
-            set_wifi_hotspot(false);
+        wifi_abort_.store(false, std::memory_order_release);
+        if (wifi_ap_on_.load(std::memory_order_acquire)) {
+            if (wifi_ap_on_.exchange(false)) {
+                WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
+            }
+            if (wifi_ap_power_held_.exchange(false)) {
+                PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
+            }
         }
         esp_err_t net_err = esp_netif_init();
         if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
@@ -188,25 +200,35 @@ void EspHal::set_wifi_enabled(bool on) {
         ws.Stop();
         ws.SetUserEnabled(false);
         wifi_on_ = false;
-        if (wifi_power_held_) {
+        if (wifi_power_held_.exchange(false)) {
             PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
-            wifi_power_held_ = false;
         }
     }
 }
 
 bool EspHal::wifi_enabled() const {
     auto& ws = WifiStation::GetInstance();
-    return wifi_on_ || wifi_ap_on_ || ws.IsConnected();
+    return wifi_on_.load(std::memory_order_acquire) ||
+           wifi_ap_on_.load(std::memory_order_acquire) ||
+           ws.IsConnected();
 }
 
 bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
+    if (!on) wifi_abort_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> wlk(wifi_mu_);
     auto& ws = WifiStation::GetInstance();
     if (on) {
-        if (wifi_on_ || ws.IsConnected() || ws.IsLinkInProgress()) {
-            set_wifi_enabled(false);
+        wifi_abort_.store(false, std::memory_order_release);
+        if (wifi_on_.load(std::memory_order_acquire) || ws.IsConnected() || ws.IsLinkInProgress()) {
+            Display::WaitPanelIdle(1500);
+            ws.Stop();
+            ws.SetUserEnabled(false);
+            wifi_on_ = false;
+            if (wifi_power_held_.exchange(false)) {
+                PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+            }
         }
-        if (wifi_ap_on_) return true;
+        if (wifi_ap_on_.load(std::memory_order_acquire)) return true;
         esp_err_t net_err = esp_netif_init();
         if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
             ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
@@ -214,18 +236,17 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
         Display::WaitPanelIdle(1500);
         // Stop any idle STA instance cleanly BEFORE starting pure SoftAP (eliminates STA scan vs AP race).
         ws.Stop();
-        if (!wifi_ap_power_held_) {
+        if (!wifi_ap_power_held_.exchange(true)) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::UiKeepNet);
-            wifi_ap_power_held_ = true;
         }
         const char* ap_ssid = ssid.empty() ? "Avocado-EInk4" : ssid.c_str();
         WifiApStartResult res = WifiRadio::GetInstance().StartAccessPoint(ap_ssid);
-        wifi_ap_on_ = (res == WifiApStartResult::Ok);
-        if (!wifi_ap_on_) {
+        const bool ap_ok = (res == WifiApStartResult::Ok);
+        wifi_ap_on_.store(ap_ok, std::memory_order_release);
+        if (!ap_ok) {
             ESP_LOGW(kTag, "StartAccessPoint('%s') failed (%d)", ap_ssid, static_cast<int>(res));
-            if (wifi_ap_power_held_) {
+            if (wifi_ap_power_held_.exchange(false)) {
                 PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
-                wifi_ap_power_held_ = false;
             }
             return false;
         }
@@ -234,33 +255,29 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
     } else {
         // Avoid LCD DMA underrun clear-flash when tearing down SoftAP during EPD scan
         Display::WaitPanelIdle(1500);
-        if (wifi_ap_on_) {
+        if (wifi_ap_on_.exchange(false)) {
             WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
-            wifi_ap_on_ = false;
         }
-        if (wifi_ap_power_held_) {
+        if (wifi_ap_power_held_.exchange(false)) {
             PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
-            wifi_ap_power_held_ = false;
         }
         return true;
     }
 }
 
 bool EspHal::wifi_hotspot_active() const {
-    return wifi_ap_on_;
+    return wifi_ap_on_.load(std::memory_order_acquire);
 }
 
 std::string EspHal::wifi_ssid() const {
     auto& ws = WifiStation::GetInstance();
     if (!ws.IsConnected()) return "";
-    const_cast<EspHal*>(this)->maybe_trigger_auto_ntp_sync();
     return ws.GetSsid();
 }
 
 std::string EspHal::local_ip() const {
     auto& ws = WifiStation::GetInstance();
     if (!ws.IsConnected()) return "";
-    const_cast<EspHal*>(this)->maybe_trigger_auto_ntp_sync();
     return ws.GetIpAddress();
 }
 
@@ -356,46 +373,60 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
 
 bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) {
     if (ssid.empty() || ssid.size() > 32 || password.size() > 63) return false;
-    if (wifi_ap_on_) {
-        set_wifi_hotspot(false);
-    }
-    esp_err_t net_err = esp_netif_init();
-    if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
-    }
-    Display::WaitPanelIdle(1500);
     auto& ws = WifiStation::GetInstance();
-    // Save credentials BEFORE starting Wi-Fi so the initial scan sees them
-    std::string s_copy = ssid;
-    std::string p_copy = password;
-    ws.AddAuth(std::move(s_copy), std::move(p_copy));
-    if (ws.IsConnected() && ws.GetSsid() == ssid) {
-        if (!wifi_power_held_) {
+    {
+        std::lock_guard<std::mutex> wlk(wifi_mu_);
+        wifi_abort_.store(false, std::memory_order_release);
+        if (wifi_ap_on_.exchange(false)) {
+            Display::WaitPanelIdle(1500);
+            WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
+            if (wifi_ap_power_held_.exchange(false)) {
+                PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
+            }
+        }
+        esp_err_t net_err = esp_netif_init();
+        if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
+        }
+        Display::WaitPanelIdle(1500);
+        // Save credentials BEFORE starting Wi-Fi so the initial scan sees them
+        std::string s_copy = ssid;
+        std::string p_copy = password;
+        ws.AddAuth(std::move(s_copy), std::move(p_copy));
+        if (ws.IsConnected() && ws.GetSsid() == ssid) {
+            if (!wifi_power_held_.exchange(true)) {
+                PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
+            }
+            wifi_on_ = true;
+            return true;
+        }
+        if (ws.IsConnected() || ws.IsLinkInProgress()) {
+            ws.Stop();
+        }
+        // Set user-enabled BEFORE acquiring ForegroundNetwork to avoid PowerPolicy pause race
+        ws.SetUserEnabled(true);
+        if (!wifi_power_held_.exchange(true)) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
-            wifi_power_held_ = true;
         }
-        wifi_on_ = true;
-        return true;
-    }
-    if (ws.IsConnected() || ws.IsLinkInProgress()) {
-        ws.Stop();
-    }
-    // Set user-enabled BEFORE acquiring ForegroundNetwork to avoid PowerPolicy pause race
-    ws.SetUserEnabled(true);
-    if (!wifi_power_held_) {
-        PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
-        wifi_power_held_ = true;
-    }
-    esp_err_t err = ws.Start();
-    if (err != ESP_OK) {
-        ws.SetUserEnabled(false);
-        wifi_on_ = false;
-        if (wifi_power_held_.exchange(false)) {
-            PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+        esp_err_t err = ws.Start();
+        if (err != ESP_OK) {
+            ws.SetUserEnabled(false);
+            wifi_on_ = false;
+            if (wifi_power_held_.exchange(false)) {
+                PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+            }
+            return false;
         }
-        return false;
     }
-    bool connected = ws.WaitForConnected(12000);
+    bool connected = false;
+    for (int slice = 0; slice < 60 && !wifi_abort_.load(std::memory_order_acquire); ++slice) {
+        if (ws.WaitForConnected(200)) {
+            connected = true;
+            break;
+        }
+    }
+    if (wifi_abort_.load(std::memory_order_acquire)) connected = false;
+    std::lock_guard<std::mutex> wlk(wifi_mu_);
     wifi_on_ = connected;
     if (!connected) {
         ws.Stop();
@@ -403,12 +434,16 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
         if (wifi_power_held_.exchange(false)) {
             PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
         }
+    } else {
+        maybe_trigger_auto_ntp_sync();
     }
     return connected;
 }
 
 bool EspHal::forget_wifi(const std::string& ssid) {
     (void)ssid;
+    wifi_abort_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> wlk(wifi_mu_);
     auto& ws = WifiStation::GetInstance();
     ws.Stop();
     ws.SetUserEnabled(false);

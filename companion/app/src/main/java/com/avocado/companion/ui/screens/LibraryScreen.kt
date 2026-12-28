@@ -62,8 +62,6 @@ fun LibraryScreen(
     status: DeviceStatus,
     lastSyncTs: Long,
     metadataProgress: Pair<Int, Int>?,
-    hasMoreDeviceBooks: Boolean,
-    isLoadingMoreBooks: Boolean,
     onOpenBook: (BookEntity) -> Unit,
     onReadBook: (BookEntity) -> Unit,
     onOpenDeviceTab: () -> Unit
@@ -143,7 +141,7 @@ fun LibraryScreen(
 
     val displayed = remember(filtered, visibleLimit) { filtered.take(visibleLimit) }
     val hasMoreLocal = filtered.size > displayed.size
-    val canLoadMore = hasMoreLocal || (hasMoreDeviceBooks && search.isBlank() && selectedCategory == "All")
+    val canLoadMore = hasMoreLocal
     val pendingUploads = books.count { it.pendingUploadToDevice || it.pendingProgressSync }
 
     if (showCategoriesDialog) {
@@ -367,10 +365,8 @@ fun LibraryScreen(
                         PaginationFooter(
                             shown = displayed.size,
                             totalKnown = filtered.size,
-                            isLoading = isLoadingMoreBooks,
-                            onLoadMore = {
-                                if (hasMoreLocal) visibleLimit += 18 else vm.loadMoreBooksFromDevice()
-                            }
+                            isLoading = false,
+                            onLoadMore = { visibleLimit += 18 }
                         )
                     }
                 }
@@ -406,10 +402,8 @@ fun LibraryScreen(
                         PaginationFooter(
                             shown = displayed.size,
                             totalKnown = filtered.size,
-                            isLoading = isLoadingMoreBooks,
-                            onLoadMore = {
-                                if (hasMoreLocal) visibleLimit += 18 else vm.loadMoreBooksFromDevice()
-                            }
+                            isLoading = false,
+                            onLoadMore = { visibleLimit += 18 }
                         )
                     }
                 }

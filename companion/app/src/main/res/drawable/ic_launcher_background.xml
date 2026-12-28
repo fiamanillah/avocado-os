@@ -3,18 +3,12 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep Botanical Avocado Rind Background -->
+    <!-- Folio Ink Primary Canvas -->
     <path
-        android:fillColor="#1B3117"
+        android:fillColor="#15150F"
         android:pathData="M0,0h108v108h-108z" />
-    <!-- Subtle sunlit radial corner glow -->
+    <!-- Subtle Olive Center Aura inside Safe Zone -->
     <path
-        android:fillColor="#274421"
-        android:pathData="M0,0h108v58c-28,16 -72,18 -108,2z" />
-    <!-- Subtle geometric E-Ink folio frame accent -->
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#3A5E2B"
-        android:strokeWidth="1.5"
-        android:pathData="M18,18h72v72h-72z" />
+        android:fillColor="#222B18"
+        android:pathData="M54,18a36,36 0,1 0,0 72a36,36 0,1 0,0 -72z" />
 </vector>

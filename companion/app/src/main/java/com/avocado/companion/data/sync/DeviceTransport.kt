@@ -14,7 +14,26 @@ data class DeviceStatus(
     val todayMin: Int = 0,
     val streak: Int = 0,
     val syncRev: Int = 0,
-    val bootId: Long = 0L
+    val bootId: Long = 0L,
+    val booksSig: String = "",
+    val stateSig: String = "",
+    val clipSig: String = ""
+)
+
+data class ManifestBookRow(
+    val relPath: String,
+    val bookHash: String,
+    val sizeBytes: Long,
+    val mtimeSec: Long,
+    val progressPct: Int,
+    val chapterIdx: Int,
+    val pageIdx: Int,
+    val finished: Boolean,
+    val readingSeconds: Long,
+    val updatedTs: Long,
+    val highlightCount: Int,
+    val bookmarkCount: Int,
+    val category: String
 )
 
 data class DeviceSettingsSnapshot(
@@ -106,12 +125,25 @@ class PairingTokenRequiredException(
     message: String = "Enter the 6-digit pairing PIN shown on your e-reader"
 ) : Exception(message)
 
+class TooManyRequestsException(
+    message: String = "E-reader is temporarily rate-limiting requests"
+) : Exception(message)
+
+sealed class CoverFetchOutcome {
+    data class Bytes(val data: ByteArray) : CoverFetchOutcome()
+    data object Missing : CoverFetchOutcome()
+    data class Error(val cause: Throwable) : CoverFetchOutcome()
+}
+
 interface DeviceTransport {
     val label: String
     suspend fun ping(): DeviceStatus?
     suspend fun pingResult(): Result<DeviceStatus> =
         ping()?.let { Result.success(it) } ?: Result.failure(java.io.IOException("Device not reachable via $label"))
+    suspend fun fetchSyncManifest(): List<ManifestBookRow>? = null
     suspend fun fetchLibrary(offset: Int = 0, limit: Int = 20): List<BookEntity>
+    suspend fun fetchLibraryResult(offset: Int = 0, limit: Int = 20): Result<List<BookEntity>> =
+        runCatching { fetchLibrary(offset, limit) }
     suspend fun fetchClippings(): List<ClippingEntity>
     suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = Result.success(fetchClippings())
     suspend fun fetchStats(): List<DailyStatEntity>
@@ -154,6 +186,8 @@ interface DeviceTransport {
         createdTs: Long = System.currentTimeMillis() / 1000L
     ): Boolean = false
     suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? = null
+    suspend fun fetchBookMetadataResult(relPath: String): Result<DeviceBookMeta?> =
+        runCatching { fetchBookMetadata(relPath) }
     suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean = false
     suspend fun pushBookMetadataBatch(items: List<Pair<String, DeviceBookMeta>>): Boolean {
         var allOk = true
@@ -163,6 +197,10 @@ interface DeviceTransport {
         return allOk
     }
     suspend fun fetchBookCoverBytes(relPath: String): ByteArray? = null
+    suspend fun fetchBookCoverOutcome(relPath: String): CoverFetchOutcome {
+        val bytes = runCatching { fetchBookCoverBytes(relPath) }.getOrElse { return CoverFetchOutcome.Error(it) }
+        return if (bytes != null && bytes.size > 64) CoverFetchOutcome.Bytes(bytes) else CoverFetchOutcome.Missing
+    }
     suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
         fetchBookMetadata(relPath) to fetchBookCoverBytes(relPath)
     suspend fun fetchPlugins(): List<PluginInfoDto> = emptyList()

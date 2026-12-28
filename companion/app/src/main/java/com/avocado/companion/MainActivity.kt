@@ -8,9 +8,11 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
@@ -28,8 +30,11 @@ import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.TabletAndroid
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.avocado.companion.ui.MainViewModel
@@ -105,6 +111,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     val screenshots by vm.screenshots.collectAsState()
     val wallpapers by vm.wallpapers.collectAsState()
     val busyMsg by vm.busyMessage.collectAsState()
+    val syncStageLabel by vm.syncStageLabel.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val autoDetectNote by vm.autoDetectNote.collectAsState()
     val isAutoDetecting by vm.isAutoDetecting.collectAsState()
@@ -113,8 +120,6 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     val koSyncStatus by vm.koSyncStatus.collectAsState()
     val savedKoSyncUrls by vm.savedKoSyncUrls.collectAsState()
     val metadataProgress by vm.metadataProgress.collectAsState()
-    val hasMoreDeviceBooks by vm.hasMoreDeviceBooks.collectAsState()
-    val isLoadingMoreBooks by vm.isLoadingMoreBooks.collectAsState()
 
     var currentTab by remember { mutableIntStateOf(0) }
     var selectedBookPath by remember { mutableStateOf<String?>(null) }
@@ -192,13 +197,38 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
             .imePadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            if (busyMsg != null || metadataProgress != null) {
+            if (busyMsg != null || metadataProgress != null || syncStageLabel != null) {
                 val mp = metadataProgress
                 val frac = if (mp != null && mp.second > 0) (mp.first.toFloat() / mp.second.toFloat()).coerceIn(0f, 1f) else null
                 ProgressLine(
                     progress = frac,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = Space.gutter, vertical = 2.dp)
                 )
+            }
+            if (syncStageLabel != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Space.gutter),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = syncStageLabel.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Folio.InkSoft,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { vm.cancelBackgroundSync() }) {
+                        Text(
+                            text = "Stop Sync",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Folio.Clay
+                        )
+                    }
+                }
             }
             Box(modifier = Modifier.weight(1f)) {
                 when (currentTab) {
@@ -209,8 +239,6 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                         status = status,
                         lastSyncTs = lastSyncTs,
                         metadataProgress = metadataProgress,
-                        hasMoreDeviceBooks = hasMoreDeviceBooks,
-                        isLoadingMoreBooks = isLoadingMoreBooks,
                         onOpenBook = { selectedBookPath = it.relPath },
                         onReadBook = { readingBookPath = it.relPath },
                         onOpenDeviceTab = { currentTab = 3 }

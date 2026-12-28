@@ -28,6 +28,13 @@ Development runs inside a high-fidelity **Linux SDL2 simulator** (`build-sim/avo
 
 ## 2. Non-Negotiable Rules & Regulations
 
+### 0. Mandatory ESP32-S31 Low-Power & Performance Feasibility Gate (Priority #1 — Read Before Coding!)
+The **Metalio E-Ink 4 Plus** runs on a single constrained battery-powered **ESP32-S31** MCU over slow SPI/SDMMC microSD (FatFS) and high-latency E-Ink refreshes. **Battery life, responsiveness, and low power always take maximum priority over feature richness.** Before planning or implementing ANY new feature or firmware change, EVERY agent MUST evaluate:
+1. **CPU & wakeup budget**: Does it add polling intervals `< 500 ms` while idle, busy-waits (`sleep_for` / spinning loops), or `10 ms` tick wakes during passive audio/network idle? If yes, reject or replace with event-driven wakes or `>= 250 ms` intervals.
+2. **microSD / FatFS & RAM budget**: Does it scan directories recursively, open EPUB ZIPs, parse XML/images, or rewrite whole TSV/clipping files synchronously on LVGL UI ticks or hot HTTP handlers? If yes, offload indexing/diffing to the Android companion (`companion/`) or cache compact in-RAM fingerprints (`books_sig`, `state_sig`, `clip_sig`) with deferred atomic writes.
+3. **Radio & E-Ink refresh budget**: Keep Wi-Fi/BLE/BT OFF unless explicitly active, throttle HTTP bursts, make all teardowns cooperatively cancellable within `< 500 ms`, and never add extra partial/full panel flashes per user action.
+4. **Hard Stop / Pushback Rule**: If a requested feature is fundamentally unsuited for ESP32-S31 hardware constraints (excessive battery drain, sustained Wi-Fi polling, heavy background rendering, unbounded RAM/SD churn, or un-offloadable work), **STOP immediately, warn the user clearly why it harms battery life or responsiveness, and propose a phone-offloaded or low-power alternative instead of implementing it blindly.**
+
 ### A. Hardware & Safety Guardrails
 1. **Do NOT touch or flash physical hardware** unless the user explicitly asks to enter Stage 6 hardware flashing. Always read `docs/flashing-and-recovery.md` first.
 2. **TPS65185 VCOM hard clamp**: VCOM must ALWAYS be clamped to **`[-2400, -1200] mV`** (`-1600 mV` factory default) in both `avocado_config.cc` and `Hal::set_vcom_mv()`. Never allow arbitrary voltages.

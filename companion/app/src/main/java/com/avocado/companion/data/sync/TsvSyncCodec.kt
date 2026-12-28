@@ -36,7 +36,138 @@ data class ParsedHighlight(
     val note: String = ""
 )
 
+data class ManifestDiffResult(
+    val newRemoteEntries: List<ManifestBookRow>,
+    val updatedEntities: List<BookEntity>,
+    val removedRelPaths: List<String>,
+    val alignedCount: Int,
+    val categoriesChanged: List<String>
+)
+
 object TsvSyncCodec {
+
+    fun parseSyncManifestTsv(text: String): List<ManifestBookRow> {
+        val out = ArrayList<ManifestBookRow>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trimEnd('\r')
+            if (line.isBlank() || line.startsWith("#")) continue
+            val cols = line.split('\t')
+            if (cols.size < 13 || cols[0].isBlank()) continue
+            out += ManifestBookRow(
+                relPath = cols[0].trim(),
+                bookHash = cols[1].trim(),
+                sizeBytes = cols[2].toLongOrNull() ?: 0L,
+                mtimeSec = cols[3].toLongOrNull() ?: 0L,
+                progressPct = cols[4].toIntOrNull()?.coerceIn(0, 100) ?: 0,
+                chapterIdx = cols[5].toIntOrNull() ?: 0,
+                pageIdx = cols[6].toIntOrNull() ?: 0,
+                finished = (cols[7].toIntOrNull() ?: 0) != 0,
+                readingSeconds = cols[8].toLongOrNull() ?: 0L,
+                updatedTs = cols[9].toLongOrNull() ?: 0L,
+                highlightCount = cols[10].toIntOrNull() ?: 0,
+                bookmarkCount = cols[11].toIntOrNull() ?: 0,
+                category = cols[12].trim().ifEmpty { "Uncategorized" }
+            )
+        }
+        return out
+    }
+
+    /**
+     * Performs an O(N) HashMap delta diff on the phone CPU between Room's local index
+     * and the compact e-reader TSV manifest, identifying new/changed/removed books without
+     * asking the e-reader for full JSON or EPUB ZIP parses.
+     */
+    fun diffManifestBooks(
+        localBooks: List<BookEntity>,
+        manifest: List<ManifestBookRow>
+    ): ManifestDiffResult {
+        val remotePaths = HashSet<String>(manifest.size * 2 + 1)
+        for (row in manifest) {
+            remotePaths += row.relPath
+        }
+        val localByPath = HashMap<String, BookEntity>(localBooks.size * 2 + 1)
+        val localByHash = HashMap<String, BookEntity>(localBooks.size * 2 + 1)
+        for (b in localBooks) {
+            localByPath[b.relPath] = b
+            if (b.bookHash.isNotBlank() && b.relPath !in remotePaths) {
+                localByHash[b.bookHash] = b
+            }
+        }
+        val newEntries = mutableListOf<ManifestBookRow>()
+        val updated = mutableListOf<BookEntity>()
+        val cats = linkedSetOf<String>()
+        var aligned = 0
+
+        for (row in manifest) {
+            val cat = row.category.ifBlank { "Uncategorized" }
+            cats += cat
+            val old = localByPath[row.relPath]
+                ?: row.bookHash.takeIf { it.isNotBlank() }?.let { localByHash.remove(it) }
+            if (old == null) {
+                newEntries += row
+                continue
+            }
+            val keepLocalProg = old.pendingProgressSync && old.updatedTs >= row.updatedTs
+            val useRemote = !keepLocalProg && (
+                row.updatedTs > old.updatedTs ||
+                    (!old.pendingProgressSync && (row.progressPct != old.progressPct || row.chapterIdx != old.chapterIdx))
+                )
+            val nextPct = if (useRemote) row.progressPct else old.progressPct
+            val nextCh = if (useRemote) row.chapterIdx else old.chapterIdx
+            val nextPg = if (useRemote) row.pageIdx else old.pageIdx
+            val nextSec = maxOf(row.readingSeconds, old.readingSeconds)
+            val nextFin = row.finished || old.finished || nextPct >= 100
+            val nextTs = maxOf(row.updatedTs, old.updatedTs)
+            val nextCat = if (old.category != "Uncategorized" && cat == "Uncategorized") old.category else cat
+            val movedRel = old.relPath != row.relPath
+
+            val isDirty = movedRel ||
+                !old.onDevice ||
+                old.pendingUploadToDevice ||
+                nextPct != old.progressPct ||
+                nextCh != old.chapterIdx ||
+                nextPg != old.pageIdx ||
+                nextSec != old.readingSeconds ||
+                nextFin != old.finished ||
+                nextTs != old.updatedTs ||
+                row.highlightCount != old.highlightCount ||
+                row.bookmarkCount != old.bookmarkCount ||
+                nextCat != old.category ||
+                (row.bookHash.isNotBlank() && old.bookHash != row.bookHash) ||
+                (row.sizeBytes > 0L && old.sizeBytes != row.sizeBytes)
+
+            if (!isDirty) {
+                aligned++
+            } else {
+                updated += old.copy(
+                    relPath = row.relPath,
+                    fileName = row.relPath.substringAfterLast('/'),
+                    bookHash = row.bookHash.ifBlank { old.bookHash },
+                    sizeBytes = if (row.sizeBytes > 0L) row.sizeBytes else old.sizeBytes,
+                    onDevice = true,
+                    pendingUploadToDevice = false,
+                    pendingProgressSync = keepLocalProg,
+                    progressPct = nextPct,
+                    chapterIdx = nextCh,
+                    pageIdx = nextPg,
+                    readingSeconds = nextSec,
+                    finished = nextFin,
+                    updatedTs = nextTs,
+                    highlightCount = row.highlightCount,
+                    bookmarkCount = row.bookmarkCount,
+                    category = nextCat
+                )
+            }
+        }
+        val removed = localBooks.filter { it.onDevice && it.relPath !in remotePaths }.map { it.relPath }
+        return ManifestDiffResult(
+            newRemoteEntries = newEntries,
+            updatedEntities = updated,
+            removedRelPaths = removed,
+            alignedCount = aligned,
+            categoriesChanged = cats.toList()
+        )
+    }
 
     private fun sanitizeTsv(s: String): String =
         s.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()

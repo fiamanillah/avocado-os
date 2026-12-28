@@ -108,6 +108,22 @@ class CompanionPrefs(context: Context) {
         get() = prefs.getLong("cache_boot_id", 0L)
         set(v) = prefs.edit().putLong("cache_boot_id", v).apply()
 
+    var lastBooksSig: String
+        get() = prefs.getString("cache_books_sig", "") ?: ""
+        set(v) = prefs.edit().putString("cache_books_sig", v).apply()
+
+    var lastStateSig: String
+        get() = prefs.getString("cache_state_sig", "") ?: ""
+        set(v) = prefs.edit().putString("cache_state_sig", v).apply()
+
+    var lastClipSig: String
+        get() = prefs.getString("cache_clip_sig", "") ?: ""
+        set(v) = prefs.edit().putString("cache_clip_sig", v).apply()
+
+    var lightSyncOnly: Boolean
+        get() = prefs.getBoolean("sync_light_only", true)
+        set(v) = prefs.edit().putBoolean("sync_light_only", v).apply()
+
     val companionDeviceId: String
         get() {
             val existing = prefs.getString("companion_device_id", null)
