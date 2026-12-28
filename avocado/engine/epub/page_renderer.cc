@@ -46,6 +46,10 @@ void PageRenderer::set_image_loader(ImageLoader loader) {
     impl_->image_loader = std::move(loader);
 }
 
+void PageRenderer::set_image_prefix_loader(ImagePrefixLoader loader) {
+    impl_->image_prefix_loader = std::move(loader);
+}
+
 void PageRenderer::clear_image_cache() {
     impl_->clear_images();
 }
@@ -342,15 +346,14 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
         };
 
         for (size_t wi = 0; wi < words.size(); ++wi) {
-            const auto& w = words[wi];
-            int ww = impl_->measure_word(w, px, style_.letter_spacing_px);
+            int ww = impl_->measure_word(words[wi], px, style_.letter_spacing_px);
             int avail = std::max(60, st.max_w - cur_line_indent());
             int add_w = line.words.empty() ? ww : (line_space_w + ww);
             if (!line.words.empty() && line_w + add_w > avail) {
                 flush_line(false);
                 add_w = ww;
             }
-            line.words.push_back(w);
+            line.words.push_back(std::move(words[wi]));
             line.word_widths.push_back(ww);
             if (!para_word_link.empty()) {
                 int16_t pl_idx = para_word_link[wi];

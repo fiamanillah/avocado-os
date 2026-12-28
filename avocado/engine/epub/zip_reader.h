@@ -36,6 +36,7 @@ public:
     uint32_t entry_uncomp_size(const std::string& name) const;
     bool read_entry(const std::string& name, std::string& out) const;
     bool read_entry(const std::string& name, std::vector<uint8_t>& out) const;
+    bool read_entry_prefix(const std::string& name, std::vector<uint8_t>& out, size_t max_bytes) const;
     std::vector<std::string> list_entries() const;
 
 private:

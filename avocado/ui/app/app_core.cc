@@ -960,11 +960,10 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
     }
     if (reader_has_pending_cache_work()) return 15u;
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::BookLoading || screen_ == ScreenId::Loading ||
-        reader_modal_ != ReaderModal::None || quickbar_open() || library_sheet_open() || keyboard_.is_open() ||
         audio_player_.state().playing || recorder_.state() != RecorderState::Idle ||
         reader_repaginate_pending_ || reader_refresh_only_pending_ ||
         !pending_covers_.empty() || !precache_jobs_.empty() ||
-        web_drop_.is_running() || transfer_start_pending_ ||
+        transfer_start_pending_ ||
         transfer_start_job_.active.load(std::memory_order_relaxed) ||
         gdrive_job_.active.load(std::memory_order_relaxed) ||
         gdrive_list_job_.active.load(std::memory_order_relaxed) ||

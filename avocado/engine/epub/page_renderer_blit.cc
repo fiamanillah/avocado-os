@@ -92,6 +92,15 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
 
     int global_word_idx = 0;
 
+    struct LineWordPos {
+        int x;
+        int w;
+        int word_idx;
+        const std::string* word;
+        int16_t link_idx;
+    };
+    std::vector<LineWordPos> lpos;
+
     for (int li = 0; li < static_cast<int>(page.lines.size()); ++li) {
         const auto& line = page.lines[static_cast<size_t>(li)];
 
@@ -211,14 +220,7 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
         }
 
         // Pre-compute word X boxes for this line so multi-word selection spans seamlessly across gaps!
-        struct LineWordPos {
-            int x;
-            int w;
-            int word_idx;
-            const std::string* word;
-            int16_t link_idx;
-        };
-        std::vector<LineWordPos> lpos;
+        lpos.clear();
         lpos.reserve(n);
         float pen_x_f = static_cast<float>(line.x_start);
         for (size_t idx = 0; idx < n; ++idx) {

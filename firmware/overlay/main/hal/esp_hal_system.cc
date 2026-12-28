@@ -360,6 +360,12 @@ StandbyWakeReason EspHal::standby_sleep_step(uint32_t max_sleep_ms) {
     return StandbyWakeReason::None;
 }
 
+void EspHal::drain_wakeup_keys() {
+    (void)InputTakePowerClick();
+    InputEvent ev{};
+    while (InputTakeEvent(&ev)) {}
+}
+
 void EspHal::power_off() {
     // Never overwrite crystal PCF8563 with drifted ESP32 RC time on power-off!
     Frontlight::GetInstance().ForceAllLow();

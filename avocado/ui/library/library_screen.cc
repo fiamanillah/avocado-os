@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -709,9 +710,11 @@ void AvocadoApp::request_open_book(const std::string& path, const std::string& t
     pending_open_book_title_ = title_hint;
     pending_open_book_author_ = author_hint;
     if (pending_open_book_title_.empty()) {
-        std::error_code ec;
-        auto sz = static_cast<uint64_t>(fs::exists(path, ec) ? fs::file_size(path, ec) : 0);
-        auto meta = library_index_.get_or_probe(path, sz, 0);
+        struct stat st{};
+        const bool ok_st = (::stat(path.c_str(), &st) == 0);
+        const uint64_t sz = (ok_st && st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
+        const uint64_t mt = (ok_st && st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 0ull;
+        auto meta = library_index_.get_or_probe(path, sz, mt);
         pending_open_book_title_ = meta.title.empty() ? fs::path(path).stem().string() : meta.title;
         if (pending_open_book_author_.empty()) pending_open_book_author_ = meta.author;
     }

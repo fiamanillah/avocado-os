@@ -241,6 +241,74 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
     return true;
 }
 
+bool ZipReader::read_entry_prefix(const std::string& name, std::vector<uint8_t>& out, size_t max_bytes) const {
+    out.clear();
+    if (!fp_ || max_bytes == 0) return false;
+    auto it = entries_.find(name);
+    if (it == entries_.end()) return false;
+    const ZipEntry& e = it->second;
+#ifdef AVOCADO_TARGET_ESP32S31
+    constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
+#else
+    constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
+#endif
+    if (e.uncomp_size > kMaxEntryBytes || e.comp_size > kMaxEntryBytes) return false;
+
+    const uint64_t lhdr_off = static_cast<uint64_t>(e.local_hdr_offset);
+    if (lhdr_off > static_cast<uint64_t>(LONG_MAX) || lhdr_off + 30u > file_size_) return false;
+    uint8_t lhdr[30];
+    if (std::fseek(fp_, static_cast<long>(lhdr_off), SEEK_SET) != 0 ||
+        std::fread(lhdr, 1, sizeof(lhdr), fp_) != sizeof(lhdr) ||
+        rd32(lhdr) != 0x04034b50u) {
+        return false;
+    }
+    const uint16_t name_len = rd16(lhdr + 26);
+    const uint16_t extra_len = rd16(lhdr + 28);
+    if (lhdr_off + 30u + static_cast<uint64_t>(name_len) + static_cast<uint64_t>(extra_len) > file_size_) return false;
+    if (std::fseek(fp_, name_len + extra_len, SEEK_CUR) != 0) return false;
+
+    const size_t want_out = std::min<size_t>(max_bytes, e.uncomp_size);
+    if (want_out == 0) return true;
+    if (e.method == 0) {
+        out.resize(want_out);
+        return std::fread(out.data(), 1, out.size(), fp_) == out.size();
+    }
+    if (e.method != 8) return false;
+
+    out.resize(want_out);
+    z_stream zs{};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+        out.clear();
+        return false;
+    }
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    uint8_t inbuf[2048];
+    uint32_t rem = e.comp_size;
+    int rc = Z_OK;
+    while (rem > 0 && zs.avail_out > 0 && rc == Z_OK) {
+        const uint32_t want = std::min<uint32_t>(rem, static_cast<uint32_t>(sizeof(inbuf)));
+        if (std::fread(inbuf, 1, want, fp_) != want) {
+            inflateEnd(&zs);
+            out.clear();
+            return false;
+        }
+        rem -= want;
+        zs.next_in = inbuf;
+        zs.avail_in = static_cast<uInt>(want);
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc == Z_BUF_ERROR && zs.avail_in == 0 && rem > 0) rc = Z_OK;
+    }
+    const uLong total_out = zs.total_out;
+    inflateEnd(&zs);
+    if (total_out == 0) {
+        out.clear();
+        return false;
+    }
+    out.resize(total_out);
+    return true;
+}
+
 bool ZipReader::read_entry(const std::string& name, std::string& out) const {
     std::vector<uint8_t> bytes;
     if (!read_entry(name, bytes)) {

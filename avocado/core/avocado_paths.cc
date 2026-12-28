@@ -34,14 +34,6 @@ bool is_audio_ext(const std::string& ext) {
     return ext == ".mp3" || ext == ".m3u" || ext == ".m3u8";
 }
 
-uint64_t entry_mtime_sec(const fs::directory_entry& entry) {
-    struct stat st{};
-    if (::stat(entry.path().c_str(), &st) == 0 && st.st_mtime > 0) {
-        return static_cast<uint64_t>(st.st_mtime);
-    }
-    return 0;
-}
-
 std::string lexical_rel_path(const fs::path& full, const fs::path& base) {
     std::string b = base.generic_string();
     while (b.size() > 1 && b.back() == '/') b.pop_back();
@@ -68,9 +60,10 @@ void collect_dir(const fs::path& base, const fs::path& current,
         const auto name = entry.path().filename().string();
         if (name.empty() || name[0] == '.') continue;
 
-        std::error_code eec;
-        const bool is_dir = entry.is_directory(eec);
-        if (eec) continue;
+        struct stat st{};
+        if (::stat(entry.path().c_str(), &st) != 0) continue;
+        const bool is_dir = S_ISDIR(st.st_mode);
+        const uint64_t mt = (st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 0ull;
         if (is_dir) {
             if (include_dirs) {
                 MediaEntry m;
@@ -78,7 +71,7 @@ void collect_dir(const fs::path& base, const fs::path& current,
                 m.full_path = entry.path().string();
                 m.rel_path = lexical_rel_path(entry.path(), base);
                 m.is_dir = true;
-                m.mtime_sec = entry_mtime_sec(entry);
+                m.mtime_sec = mt;
                 out.push_back(std::move(m));
             }
             continue;
@@ -90,10 +83,8 @@ void collect_dir(const fs::path& base, const fs::path& current,
         m.full_path = entry.path().string();
         m.rel_path = lexical_rel_path(entry.path(), base);
         m.is_dir = false;
-        std::error_code sec;
-        const uint64_t sz = entry.file_size(sec);
-        m.size_bytes = sec ? 0 : sz;
-        m.mtime_sec = entry_mtime_sec(entry);
+        m.size_bytes = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
+        m.mtime_sec = mt;
         out.push_back(std::move(m));
     }
 }
@@ -107,23 +98,22 @@ void collect_recursive(const fs::path& base, bool (*pred)(const std::string&),
         base, fs::directory_options::skip_permission_denied, dir_ec);
     for (; !dir_ec && it != fs::recursive_directory_iterator(); it.increment(dir_ec)) {
         const auto name = it->path().filename().string();
-        std::error_code eec;
-        const bool is_dir = it->is_directory(eec);
+        struct stat st{};
+        if (::stat(it->path().c_str(), &st) != 0) continue;
+        const bool is_dir = S_ISDIR(st.st_mode);
         if (name.empty() || name[0] == '.') {
-            if (!eec && is_dir) it.disable_recursion_pending();
+            if (is_dir) it.disable_recursion_pending();
             continue;
         }
-        if (eec || is_dir) continue;
+        if (is_dir) continue;
         if (!pred(lower_ext(it->path()))) continue;
         MediaEntry m;
         m.name = name;
         m.full_path = it->path().string();
         m.rel_path = lexical_rel_path(it->path(), base);
         m.is_dir = false;
-        std::error_code sec;
-        const uint64_t sz = it->file_size(sec);
-        m.size_bytes = sec ? 0 : sz;
-        m.mtime_sec = entry_mtime_sec(*it);
+        m.size_bytes = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
+        m.mtime_sec = (st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 0ull;
         out.push_back(std::move(m));
     }
 }
@@ -279,16 +269,16 @@ StorageStats PathResolver::compute_storage_stats() const {
         auto it = fs::recursive_directory_iterator(
             root, fs::directory_options::skip_permission_denied, lec);
         for (; !lec && it != fs::recursive_directory_iterator(); it.increment(lec)) {
-            std::error_code eec;
             const auto name = it->path().filename().string();
-            const bool is_dir = it->is_directory(eec);
+            struct stat st{};
+            if (::stat(it->path().c_str(), &st) != 0) continue;
+            const bool is_dir = S_ISDIR(st.st_mode);
             if (name.empty() || name[0] == '.') {
-                if (!eec && is_dir) it.disable_recursion_pending();
+                if (is_dir) it.disable_recursion_pending();
                 continue;
             }
-            if (eec || is_dir) continue;
-            uint64_t sz = it->file_size(eec);
-            if (eec) continue;
+            if (is_dir) continue;
+            uint64_t sz = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
             if (!pred || pred(lower_ext(it->path()))) {
                 ++dst.count;
             }

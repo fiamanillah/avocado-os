@@ -447,11 +447,18 @@ bool UiShaper::render_alpha(const std::string& utf8, int px_size, bool bold,
     }
 
     // Split into wrapped lines (respecting \n and space word-boundaries when max_lines > 1)
+    struct LineData {
+        std::vector<ShapedGlyph> glyphs;
+        int width_px = 0;
+    };
+    std::vector<LineData> shaped;
+
     std::vector<std::string> lines;
     if (max_lines == 1 || max_w <= 0) {
         std::string flat = utf8;
         for (char& c : flat) if (c == '\n' || c == '\r') c = ' ';
         lines.push_back(std::move(flat));
+        shaped.resize(1);
     } else {
         std::vector<std::string> words;
         size_t i = 0;
@@ -463,40 +470,62 @@ bool UiShaper::render_alpha(const std::string& utf8, int px_size, bool bold,
         }
         std::string cur;
         std::vector<ShapedGlyph> tmp_g;
+        std::vector<ShapedGlyph> cur_single_g;
+        int cur_words = 0;
         int space_w = 0;
         impl_->shape_line(" ", px_size, bold, tmp_g, space_w);
         if (space_w <= 0) space_w = std::max(3, px_size / 4);
         int cur_w = 0;
         for (size_t wi = 0; wi < words.size(); ++wi) {
             int ww = 0;
+            tmp_g.clear();
             impl_->shape_line(words[wi], px_size, bold, tmp_g, ww);
             const int next_w = cur.empty() ? ww : (cur_w + space_w + ww);
             if (!cur.empty() && next_w > max_w && static_cast<int>(lines.size()) + 1 < max_lines) {
                 lines.push_back(std::move(cur));
+                LineData ld;
+                if (cur_words == 1) {
+                    ld.glyphs = std::move(cur_single_g);
+                    ld.width_px = cur_w;
+                }
+                shaped.push_back(std::move(ld));
                 cur = words[wi];
                 cur_w = ww;
+                cur_words = 1;
+                cur_single_g = std::move(tmp_g);
             } else {
-                if (!cur.empty()) cur.push_back(' ');
+                if (!cur.empty()) {
+                    cur.push_back(' ');
+                    cur_single_g.clear();
+                } else {
+                    cur_single_g = std::move(tmp_g);
+                }
                 cur += words[wi];
                 cur_w = next_w;
+                ++cur_words;
             }
         }
-        if (!cur.empty()) lines.push_back(std::move(cur));
+        if (!cur.empty()) {
+            lines.push_back(std::move(cur));
+            LineData ld;
+            if (cur_words == 1 && (max_w <= 0 || cur_w <= max_w)) {
+                ld.glyphs = std::move(cur_single_g);
+                ld.width_px = cur_w;
+            }
+            shaped.push_back(std::move(ld));
+        }
         if (lines.empty()) return false;
     }
 
-    // Shape each line (ellipsize final line if wider than max_w)
-    struct LineData {
-        std::vector<ShapedGlyph> glyphs;
-        int width_px = 0;
-    };
-    std::vector<LineData> shaped(lines.size());
+    // Shape remaining multi-word lines (ellipsize final line if wider than max_w)
     int widest = 0;
     for (size_t li = 0; li < lines.size(); ++li) {
-        if (li + 1 == lines.size() && max_w > 0) {
-            impl_->ellipsize_line(lines[li], px_size, bold, max_w, shaped[li].glyphs, shaped[li].width_px);
-        } else {
-            impl_->shape_line(lines[li], px_size, bold, shaped[li].glyphs, shaped[li].width_px);
+        if (shaped[li].glyphs.empty()) {
+            if (li + 1 == lines.size() && max_w > 0) {
+                impl_->ellipsize_line(lines[li], px_size, bold, max_w, shaped[li].glyphs, shaped[li].width_px);
+            } else {
+                impl_->shape_line(lines[li], px_size, bold, shaped[li].glyphs, shaped[li].width_px);
+            }
         }
         widest = std::max(widest, shaped[li].width_px);
     }

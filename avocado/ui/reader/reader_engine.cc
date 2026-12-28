@@ -126,6 +126,9 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     renderer_.set_image_loader([this](const std::string& href, std::vector<uint8_t>& out) {
         return book_.read_resource(href, out);
     });
+    renderer_.set_image_prefix_loader([this](const std::string& href, std::vector<uint8_t>& out, size_t max_bytes) {
+        return book_.read_resource_prefix(href, out, max_bytes);
+    });
     clear_page_cache(false);
     last_rendered_chapter_ = -1;
     last_rendered_page_ = -1;

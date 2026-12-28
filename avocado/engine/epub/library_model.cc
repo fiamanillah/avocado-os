@@ -105,8 +105,8 @@ LibraryItem make_book_item(const MediaEntry& e, const BookProgressStore& progres
         }
         it.category = categories->resolve_category(e.rel_path, it.series, it.genres);
     } else {
-        CategoryStore tmp_cat("");
-        it.category = tmp_cat.resolve_category(e.rel_path, it.series, it.genres);
+        static const CategoryStore kEmptyCats("");
+        it.category = kEmptyCats.resolve_category(e.rel_path, it.series, it.genres);
     }
     it.ext_upper = upper_ext_no_dot(e.name);
     it.cover_book_path = e.full_path;
@@ -628,18 +628,24 @@ LibraryPageResult build_library_page(const PathResolver& paths,
             FolderStats loose_stats;
 
             for (const auto& f : all_files) {
-                LibraryItem bk = make_book_item(f, progress_store, index, categories, allow_probe);
+                uint8_t pct = 0;
+                uint64_t ts = 0;
+                bool started = false;
+                bool finished = false;
+                progress_store.get_summary(f.full_path, pct, ts, nullptr, &started, &finished);
+                const bool is_reading = !finished && (pct > 0 || started) && pct < 100;
+                const uint64_t sort_ts = ts > 0 ? ts : f.mtime_sec;
                 auto slash = f.rel_path.find('/');
                 if (slash == std::string::npos) {
                     loose_stats.books++;
-                    if (bk.status == ReadingStatus::Reading) loose_stats.reading++;
-                    loose_stats.latest_ts = std::max(loose_stats.latest_ts, bk.sort_timestamp);
+                    if (is_reading) loose_stats.reading++;
+                    loose_stats.latest_ts = std::max(loose_stats.latest_ts, sort_ts);
                 } else {
                     std::string top = f.rel_path.substr(0, slash);
                     auto& st = top_stats[top];
                     st.books++;
-                    if (bk.status == ReadingStatus::Reading) st.reading++;
-                    st.latest_ts = std::max(st.latest_ts, bk.sort_timestamp);
+                    if (is_reading) st.reading++;
+                    st.latest_ts = std::max(st.latest_ts, sort_ts);
                 }
             }
 

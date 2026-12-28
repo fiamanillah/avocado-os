@@ -505,6 +505,12 @@ bool BookDocument::read_resource(const std::string& zip_path, std::vector<uint8_
     return zip_.read_entry(zip_path, out_bytes);
 }
 
+bool BookDocument::read_resource_prefix(const std::string& zip_path, std::vector<uint8_t>& out_bytes, size_t max_bytes) const {
+    out_bytes.clear();
+    if (!open_ || !meta_.is_epub || zip_path.empty()) return false;
+    return zip_.read_entry_prefix(zip_path, out_bytes, max_bytes);
+}
+
 void BookDocument::search_text(const std::string& query, std::vector<BookSearchHit>& out,
                                int max_hits) const {
     out.clear();

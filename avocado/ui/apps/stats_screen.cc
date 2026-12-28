@@ -62,14 +62,17 @@ void AvocadoApp::render_stats_app() {
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 12, 0);
 
-    // Count library books (Finished / Reading / Unread) in memory without opening any ZIPs
+    // Count library books (Finished / Reading / Unread) in memory without opening any ZIPs or .pos files
     int lib_total = 0, lib_done = 0, lib_reading = 0;
     for (const auto& kv : library_index_.entries()) {
         ++lib_total;
-        BookProgress bp;
-        if (progress_store_.load(kv.first, bp)) {
-            if (bp.progress_pct >= 98) ++lib_done;
-            else if (bp.progress_pct > 0) ++lib_reading;
+        uint8_t pct = 0;
+        uint64_t ts = 0;
+        bool started = false;
+        bool finished = false;
+        if (progress_store_.get_summary(kv.first, pct, ts, nullptr, &started, &finished)) {
+            if (finished || pct >= 98) ++lib_done;
+            else if (pct > 0 || started) ++lib_reading;
         }
     }
 

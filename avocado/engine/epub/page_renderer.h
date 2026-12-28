@@ -84,6 +84,7 @@ struct RenderedPage {
 class PageRenderer {
 public:
     using ImageLoader = std::function<bool(const std::string& href, std::vector<uint8_t>& out_bytes)>;
+    using ImagePrefixLoader = std::function<bool(const std::string& href, std::vector<uint8_t>& out_bytes, size_t max_bytes)>;
 
     PageRenderer();
     ~PageRenderer();
@@ -93,6 +94,7 @@ public:
 
     bool configure(const RenderStyle& style);
     void set_image_loader(ImageLoader loader);
+    void set_image_prefix_loader(ImagePrefixLoader loader);
     void clear_image_cache();
     // Free L8 pixel buffer when off-screen (call only after LVGL widgets referencing it are cleaned).
     void release_buffer();

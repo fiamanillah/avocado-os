@@ -167,6 +167,7 @@ struct PageRenderer::Impl {
     bool preloaded_pag_valid = false;
 
     ImageLoader image_loader;
+    ImagePrefixLoader image_prefix_loader;
     std::list<std::string> img_lru;
     std::unordered_map<std::string, DecodedGrayImage> img_cache;
     std::unordered_map<std::string, std::pair<int, int>> img_dim_cache;
@@ -305,6 +306,12 @@ struct PageRenderer::Impl {
             return out_w > 0 && out_h > 0;
         }
         std::vector<uint8_t> raw;
+        if (image_prefix_loader && image_prefix_loader(href, raw, 4096u) && !raw.empty() &&
+            probe_image_dimensions(raw, out_w, out_h)) {
+            img_dim_cache[href] = {out_w, out_h};
+            return true;
+        }
+        raw.clear();
         if (!image_loader(href, raw) || raw.empty()) return false;
         if (probe_image_dimensions(raw, out_w, out_h)) {
             img_dim_cache[href] = {out_w, out_h};

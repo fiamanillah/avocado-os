@@ -80,6 +80,7 @@ public:
                           const std::vector<Paragraph>* cur_chapter_paras = nullptr) const;
     bool read_cover(std::vector<uint8_t>& out_bytes) const;
     bool read_resource(const std::string& zip_path, std::vector<uint8_t>& out_bytes) const;
+    bool read_resource_prefix(const std::string& zip_path, std::vector<uint8_t>& out_bytes, size_t max_bytes) const;
 
     // Streaming in-book full-text search (loads 1 chapter at a time for minimal RAM).
     void search_text(const std::string& query, std::vector<BookSearchHit>& out, int max_hits = 40) const;

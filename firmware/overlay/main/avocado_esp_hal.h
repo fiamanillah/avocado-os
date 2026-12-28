@@ -109,6 +109,7 @@ public:
     bool park_sd_for_sleep() override;
     void restore_sd_after_sleep() override;
     StandbyWakeReason standby_sleep_step(uint32_t max_sleep_ms) override;
+    void drain_wakeup_keys() override;
     void power_off() override;
     void set_cpu_power_mode(CpuPowerMode mode) override;
     CpuPowerMode cpu_power_mode() const override;

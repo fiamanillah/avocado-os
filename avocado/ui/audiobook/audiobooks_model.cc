@@ -105,6 +105,15 @@ std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
         int total_mp3s = 0;
         int subdirs_with_audio = 0;
         std::string first_mp3;
+        std::string cover_path;
+    };
+    auto is_cover_name = [](const std::string& nm) {
+        std::string low;
+        low.reserve(nm.size());
+        for (unsigned char c : nm) low.push_back(static_cast<char>(std::tolower(c)));
+        return low == "cover.jpg" || low == "cover.jpeg" || low == "cover.png" ||
+               low == "folder.jpg" || low == "folder.jpeg" || low == "folder.png" ||
+               low == "album.jpg" || low == "album.png";
     };
     auto inspect_dir = [&](const fs::path& dir) -> DirInfo {
         DirInfo d;
@@ -117,13 +126,16 @@ std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
             if (nm.empty() || nm[0] == '.') continue;
             if (e.is_directory(ec)) {
                 subdirs.push_back(e.path());
-            } else if (e.is_regular_file(ec) && is_mp3(e.path())) {
-                ++d.direct_mp3s;
-                ++d.total_mp3s;
-                if (d.first_mp3.empty() ||
-                    AudiobookPlayer::natural_compare(e.path().filename().string(),
-                                                     fs::path(d.first_mp3).filename().string()) < 0) {
-                    d.first_mp3 = e.path().string();
+            } else if (e.is_regular_file(ec)) {
+                if (d.cover_path.empty() && is_cover_name(nm)) {
+                    d.cover_path = e.path().string();
+                } else if (is_mp3(e.path())) {
+                    ++d.direct_mp3s;
+                    ++d.total_mp3s;
+                    if (d.first_mp3.empty() ||
+                        AudiobookPlayer::natural_compare(nm, fs::path(d.first_mp3).filename().string()) < 0) {
+                        d.first_mp3 = e.path().string();
+                    }
                 }
             }
         }
@@ -153,8 +165,7 @@ std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
         it.title = p.filename().string();
         it.full_path = p.string();
         it.track_count = di.total_mp3s;
-        std::string fcov = AudiobookPlayer::find_folder_cover(it.full_path);
-        it.cover_source_path = !fcov.empty() ? fcov : di.first_mp3;
+        it.cover_source_path = !di.cover_path.empty() ? di.cover_path : di.first_mp3;
         auto res = audio_player_.read_resume_summary(it.full_path);
         it.resume_track = res.has_resume ? std::clamp(res.track_idx, 0, std::max(0, di.total_mp3s - 1)) : 0;
         if (di.total_mp3s > 0 && res.has_resume) {

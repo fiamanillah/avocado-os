@@ -35,12 +35,17 @@ std::string to_lower_ascii(const std::string& s) {
     return out;
 }
 
-// StarDict index ordering: case-insensitive ASCII compare.
-int stardict_cmp(const std::string& a, const std::string& b) {
-    std::string la = to_lower_ascii(a);
-    std::string lb = to_lower_ascii(b);
-    if (la < lb) return -1;
-    if (la > lb) return 1;
+// StarDict index ordering: zero-allocation case-insensitive ASCII compare against lowercased b.
+int stardict_cmp_sv(std::string_view a, std::string_view lower_b) {
+    const size_t n = std::min(a.size(), lower_b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
+        const unsigned char cb = static_cast<unsigned char>(lower_b[i]);
+        if (ca < cb) return -1;
+        if (ca > cb) return 1;
+    }
+    if (a.size() < lower_b.size()) return -1;
+    if (a.size() > lower_b.size()) return 1;
     return 0;
 }
 
@@ -315,15 +320,15 @@ bool StarDict::lookup_exact(const std::string& lower_key, DictEntry& out) const 
         size_t wlen = static_cast<size_t>(nul - (block.data() + p));
         if (p + wlen + 1 + tail_bytes > block.size()) break;
 
-        std::string w(reinterpret_cast<const char*>(block.data() + p), wlen);
+        std::string_view w(reinterpret_cast<const char*>(block.data() + p), wlen);
         const uint8_t* meta = block.data() + p + wlen + 1;
         uint64_t off = offset_64bit_ ? rd64be(meta) : rd32be(meta);
         uint32_t sz = offset_64bit_ ? rd32be(meta + 8) : rd32be(meta + 4);
         p += wlen + 1 + tail_bytes;
 
-        int cmp = stardict_cmp(w, lower_key);
+        int cmp = stardict_cmp_sv(w, lower_key);
         if (cmp == 0) {
-            out.headword = w;
+            out.headword = std::string(w);
             out.dict_name = bookname_;
             return read_definition(off, sz, out.definition);
         }

@@ -139,14 +139,16 @@ void AvocadoApp::execute_key_action(KeyAction action) {
         case KeyAction::PowerOff:
             begin_power_off();
             break;
-        case KeyAction::SleepWake:
-            if (last_tick_ms_ > 0 && sleep_toggle_guard_ms_ > 0 &&
-                (last_tick_ms_ - sleep_toggle_guard_ms_) < 350u) {
+        case KeyAction::SleepWake: {
+            const uint32_t cur_ms = lv_tick_get();
+            if (cur_ms > 0 && sleep_toggle_guard_ms_ > 0 &&
+                cur_ms >= sleep_toggle_guard_ms_ &&
+                (cur_ms - sleep_toggle_guard_ms_) < 1200u) {
                 break;
             }
-            sleep_toggle_guard_ms_ = last_tick_ms_;
+            sleep_toggle_guard_ms_ = cur_ms;
             if (screen_ == ScreenId::Sleep) {
-                last_activity_ms_ = last_tick_ms_;
+                last_activity_ms_ = cur_ms;
                 const ScreenId target = sleep_is_preview_
                                             ? ScreenId::LockScreenSettings
                                             : (prev_screen_ == ScreenId::Sleep ? ScreenId::Home : prev_screen_);
@@ -167,25 +169,29 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 fl_idle_dimmed_ = false;
                 last_bat_poll_ms_ = 0;
                 last_clock_ms_ = 0;
+                bool opened_book = false;
                 if (was_sd_parked) {
                     reload_icon_fonts();
                     reload_ui_fonts();
                     dict_attempted_ = false;
-                    if (target == ScreenId::Reader && !resume_book.empty() &&
-                        open_book_path(resume_book, /*precache_next=*/false)) {
-                        hal_.set_frontlight(cfg_.frontlight);
-                        hal_.set_touch_locked(false);
-                cfg_.touch_locked = false;
-                hal_.set_display_frozen(false);
-                        break;
+                    if (target == ScreenId::Reader && !resume_book.empty()) {
+                        opened_book = open_book_path(resume_book, /*precache_next=*/false);
                     }
                 }
-                show_screen(target, -1, false);
+                if (!opened_book) {
+                    show_screen(target, -1, false);
+                    hal_.request_full_refresh();
+                }
                 hal_.set_touch_locked(false);
                 cfg_.touch_locked = false;
                 hal_.set_display_frozen(false);
                 hal_.set_frontlight(cfg_.frontlight);
-                hal_.request_full_refresh();
+                // Drain any delayed button release/click from the waking press and refresh guard after SD/font restore.
+                hal_.drain_wakeup_keys();
+                const uint32_t awake_ms = lv_tick_get();
+                sleep_toggle_guard_ms_ = awake_ms;
+                last_activity_ms_ = awake_ms;
+                face_down_since_ms_ = 0;
             } else {
                 recorder_.stop_all();
                 flush_pending_saves(true);
@@ -209,6 +215,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 sleep_hw_enter_at_ms_ = last_tick_ms_ + 250;
             }
             break;
+        }
         case KeyAction::AppsMenu:
             if (screen_ != ScreenId::Sleep) {
                 keyboard_.close();

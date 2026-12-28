@@ -254,6 +254,7 @@ struct Hal {
         (void)max_sleep_ms;
         return StandbyWakeReason::None;
     }
+    virtual void drain_wakeup_keys() {}
     virtual void power_off() = 0;
     virtual void set_cpu_power_mode(CpuPowerMode mode) { (void)mode; }
     virtual CpuPowerMode cpu_power_mode() const { return CpuPowerMode::PowerSaving; }
