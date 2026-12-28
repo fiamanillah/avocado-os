@@ -48,7 +48,12 @@ void AvocadoApp::process_transfer_start_tick(uint32_t now_ms) {
                     if (!hal_.local_ip().empty()) {
                         radio_ok = true;
                     } else if (!saved_ssid.empty()) {
-                        radio_ok = hal_.connect_wifi(saved_ssid, saved_pass);
+                        if (!saved_pass.empty()) {
+                            radio_ok = hal_.connect_wifi(saved_ssid, saved_pass);
+                        } else {
+                            radio_ok = hal_.connect_saved_wifi(saved_ssid) ||
+                                       hal_.connect_wifi(saved_ssid, "");
+                        }
                         if (!radio_ok) {
                             err = "Could not connect to '" + saved_ssid + "'. Check Wi-Fi in Settings.";
                         }
@@ -214,7 +219,7 @@ void AvocadoApp::render_transfer() {
                 lv_obj_add_style(wbtn, &st_btn_, 0);
                 ui::label(wbtn, "Open Wi-Fi Settings", f_sm(), ui::ink());
                 lv_obj_add_event_cb(wbtn, [](lv_event_t* e) {
-                    static_cast<AvocadoApp*>(lv_event_get_user_data(e))->show_screen(ScreenId::SettingsDetail, 3);
+                    static_cast<AvocadoApp*>(lv_event_get_user_data(e))->open_wifi_settings_from_transfer();
                 }, LV_EVENT_CLICKED, this);
             }
         } else if (web_drop_.is_running()) {

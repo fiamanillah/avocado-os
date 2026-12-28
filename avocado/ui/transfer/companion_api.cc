@@ -59,15 +59,33 @@ void AvocadoApp::refresh_sync_digests_locked() {
     sync_clip_sig_.store(csig ? csig : 1ULL, std::memory_order_relaxed);
 }
 
-void AvocadoApp::stop_transfer_services_async(ScreenId return_screen) {
+void AvocadoApp::stop_transfer_services_async(ScreenId return_screen, int return_detail) {
     hal_.cancel_wifi_connect();
     web_drop_.request_stop();
     show_loading_screen(icons::ICON_WIFI, "Stopping Transfer…",
                         "Turning Wi-Fi off cleanly",
-                        [this, return_screen]() {
+                        [this, return_screen, return_detail]() {
                             stop_transfer_services();
-                            show_screen(return_screen, -1, false);
+                            show_screen(return_screen, return_detail, false);
                         });
+}
+
+void AvocadoApp::open_wifi_settings_from_transfer() {
+    transfer_start_pending_ = false;
+    hal_.cancel_wifi_connect();
+    web_drop_.request_stop();
+    transfer_start_job_.cancel.store(true, std::memory_order_relaxed);
+    if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
+    transfer_start_job_.active.store(false, std::memory_order_release);
+    transfer_start_job_.done.store(false, std::memory_order_release);
+    web_drop_.stop();
+    transfer_mode_ = 0;
+    transfer_resume_wifi_mode2_ = true;
+    transfer_status_.clear();
+    if (!hal_.wifi_enabled()) {
+        hal_.set_wifi_enabled(true);
+    }
+    show_screen(ScreenId::SettingsDetail, 3, true, +1);
 }
 
 void AvocadoApp::stop_transfer_services() {

@@ -455,12 +455,14 @@ void AvocadoApp::open_quickbar() {
 
     const bool bt_active = !light_mode && (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx || hal_.ble_pager_enabled());
     const bool wifi_active = !light_mode && hal_.wifi_enabled();
+    const bool wifi_conn = wifi_active && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
     const bool fl_on = fl.enabled && fl.brightness > 0;
     const bool land_on = (screen_ == ScreenId::Reader) ? (reader_orient_ != 0) : cfg_.landscape_mode;
     const bool tlock_on = hal_.touch_locked() || quickbar_paused_touch_lock_;
     struct QuickAct { const char* icon; const char* label; bool active; bool disabled; int id; };
     const QuickAct acts[12] = {
-        {wifi_active ? icons::ICON_WIFI : icons::ICON_WIFI_OFF, "Wi-Fi", wifi_active, light_mode, 0},
+        {!wifi_active ? icons::ICON_WIFI_OFF : (wifi_conn ? icons::ICON_WIFI : icons::ICON_WIFI_LOW),
+         "Wi-Fi", wifi_active, light_mode, 0},
         {icons::ICON_BLUETOOTH, "Bluetooth", bt_active, light_mode, 1},
         {icons::ICON_REFRESH, "Refresh", false, false, 2},
         {icons::ICON_MOON, "Sleep", false, false, 3},

@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -103,8 +105,60 @@ public:
     bool sim_face_down = false;
     bool sim_epd_busy = false;
     bool sim_touch_locked = false;
+    void set_wifi_enabled(bool on) override {
+        ++wifi_toggle_calls;
+        if (!on) ++wifi_off_calls;
+        sim_wifi_on = on;
+        if (!on) sim_wifi_connected = false;
+    }
+    bool wifi_enabled() const override { return sim_wifi_on || sim_ap_on; }
+    bool set_wifi_hotspot(bool on, const std::string& = "Avocado-EInk4") override {
+        sim_ap_on = on;
+        return on;
+    }
+    bool wifi_hotspot_active() const override { return sim_ap_on; }
+    std::string wifi_ssid() const override {
+        return sim_ap_on ? "Avocado-EInk4" : (sim_wifi_on && sim_wifi_connected ? sim_wifi_ssid : "");
+    }
+    std::string local_ip() const override {
+        return (sim_wifi_on && sim_wifi_connected) ? "127.0.0.1" : "";
+    }
+    std::vector<std::string> saved_wifi_ssids() const override { return sim_saved_ssids; }
+    bool connect_saved_wifi(const std::string& ssid) override {
+        ++saved_connect_calls;
+        last_saved_connect_ssid = ssid;
+        for (const auto& s : sim_saved_ssids) {
+            if (s == ssid) {
+                sim_wifi_on = true;
+                sim_wifi_connected = true;
+                sim_wifi_ssid = ssid;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool forget_wifi(const std::string& ssid) override {
+        sim_saved_ssids.erase(
+            std::remove(sim_saved_ssids.begin(), sim_saved_ssids.end(), ssid),
+            sim_saved_ssids.end());
+        if (sim_wifi_ssid == ssid) {
+            sim_wifi_ssid.clear();
+            sim_wifi_connected = false;
+        }
+        return true;
+    }
+
     int usb_msc_calls = 0;
     avocado::UsbMscState usb_state = avocado::UsbMscState::Off;
+    bool sim_wifi_on = true;
+    bool sim_wifi_connected = true;
+    bool sim_ap_on = false;
+    std::string sim_wifi_ssid = "TestWiFi";
+    std::vector<std::string> sim_saved_ssids;
+    int wifi_toggle_calls = 0;
+    int wifi_off_calls = 0;
+    int saved_connect_calls = 0;
+    std::string last_saved_connect_ssid;
 
 private:
     std::string sd_root_;
@@ -564,6 +618,50 @@ static void test_companion_api_tick_and_digests() {
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
 }
 
+static void test_transfer_open_wifi_and_saved_networks() {
+    avocado::test::TempDir tmp("avocado_test_transfer_wifi");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    hal.sim_wifi_on = false;
+    hal.sim_wifi_connected = false;
+    hal.sim_saved_ssids = {"avocado", "HomeWiFi"};
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    // 1. Open Same-Wi-Fi Transfer without connected Wi-Fi, then click Open Wi-Fi Settings
+    app.open_transfer_mode(2);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Transfer);
+    const int off_before = hal.wifi_off_calls;
+    app.open_wifi_settings_from_transfer();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::SettingsDetail);
+    TEST_CHECK(app.settings_detail() == 3);
+    TEST_CHECK(hal.wifi_enabled());
+    TEST_CHECK(hal.wifi_off_calls == off_before);
+
+    // 2. Remembered networks in SsidManager/HAL are recognized without password prompt
+    TEST_CHECK(app.is_wifi_saved("avocado"));
+    TEST_CHECK(app.is_wifi_saved("HomeWiFi"));
+    TEST_CHECK(!app.is_wifi_saved("UnknownGuest"));
+
+    app.start_wifi_connect_async("avocado", "", false, true);
+    for (int t = 0; t < 20 && hal.saved_connect_calls == 0; ++t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        app.tick(2600u + static_cast<uint32_t>(t * 50));
+    }
+    app.tick(3800);
+    TEST_CHECK(hal.saved_connect_calls == 1);
+    TEST_CHECK(hal.last_saved_connect_ssid == "avocado");
+    TEST_CHECK(hal.wifi_ssid() == "avocado");
+    TEST_CHECK(hal.local_ip() == "127.0.0.1");
+
+    // 3. Pressing Back returns smoothly to Same-Wi-Fi Transfer (no "Stopping Transfer" hang)
+    app.go_back();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Transfer);
+    TEST_CHECK(app.transfer_mode_for_test() == 2);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -583,6 +681,7 @@ int main() {
     TEST_CASE("face_down_auto_sleep_and_usb_eject_loading", test_face_down_auto_sleep_and_usb_eject_loading);
     TEST_CASE("touch_lock_and_plugin_manager", test_touch_lock_and_plugin_manager);
     TEST_CASE("companion_api_tick_and_digests", test_companion_api_tick_and_digests);
+    TEST_CASE("transfer_open_wifi_and_saved_networks", test_transfer_open_wifi_and_saved_networks);
 
     reset_lvgl_layers();
     lv_deinit();

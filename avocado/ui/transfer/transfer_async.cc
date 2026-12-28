@@ -31,21 +31,40 @@ void AvocadoApp::start_wifi_scan_async(bool enable_first) {
     });
 }
 
-void AvocadoApp::start_wifi_connect_async(const std::string& ssid, const std::string& pass, bool save_creds) {
+bool AvocadoApp::is_wifi_saved(const std::string& ssid) const {
+    if (ssid.empty()) return false;
+    if (!cfg_.wifi_ssid.empty() && cfg_.wifi_ssid == ssid) return true;
+    const auto saved = hal_.saved_wifi_ssids();
+    for (const auto& s : saved) {
+        if (s == ssid) return true;
+    }
+    return false;
+}
+
+void AvocadoApp::start_wifi_connect_async(const std::string& ssid, const std::string& pass,
+                                          bool save_creds, bool from_saved) {
     if (wifi_connect_job_.active.load(std::memory_order_relaxed)) return;
     if (wifi_connect_job_.worker.joinable()) wifi_connect_job_.worker.join();
     wifi_connect_job_.active.store(true, std::memory_order_relaxed);
     wifi_connect_job_.done.store(false, std::memory_order_relaxed);
     wifi_connect_job_.ok = false;
     wifi_connect_job_.save_creds = save_creds;
+    wifi_connect_job_.from_saved = from_saved;
     wifi_connect_job_.ssid = ssid;
     wifi_connect_job_.pass = pass;
     wifi_connect_job_.did_scan_after = false;
     wifi_connect_job_.scan_after.clear();
     wifi_connecting_ = true;
     wifi_status_ = "Connecting to " + ssid + "...";
-    wifi_connect_job_.worker = std::thread([this, ssid, pass]() {
-        wifi_connect_job_.ok = hal_.connect_wifi(ssid, pass);
+    wifi_connect_job_.worker = std::thread([this, ssid, pass, from_saved]() {
+        bool ok = false;
+        if (from_saved) {
+            ok = hal_.connect_saved_wifi(ssid);
+        }
+        if (!ok && (!from_saved || !pass.empty())) {
+            ok = hal_.connect_wifi(ssid, pass);
+        }
+        wifi_connect_job_.ok = ok;
         wifi_connect_job_.done.store(true, std::memory_order_release);
     });
 }
@@ -301,6 +320,10 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
                 cfg_.wifi_ssid = wifi_connect_job_.ssid;
                 cfg_.wifi_pass = wifi_connect_job_.pass;
                 save_config();
+            } else if (wifi_connect_job_.from_saved && cfg_.wifi_ssid != wifi_connect_job_.ssid) {
+                cfg_.wifi_ssid = wifi_connect_job_.ssid;
+                cfg_.wifi_pass.clear();
+                save_config();
             }
             wifi_status_ = "Connected to " + wifi_connect_job_.ssid;
             if (cfg_.ntp_auto_sync) start_ntp_sync_async();
@@ -321,6 +344,9 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
         if (connected && !last_wifi_connected_ && cfg_.ntp_auto_sync) {
             start_ntp_sync_async();
         }
+        if (connected != last_wifi_connected_) {
+            refresh_status_bar();
+        }
         if (screen_ == ScreenId::SettingsDetail && settings_detail_ == 3 && ip != last_polled_wifi_ip_) {
             last_polled_wifi_ip_ = ip;
             refresh_status_bar();
@@ -330,6 +356,9 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
         }
         last_wifi_connected_ = connected;
     } else if (!hal_.wifi_enabled()) {
+        if (last_wifi_connected_) {
+            refresh_status_bar();
+        }
         last_wifi_connected_ = false;
         last_polled_wifi_ip_.clear();
     }

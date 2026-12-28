@@ -661,8 +661,16 @@ void AvocadoApp::refresh_status_bar() {
     // Balanced RIGHT side: Radios (Wi-Fi/AP, BT Audio, BLE) + Battery / Charging indicator
     if (hal_.wifi_hotspot_active() && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_RADIO, font_icon_sm_, ui::ink());
-    } else if (hal_.wifi_enabled() && font_icon_sm_) {
-        ui::icon(status_right_, icons::ICON_WIFI, font_icon_sm_, ui::ink());
+    } else if (font_icon_sm_) {
+        const bool wifi_on = hal_.wifi_enabled();
+        const bool wifi_conn = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
+        if (wifi_conn) {
+            ui::icon(status_right_, icons::ICON_WIFI, font_icon_sm_, ui::ink());
+        } else if (wifi_on) {
+            ui::icon(status_right_, icons::ICON_WIFI_LOW, font_icon_sm_, ui::muted());
+        } else {
+            ui::icon(status_right_, icons::ICON_WIFI_OFF, font_icon_sm_, ui::muted());
+        }
     }
     if (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_HEADPHONES, font_icon_sm_, ui::ink());

@@ -183,6 +183,7 @@ struct AsyncWifiConnectJob {
     std::atomic<bool> done{false};
     bool ok = false;
     bool save_creds = false;
+    bool from_saved = false;
     std::string ssid;
     std::string pass;
     std::vector<WifiNetwork> scan_after;

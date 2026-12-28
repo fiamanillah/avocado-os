@@ -62,7 +62,8 @@ void AvocadoApp::render_wifi_settings() {
     lv_obj_set_style_pad_ver(top_card, 14, 0);
 
     if (font_icon_md_) {
-        lv_obj_align(s_icon(top_card, on ? icons::ICON_WIFI : icons::ICON_WIFI_OFF, font_icon_md_, sc_ink()),
+        const char* wic = on ? (cur_ip.empty() ? icons::ICON_WIFI_LOW : icons::ICON_WIFI) : icons::ICON_WIFI_OFF;
+        lv_obj_align(s_icon(top_card, wic, font_icon_md_, sc_ink()),
                      LV_ALIGN_TOP_LEFT, 0, 8);
     }
     lv_obj_align(s_label(top_card, on ? (cur_ssid.empty() ? "Wi-Fi Enabled" : cur_ssid.c_str()) : "Wi-Fi Off",
@@ -218,10 +219,19 @@ void AvocadoApp::render_wifi_settings() {
         const size_t start = static_cast<size_t>(wifi_page_ * kPerPage);
         const size_t end = std::min(wifi_networks_.size(), start + kPerPage);
 
+        const auto saved_list = hal_.saved_wifi_ssids();
         for (size_t i = start; i < end; ++i) {
             const auto& net = wifi_networks_[i];
-            const bool connected = (cur_ssid == net.ssid);
-            const bool saved = (!cfg_.wifi_ssid.empty() && cfg_.wifi_ssid == net.ssid);
+            const bool connected = (!cur_ssid.empty() && cur_ssid == net.ssid);
+            bool saved = (!cfg_.wifi_ssid.empty() && cfg_.wifi_ssid == net.ssid);
+            if (!saved) {
+                for (const auto& s : saved_list) {
+                    if (s == net.ssid) {
+                        saved = true;
+                        break;
+                    }
+                }
+            }
 
             lv_obj_t* row = lv_button_create(body);
             lv_obj_set_size(row, kContentW, 74);
@@ -236,7 +246,7 @@ void AvocadoApp::render_wifi_settings() {
             if (font_icon_sm_) lv_obj_align(s_icon(row, icons::ICON_WIFI, font_icon_sm_, fg), LV_ALIGN_LEFT_MID, 0, 0);
             lv_obj_t* nl = s_label(row, net.ssid.c_str(), f_sm(), fg);
             lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
-            lv_obj_set_size(nl, 320, 26);
+            lv_obj_set_size(nl, saved ? 280 : 320, 26);
             lv_obj_align(nl, LV_ALIGN_TOP_LEFT, 40, 12);
 
             std::string meta = std::string(rssi_quality(net.rssi)) + " (" + std::to_string(net.rssi) + " dBm)";
@@ -248,7 +258,33 @@ void AvocadoApp::render_wifi_settings() {
             if (connected) {
                 lv_obj_align(s_label(row, "Connected", f_xs(), sc_paper()), LV_ALIGN_RIGHT_MID, 0, 0);
             } else {
-                if (net.secured && font_icon_xs_) {
+                if (saved) {
+                    lv_obj_t* fgb = lv_button_create(row);
+                    lv_obj_set_size(fgb, 72, 32);
+                    lv_obj_align(fgb, LV_ALIGN_RIGHT_MID, -26, 0);
+                    lv_obj_clear_flag(fgb, LV_OBJ_FLAG_EVENT_BUBBLE);
+                    lv_obj_add_style(fgb, &st_row_, 0);
+                    lv_obj_set_style_border_color(fgb, sc_ink(), 0);
+                    lv_obj_set_style_radius(fgb, 16, 0);
+                    lv_obj_set_style_pad_all(fgb, 0, 0);
+                    lv_obj_center(s_label(fgb, "Forget", f_xs(), sc_ink()));
+                    lv_obj_set_user_data(fgb, reinterpret_cast<void*>(i));
+                    lv_obj_add_event_cb(fgb, [](lv_event_t* e) {
+                        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                        size_t idx = reinterpret_cast<size_t>(
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                        if (idx >= a->wifi_networks_.size()) return;
+                        const std::string target_ssid = a->wifi_networks_[idx].ssid;
+                        a->hal_.forget_wifi(target_ssid);
+                        if (a->cfg_.wifi_ssid == target_ssid) {
+                            a->cfg_.wifi_ssid.clear();
+                            a->cfg_.wifi_pass.clear();
+                            a->save_config();
+                        }
+                        a->wifi_status_ = "Forgot " + target_ssid;
+                        a->show_screen(ScreenId::SettingsDetail, 3, false);
+                    }, LV_EVENT_CLICKED, this);
+                } else if (net.secured && font_icon_xs_) {
                     lv_obj_align(s_icon(row, icons::ICON_LOCK, font_icon_xs_, sc_muted()), LV_ALIGN_RIGHT_MID, -28, 0);
                 }
                 if (font_icon_sm_) {
@@ -263,14 +299,19 @@ void AvocadoApp::render_wifi_settings() {
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
                 if (idx >= a->wifi_networks_.size()) return;
                 auto net = a->wifi_networks_[idx];
+                if (!a->hal_.wifi_ssid().empty() && a->hal_.wifi_ssid() == net.ssid) {
+                    a->wifi_status_ = "Already connected to " + net.ssid;
+                    return;
+                }
                 if (!net.secured) {
-                    a->start_wifi_connect_async(net.ssid, "", true);
+                    a->start_wifi_connect_async(net.ssid, "", true, false);
                     a->show_screen(ScreenId::SettingsDetail, 3, false);
                     return;
                 }
-                // If already saved with matching SSID and non-empty password, reconnect asynchronously
-                if (a->cfg_.wifi_ssid == net.ssid && !a->cfg_.wifi_pass.empty() && a->hal_.wifi_ssid() != net.ssid) {
-                    a->start_wifi_connect_async(net.ssid, a->cfg_.wifi_pass, false);
+                // Connect directly without prompting for password if network is already remembered
+                if (a->is_wifi_saved(net.ssid)) {
+                    const std::string fallback_pass = (a->cfg_.wifi_ssid == net.ssid) ? a->cfg_.wifi_pass : "";
+                    a->start_wifi_connect_async(net.ssid, fallback_pass, false, /*from_saved=*/true);
                     a->show_screen(ScreenId::SettingsDetail, 3, false);
                     return;
                 }
@@ -282,7 +323,7 @@ void AvocadoApp::render_wifi_settings() {
                 pc.max_length = 63;
                 pc.on_submit = [a, net](const std::string& pass) {
                     if (pass.size() > 63) return;
-                    a->start_wifi_connect_async(net.ssid, pass, true);
+                    a->start_wifi_connect_async(net.ssid, pass, true, false);
                     a->show_screen(ScreenId::SettingsDetail, 3, false);
                 };
                 a->open_keyboard(pc);

@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.42";
+    std::string running_version = "0.8.43";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -195,8 +195,13 @@ struct Hal {
     virtual std::string wifi_ssid() const = 0;
     virtual std::string local_ip() const = 0;
     virtual std::vector<WifiNetwork> scan_wifi() { return {}; }
+    virtual std::vector<std::string> saved_wifi_ssids() const { return {}; }
     virtual bool connect_wifi(const std::string& ssid, const std::string& password) {
         (void)ssid; (void)password;
+        return false;
+    }
+    virtual bool connect_saved_wifi(const std::string& ssid) {
+        (void)ssid;
         return false;
     }
     virtual void cancel_wifi_connect() {}

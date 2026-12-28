@@ -59,6 +59,7 @@
 #include "ui/common/runtime/input/touch_lock.h"
 #include "wifi_scan_lease.h"
 #include "wifi_station.h"
+#include "ssid_manager.h"
 
 
 namespace avocado::esp_hal_internal {

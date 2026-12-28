@@ -17,6 +17,22 @@
 
 ---
 
+## [v0.8.43] — 2026-12-28
+- **Agent / Author**: Antigravity AI
+- **Summary**: Fixed Open Wi-Fi Settings navigation from Same-Wi-Fi Drop, added distinct status bar icons for Wi-Fi Off / On-Disconnected / Connected, and fixed remembered Wi-Fi networks prompting for passwords.
+- **Root Cause**:
+  1. Clicking "Open Wi-Fi Settings" inside Same-Wi-Fi Drop called generic `show_screen(SettingsDetail, 3)`, which triggered `stop_transfer_services_async()` ("Stopping Transfer...") and turned Wi-Fi off while dropping `settings_detail = 3`.
+  2. Global Chrome, Reader status bar, QuickBar, and Wi-Fi Settings checked only `hal_.wifi_enabled()`, hiding Wi-Fi Off vs On-Disconnected differences; `write_gz_asset_if_missing()` also skipped updating `avocado_icons.ttf` on SD when new glyphs were bundled.
+  3. `settings_network.cc` checked only single `cfg_.wifi_ssid`, ignoring multi-SSID credentials stored in CloudZao `SsidManager`, and `EspHal::forget_wifi()` never removed entries from `SsidManager`.
+- **Changes**:
+  - **Firmware UI & Navigation**: Added `open_wifi_settings_from_transfer()`, preserved Wi-Fi radio state, restored Same-Wi-Fi Drop (`transfer_mode_ = 2`) on Back via `transfer_resume_wifi_mode2_`, and fixed `stop_transfer_services_async()` to preserve `return_detail`.
+  - **Icons & Status Indicators**: Subsetted `wifi-low` (`U+E5F8`) into `assets/icons/avocado_icons.ttf` + `ICON_WIFI_LOW`, updated `write_gz_asset_if_missing()` with gzip ISIZE mismatch replacement, updated status bar / Reader status / QuickBar / Wi-Fi Settings to render `ICON_WIFI_OFF` (Off), `ICON_WIFI_LOW` (On, Disconnected), `ICON_WIFI` (Connected), and `ICON_RADIO` (Hotspot), plus live refresh on connect/disconnect.
+  - **Saved Wi-Fi Multi-SSID Support**: Added `Hal::saved_wifi_ssids()` & `Hal::connect_saved_wifi()` wired to `SsidManager::GetInstance()` (`EspHal::forget_wifi` calls `RemoveSsid`), connected remembered SSIDs directly without password keyboard, and added a row `Forget` pill for saved networks.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `assets/icons/avocado_icons.ttf`, `avocado/ui/theme/avocado_icons.h`, `avocado/hal/avocado_hal.h`, `avocado/ui/{avocado_app.h,avocado_app_types.h}`, `avocado/ui/app/{app_fonts_chrome,app_navigation}.cc`, `avocado/ui/transfer/{companion_api,transfer_async,transfer_screen}.cc`, `avocado/ui/settings/settings_network.cc`, `avocado/ui/reader/reader_screen.cc`, `avocado/ui/quickbar/quickbar_overlay.cc`, `firmware/overlay/main/{app_main.cc,avocado_esp_hal.h,hal/esp_hal_internal.h,hal/esp_hal_radio.cc}`, `tests/ui/test_app_refresh.cc`.
+- **Verification**: `make -j$(nproc) test`, `make -j$(nproc) test-asan`, `./firmware/tools/build_firmware.sh`, ESP32-S31 hardware flash, and GitHub release `v0.8.43`.
+
+---
+
 ## [v0.8.42] — 2026-12-28
 - **Agent / Author**: Antigravity AI (v5 Cooperative Stop Transfer, Staged Priority Delta Sync & Full Audit Hardening #1–#20)
 - **Summary**: Fixed Stop Transfer & Turn Wi-Fi Off UI hangs, replaced heavy library syncs with RAM FNV-1a fingerprints + compact TSV HashMap diffing on Android, removed Coil cover burst storms, hardened concurrency/battery/atomicity across 20 audit findings, redesigned the Android Folio adaptive/monochrome icon, and added the mandatory ESP32-S31 low-power feasibility gate to `AGENTS.md`.

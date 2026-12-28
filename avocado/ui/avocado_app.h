@@ -259,6 +259,12 @@ public:
     void enqueue_book_precache(const std::string& book_path);
 
     ScreenId current_screen() const { return screen_; }
+    int settings_detail() const { return settings_detail_; }
+    int transfer_mode_for_test() const { return transfer_mode_; }
+    void open_wifi_settings_from_transfer();
+    bool is_wifi_saved(const std::string& ssid) const;
+    void start_wifi_connect_async(const std::string& ssid, const std::string& pass, bool save_creds,
+                                  bool from_saved = false);
     const DeviceConfig& config() const { return cfg_; }
 
 private:
@@ -381,7 +387,6 @@ private:
     void flush_pending_reader_repaginate();
     void populate_reader_display_body();
     void start_wifi_scan_async(bool enable_first = false);
-    void start_wifi_connect_async(const std::string& ssid, const std::string& pass, bool save_creds);
     void start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty = false);
     void start_bt_scan_async();
     void start_bt_connect_async(const BtDevice& dev);
@@ -507,7 +512,7 @@ private:
     void begin_power_off();
     void execute_key_action(KeyAction action);
     void stop_transfer_services();
-    void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer);
+    void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer, int return_detail = -1);
     void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
     void refresh_sync_digests_locked();
     void gdrive_enter_folder(const std::string& name, const std::string& id);
@@ -594,6 +599,7 @@ private:
     std::string last_polled_wifi_ip_;
     bool last_wifi_connected_ = false;
     bool wifi_connecting_ = false;
+    bool transfer_resume_wifi_mode2_ = false;
     std::string pending_open_book_path_;
     std::string pending_open_book_title_;
     std::string pending_open_book_author_;

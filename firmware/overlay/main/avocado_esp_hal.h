@@ -64,7 +64,9 @@ public:
     std::string wifi_ssid() const override;
     std::string local_ip() const override;
     std::vector<WifiNetwork> scan_wifi() override;
+    std::vector<std::string> saved_wifi_ssids() const override;
     bool connect_wifi(const std::string& ssid, const std::string& password) override;
+    bool connect_saved_wifi(const std::string& ssid) override;
     void cancel_wifi_connect() override;
     bool forget_wifi(const std::string& ssid) override;
 

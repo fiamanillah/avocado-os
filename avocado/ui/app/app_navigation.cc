@@ -566,10 +566,25 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         hal_.cancel_wifi_connect();
         web_drop_.request_stop();
         if (id != ScreenId::Sleep && id != ScreenId::Loading && (transfer_mode_ == 1 || transfer_mode_ == 2)) {
-            stop_transfer_services_async(id);
+            stop_transfer_services_async(id, target_detail);
             return;
         }
         stop_transfer_services();
+    }
+    if (id == ScreenId::Home || id == ScreenId::Sleep) {
+        transfer_resume_wifi_mode2_ = false;
+    }
+    if (id == ScreenId::Transfer && transfer_resume_wifi_mode2_) {
+        transfer_resume_wifi_mode2_ = false;
+        if (transfer_mode_ == 0) {
+            transfer_mode_ = 2;
+            transfer_status_.clear();
+            if (!hal_.local_ip().empty() && !web_drop_.is_running()) {
+                if (!start_web_drop_server()) {
+                    transfer_status_ = "Failed to start local transfer server (port 8080).";
+                }
+            }
+        }
     }
     if (id != ScreenId::AudiobookPlayer && screen_ == ScreenId::AudiobookPlayer) {
         audio_cache_valid_ = false;  // Refresh resume progress badges when leaving player

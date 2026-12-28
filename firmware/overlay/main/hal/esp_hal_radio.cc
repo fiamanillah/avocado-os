@@ -440,11 +440,38 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
     return connected;
 }
 
+std::vector<std::string> EspHal::saved_wifi_ssids() const {
+    std::vector<std::string> out;
+    const auto list = SsidManager::GetInstance().GetSsidList();
+    out.reserve(list.size());
+    for (const auto& item : list) {
+        if (!item.ssid.empty()) out.push_back(item.ssid);
+    }
+    return out;
+}
+
+bool EspHal::connect_saved_wifi(const std::string& ssid) {
+    if (ssid.empty()) return false;
+    const auto list = SsidManager::GetInstance().GetSsidList();
+    for (const auto& item : list) {
+        if (item.ssid == ssid) {
+            SsidManager::GetInstance().SetDefaultSsid(item.ssid);
+            return connect_wifi(item.ssid, item.password);
+        }
+    }
+    return false;
+}
+
 bool EspHal::forget_wifi(const std::string& ssid) {
-    (void)ssid;
+    auto& mgr = SsidManager::GetInstance();
+    if (!ssid.empty()) {
+        mgr.RemoveSsid(ssid);
+    }
+    auto& ws = WifiStation::GetInstance();
+    const bool stop_cur = ssid.empty() || ws.GetSsid() == ssid;
+    if (!stop_cur) return true;
     wifi_abort_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> wlk(wifi_mu_);
-    auto& ws = WifiStation::GetInstance();
     ws.Stop();
     ws.SetUserEnabled(false);
     wifi_on_ = false;

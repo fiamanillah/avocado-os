@@ -117,7 +117,8 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
                                                const std::string& chapter, const std::string& clock_str,
                                                int cur_page, size_t total_pages, uint8_t progress_pct,
                                                int mins_left, const BatteryState& bat,
-                                               const FrontlightState& fl, bool wifi_on, bool bt_on) {
+                                               const FrontlightState& fl, bool wifi_on, bool wifi_connected,
+                                               bool bt_on) {
     FormattedStatusSlot out;
     switch (s) {
         case StatusSlot::Title:
@@ -152,7 +153,8 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
             out.txt = std::to_string(bat.percent) + "%";
             break;
         case StatusSlot::WifiAndBat:
-            out.ic = wifi_on ? icons::ICON_WIFI : icons::ICON_WIFI_OFF;
+            out.ic = !wifi_on ? icons::ICON_WIFI_OFF
+                              : (wifi_connected ? icons::ICON_WIFI : icons::ICON_WIFI_LOW);
             out.ic2 = bat.charging ? icons::ICON_BATTERY_CHARGING : icons::ICON_BATTERY;
             out.txt = std::to_string(bat.percent) + "%";
             break;
@@ -161,8 +163,9 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
             out.txt = fl.enabled ? (std::to_string(fl.brightness) + "%") : "Off";
             break;
         case StatusSlot::Wifi:
-            out.ic = wifi_on ? icons::ICON_WIFI : icons::ICON_WIFI_OFF;
-            out.txt = wifi_on ? "Wi-Fi" : "Off";
+            out.ic = !wifi_on ? icons::ICON_WIFI_OFF
+                              : (wifi_connected ? icons::ICON_WIFI : icons::ICON_WIFI_LOW);
+            out.txt = !wifi_on ? "Off" : (wifi_connected ? "Wi-Fi" : "No Net");
             break;
         case StatusSlot::Bluetooth:
             out.ic = icons::ICON_BLUETOOTH;
@@ -228,6 +231,7 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
     const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
     const bool wifi_on = hal_.wifi_enabled();
+    const bool wifi_connected = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
 
     if (out_zones) {
@@ -252,7 +256,8 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
         if (s == StatusSlot::None) continue;
 
         auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, cur_page_, cur_pages_.size(),
-                                              cfg_.current_book_progress, mins_left, bat, fl, wifi_on, bt_on);
+                                              cfg_.current_book_progress, mins_left, bat, fl, wifi_on,
+                                              wifi_connected, bt_on);
 
         lv_obj_t* item = lv_obj_create(bar);
         lv_obj_set_size(item, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -324,13 +329,15 @@ void AvocadoApp::refresh_reader_status_line(const std::array<StatusSlot, 3>& zon
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
     const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
     const bool wifi_on = hal_.wifi_enabled();
+    const bool wifi_connected = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
 
     for (int zi = 0; zi < 3; ++zi) {
         const StatusSlot s = zones[static_cast<size_t>(zi)];
         if (s == StatusSlot::None || !zw[zi].box) continue;
         auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, cur_page_, cur_pages_.size(),
-                                              cfg_.current_book_progress, mins_left, bat, fl, wifi_on, bt_on);
+                                              cfg_.current_book_progress, mins_left, bat, fl, wifi_on,
+                                              wifi_connected, bt_on);
         if (zw[zi].ic1 && fmt.ic && fmt.ic != zw[zi].last_ic1) {
             lv_label_set_text(zw[zi].ic1, fmt.ic);
             zw[zi].last_ic1 = fmt.ic;

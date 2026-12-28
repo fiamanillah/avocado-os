@@ -9,6 +9,7 @@ inline constexpr const char* ICON_HOME = "\xee\x83\xb5";  // U+E0F5 home
 inline constexpr const char* ICON_SETTINGS = "\xee\x85\x94";  // U+E154 settings
 inline constexpr const char* ICON_HEADPHONES = "\xee\x83\xb1";  // U+E0F1 headphones
 inline constexpr const char* ICON_WIFI = "\xee\x86\xae";  // U+E1AE wifi
+inline constexpr const char* ICON_WIFI_LOW = "\xee\x97\xb8";  // U+E5F8 wifi-low (on, not connected)
 inline constexpr const char* ICON_WIFI_OFF = "\xee\x86\xaf";  // U+E1AF wifi-off
 inline constexpr const char* ICON_BLUETOOTH = "\xee\x81\x9c";  // U+E05C bluetooth
 inline constexpr const char* ICON_SUN = "\xee\x85\xb8";  // U+E178 sun

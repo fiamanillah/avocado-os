@@ -79,8 +79,19 @@ void on_ble_pager_cmd(BlePageTurnerAction action, BlePageTurnerKeyPhase phase) {
 
 void write_gz_asset_if_missing(const char* path, const uint8_t* start, const uint8_t* end) {
     if (!SdmmcStorage_Ok() || !path || !start || end <= start) return;
+    const size_t gz_len = static_cast<size_t>(end - start);
+    uint64_t expected_size = 0;
+    if (gz_len >= 18) {
+        expected_size = static_cast<uint64_t>(start[gz_len - 4]) |
+                        (static_cast<uint64_t>(start[gz_len - 3]) << 8) |
+                        (static_cast<uint64_t>(start[gz_len - 2]) << 16) |
+                        (static_cast<uint64_t>(start[gz_len - 1]) << 24);
+    }
     std::error_code ec;
-    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 1024) {
+    const uint64_t existing_size = std::filesystem::exists(path, ec)
+                                       ? std::filesystem::file_size(path, ec)
+                                       : 0;
+    if (existing_size > 1024 && (expected_size <= 1024 || existing_size == expected_size)) {
         return;
     }
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
