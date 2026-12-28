@@ -5,37 +5,17 @@ import com.avocado.companion.data.local.AppDatabase
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.CategoryEntity
 import com.avocado.companion.data.local.ClippingEntity
-import com.avocado.companion.data.remote.PublicBookMetadata
 import com.avocado.companion.data.remote.MetadataClient
+import com.avocado.companion.data.remote.PublicBookMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.floatOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
-import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
-
-data class KoSyncConfig(
-    val enabled: Boolean = false,
-    val serverUrl: String = "https://sync.koreader.rocks",
-    val user: String = "",
-    val pass: String = "",
-    val matchByFilename: Boolean = false
-) {
-    val isReady: Boolean
-        get() = serverUrl.isNotBlank() && user.isNotBlank() && pass.isNotBlank()
-}
 
 data class CrossSyncResult(
     val deviceSynced: Boolean,
     val booksCount: Int,
+    val booksSavedToPhone: Int = 0,
     val serverPulled: Int,
     val serverPushed: Int,
     val clippingsCount: Int,
@@ -46,29 +26,38 @@ class BookSyncRepository(
     private val db: AppDatabase,
     private val coverCacheDir: File? = null,
     private val metadataClient: MetadataClient = MetadataClient(),
-    private val koHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build()
+    private val koSyncClient: KoSyncClient = KoSyncClient()
 ) {
     private val bookDao = db.bookDao()
     private val categoryDao = db.categoryDao()
     private val clippingDao = db.clippingDao()
     private val statDao = db.dailyStatDao()
-    private val json = Json { ignoreUnknownKeys = true }
+    @Volatile
+    private var lastPushedCategoriesSig: String = ""
+    @Volatile
+    var lastSyncFetchedFullLibrary: Boolean = false
+        private set
 
-    private fun normalizeServerUrl(raw: String): String {
-        val s = raw.trim().trimEnd('/')
-        if (s.isEmpty()) return ""
-        return if (s.startsWith("http://") || s.startsWith("https://")) s else "https://$s"
-    }
-
-    suspend fun syncFromTransport(transport: DeviceTransport, pageSize: Int = 20): Result<DeviceStatus> =
+    suspend fun syncFromTransport(
+        transport: DeviceTransport,
+        pageSize: Int = 20,
+        lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
+        localLibraryStore: LocalLibraryStore? = null,
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+    ): Result<DeviceStatus> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val status = transport.pingResult().getOrThrow()
-                pushPendingChangesToDevice(transport)
-                val pageCount = syncLibraryPage(transport, offset = 0, limit = pageSize).getOrDefault(0)
+                val (_, _, prefetchedRemote) = pushPendingChangesToDeviceInternal(
+                    transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
+                )
+                val pageCount = if (!prefetchedRemote.isNullOrEmpty()) {
+                    mergeAndPruneLibrary(prefetchedRemote, pruneMissing = true).size
+                } else {
+                    syncLibraryPage(transport, offset = 0, limit = pageSize).getOrDefault(0)
+                }
+                lastSyncFetchedFullLibrary = !prefetchedRemote.isNullOrEmpty() ||
+                    pageSize <= 0 || status.booksCount <= pageSize
 
                 transport.fetchClippingsResult().onSuccess { clips ->
                     mergeClippingsFromDevice(clips)
@@ -81,12 +70,34 @@ class BookSyncRepository(
             }
         }
 
-    suspend fun pushPendingChangesToDevice(transport: DeviceTransport): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    suspend fun pushPendingChangesToDevice(
+        transport: DeviceTransport,
+        lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
+        localLibraryStore: LocalLibraryStore? = null,
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+    ): Pair<Int, Int> {
+        val (up, prog, _) = pushPendingChangesToDeviceInternal(
+            transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
+        )
+        return up to prog
+    }
+
+    private suspend fun pushPendingChangesToDeviceInternal(
+        transport: DeviceTransport,
+        lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
+        localLibraryStore: LocalLibraryStore? = null,
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+    ): Triple<Int, Int, List<BookEntity>?> = withContext(Dispatchers.IO) {
+        drainPendingClipDeletes?.invoke { d ->
+            transport.deleteClipping(d.bookRelPath, d.highlightIdx, d.chapterIdx, d.text)
+        }
         var uploadedBooks = 0
         var syncedProgress = 0
+        var prefetchedRemote: List<BookEntity>? = null
         val pendingUploads = bookDao.getPendingUploads()
         if (pendingUploads.isNotEmpty()) {
             val existingRemote = transport.fetchLibrary(offset = 0, limit = 0)
+            prefetchedRemote = existingRemote
             val remotePaths = existingRemote.map { it.relPath }.toSet()
             val remoteHashes = existingRemote.map { it.bookHash }.filter { it.isNotBlank() }.toSet()
             for (b in pendingUploads) {
@@ -95,23 +106,36 @@ class BookSyncRepository(
                     bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
                     continue
                 }
-                val f = b.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
-                if (f != null && f.exists()) {
-                    val subdir = b.relPath.substringBeforeLast('/', "").let { if (it == b.relPath) "" else it }
-                    val (ok, _) = transport.uploadFile("books", subdir, b.fileName, f)
-                    if (ok) {
-                        bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
-                        uploadedBooks++
+                var uploadFile = b.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+                var tempUploadFile: File? = null
+                if (uploadFile == null && localLibraryStore != null && coverCacheDir != null) {
+                    val tmp = File(coverCacheDir.parentFile, "tmp_up_${b.fileName}")
+                    if (localLibraryStore.copyBookOut(b, tmp)) {
+                        uploadFile = tmp
+                        tempUploadFile = tmp
                     }
+                }
+                try {
+                    if (uploadFile != null && uploadFile.exists()) {
+                        val subdir = b.relPath.substringBeforeLast('/', "").let { if (it == b.relPath) "" else it }
+                        val (ok, _) = transport.uploadFile("books", subdir, b.fileName, uploadFile)
+                        if (ok) {
+                            bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
+                            uploadedBooks++
+                        }
+                    }
+                } finally {
+                    tempUploadFile?.delete()
                 }
             }
             if (uploadedBooks > 0) {
-                transport.pushCategories(bookDao.getAll())
-                transport.precacheAll()
+                prefetchedRemote = null // Refresh after uploading new books
+                pushCategoriesIfChanged(transport, bookDao.getAll())
             }
         }
         for (b in bookDao.getPendingProgress()) {
             if (!b.onDevice && b.pendingUploadToDevice) continue
+            val cfrac = lookupChapterFrac?.invoke(b.relPath, b.chapterIdx, b.progressPct)
             val ok = transport.pushBookProgress(
                 bookRelPath = b.relPath,
                 pct = b.progressPct,
@@ -120,7 +144,8 @@ class BookSyncRepository(
                 ts = b.updatedTs,
                 readingSeconds = b.readingSeconds,
                 finished = b.finished,
-                force = true
+                force = true,
+                chapterFrac = cfrac
             )
             if (ok) {
                 bookDao.upsert(b.copy(pendingProgressSync = false))
@@ -137,13 +162,14 @@ class BookSyncRepository(
             }
             if (syncedIds.isNotEmpty()) clippingDao.markSynced(syncedIds)
         }
-        uploadedBooks to syncedProgress
+        Triple(uploadedBooks, syncedProgress, prefetchedRemote)
     }
 
     suspend fun downloadBookToCache(
         book: BookEntity,
         booksCacheDir: File,
-        transport: DeviceTransport?
+        transport: DeviceTransport?,
+        localLibraryStore: LocalLibraryStore? = null
     ): File? = withContext(Dispatchers.IO) {
         val existing = book.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
         if (existing != null && existing.exists() && existing.length() > 16L) return@withContext existing
@@ -153,15 +179,84 @@ class BookSyncRepository(
             bookDao.updateLocalFilePath(book.relPath, target.absolutePath)
             return@withContext target
         }
+        if (localLibraryStore != null && localLibraryStore.copyBookOut(book, target)) {
+            bookDao.updateLocalFilePath(book.relPath, target.absolutePath)
+            return@withContext target
+        }
         val tr = transport ?: return@withContext null
-        val bytes = tr.downloadFsBytes("books", book.relPath) ?: return@withContext null
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeBytes(bytes)
+        if (!tr.downloadFsToFile("books", book.relPath, tmp)) {
+            tmp.delete()
+            return@withContext null
+        }
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) tmp.copyTo(target, overwrite = true).also { tmp.delete() }
         bookDao.updateLocalFilePath(book.relPath, target.absolutePath)
+        val cover = book.localCoverPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        localLibraryStore?.saveBookAndMetadata(book, target, cover)
         target
+    }
+
+    private suspend fun pushCategoriesIfChanged(transport: DeviceTransport, books: List<BookEntity>) {
+        val sig = TsvSyncCodec.serializeCategoriesTsv(books)
+        if (sig == lastPushedCategoriesSig) return
+        if (transport.pushCategories(books)) {
+            lastPushedCategoriesSig = sig
+        }
+    }
+
+    /**
+     * Sequentially syncs EPUB/TXT files & metadata from the connected device into Android's
+     * user-defined library folder + Metadata cache without hammering the ESP32.
+     */
+    suspend fun syncRemoteEpubsToPhone(
+        transport: DeviceTransport,
+        booksCacheDir: File,
+        localLibraryStore: LocalLibraryStore?,
+        onProgress: ((Int, Int, String) -> Unit)? = null
+    ): Int = withContext(Dispatchers.IO) {
+        val candidates = bookDao.getAll().filter { it.onDevice }
+        val (knownRels, knownHashes) = localLibraryStore?.loadCatalogKeys() ?: (emptySet<String>() to emptySet())
+        var savedCount = 0
+        for ((idx, b) in candidates.withIndex()) {
+            onProgress?.invoke(idx + 1, candidates.size, b.title)
+            val alreadyInUserFolder = b.relPath in knownRels ||
+                (b.bookHash.isNotBlank() && b.bookHash in knownHashes) ||
+                localLibraryStore?.hasBook(b) == true
+            val cached = b.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 16L }
+            val cover = b.localCoverPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 64L }
+            if (alreadyInUserFolder) {
+                localLibraryStore?.saveMetadataSnapshot(b, cover)
+                continue
+            }
+            if (cached != null) {
+                if (localLibraryStore?.saveBookAndMetadata(b, cached, cover) == true) savedCount++
+                continue
+            }
+            val downloaded = downloadBookToCache(b, booksCacheDir, transport, localLibraryStore)
+            if (downloaded != null) {
+                savedCount++
+            }
+        }
+        savedCount
+    }
+
+    private suspend fun mergeAndPruneLibrary(remoteBooks: List<BookEntity>, pruneMissing: Boolean): List<String> {
+        val existing = bookDao.getAll().associateBy { it.relPath }
+        val merged = remoteBooks.map { rb -> mergeDeviceAndLocalBook(existing[rb.relPath], rb) }
+        db.withTransaction {
+            if (merged.isNotEmpty()) bookDao.upsertAll(merged)
+            if (pruneMissing) {
+                val keep = remoteBooks.map { it.relPath }
+                if (keep.isNotEmpty()) bookDao.deleteMissingDeviceBooks(keep)
+            }
+            val cats = merged.map { it.category.ifBlank { "Uncategorized" } }.distinct().mapIndexed { i, nm ->
+                CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
+            }
+            categoryDao.upsertAll(cats)
+        }
+        return remoteBooks.map { it.relPath }
     }
 
     private fun mergeDeviceAndLocalBook(old: BookEntity?, rb: BookEntity): BookEntity {
@@ -197,16 +292,7 @@ class BookSyncRepository(
         withContext(Dispatchers.IO) {
             runCatching {
                 val remoteBooks = transport.fetchLibrary(offset = offset, limit = limit)
-                val existing = bookDao.getAll().associateBy { it.relPath }
-                val merged = remoteBooks.map { rb -> mergeDeviceAndLocalBook(existing[rb.relPath], rb) }
-                if (merged.isNotEmpty()) {
-                    bookDao.upsertAll(merged)
-                    val cats = merged.map { it.category }.distinct().mapIndexed { i, nm ->
-                        CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
-                    }
-                    categoryDao.upsertAll(cats)
-                }
-                remoteBooks.map { it.relPath }
+                mergeAndPruneLibrary(remoteBooks, pruneMissing = false)
             }
         }
 
@@ -236,48 +322,10 @@ class BookSyncRepository(
     }
 
     suspend fun verifyKoSyncServer(serverUrl: String, user: String, pass: String): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            val base = normalizeServerUrl(serverUrl)
-            if (base.isBlank() || user.isBlank() || pass.isBlank()) {
-                return@withContext false to "Enter Server URL, username & password"
-            }
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/users/auth")
-                    .header("Accept", "application/vnd.koreader.v1+json")
-                    .header("x-auth-user", user.trim())
-                    .header("x-auth-key", TsvSyncCodec.md5Hex(pass))
-                    .get()
-                    .build()
-                koHttp.newCall(req).execute().use { resp ->
-                    when {
-                        resp.isSuccessful -> true to "Authorized on $base"
-                        resp.code == 401 || resp.code == 403 -> false to "Invalid username or password (HTTP ${resp.code})"
-                        else -> false to "Server returned HTTP ${resp.code}"
-                    }
-                }
-            }.getOrElse { false to (it.message ?: "Could not reach KoSync server") }
-        }
+        withContext(Dispatchers.IO) { koSyncClient.verify(serverUrl, user, pass) }
 
     suspend fun registerKoSyncUser(serverUrl: String, user: String, pass: String): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            val base = normalizeServerUrl(serverUrl)
-            if (base.isBlank() || user.isBlank() || pass.isBlank()) {
-                return@withContext false to "Enter Server URL, username & password"
-            }
-            runCatching {
-                val payload = """{"username":"${user.trim().replace("\"", "\\\"")}","password":"${TsvSyncCodec.md5Hex(pass)}"}"""
-                val req = Request.Builder()
-                    .url("$base/users/create")
-                    .header("Accept", "application/vnd.koreader.v1+json")
-                    .post(payload.toRequestBody("application/json".toMediaType()))
-                    .build()
-                koHttp.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) true to "Account registered & ready on $base"
-                    else false to "Register failed (HTTP ${resp.code})"
-                }
-            }.getOrElse { false to (it.message ?: "Register request failed") }
-        }
+        withContext(Dispatchers.IO) { koSyncClient.register(serverUrl, user, pass) }
 
     /**
      * Bidirectional Cross-Sync: Device <-> Local Room Archive <-> KoSync Reader Server.
@@ -286,34 +334,53 @@ class BookSyncRepository(
         transport: DeviceTransport?,
         koConfig: KoSyncConfig,
         cachedKoHashes: MutableMap<String, String>,
-        onSaveHash: (String, String) -> Unit
+        onSaveHash: (String, String) -> Unit,
+        lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
+        booksCacheDir: File? = null,
+        localLibraryStore: LocalLibraryStore? = null,
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null,
+        onBookSyncProgress: ((Int, Int, String) -> Unit)? = null
     ): CrossSyncResult = withContext(Dispatchers.IO) {
         var deviceOk = false
-        var deviceReachable = false
         if (transport != null) {
-            val res = syncFromTransport(transport)
+            val res = syncFromTransport(
+                transport = transport,
+                pageSize = 0,
+                lookupChapterFrac = lookupChapterFrac,
+                localLibraryStore = localLibraryStore,
+                drainPendingClipDeletes = drainPendingClipDeletes
+            )
             deviceOk = res.isSuccess
-            deviceReachable = deviceOk
             if (deviceOk) {
-                transport.pushCategories(bookDao.getAll())
+                pushCategoriesIfChanged(transport, bookDao.getAll())
             }
         }
+
+        val booksSavedToPhone = if (deviceOk && transport != null && booksCacheDir != null) {
+            syncRemoteEpubsToPhone(transport, booksCacheDir, localLibraryStore, onBookSyncProgress)
+        } else 0
 
         val allBooks = bookDao.getAll()
         var pulled = 0
         var pushed = 0
-        var serverNote = "Local sync only (add KoSync server credentials to cross-sync)"
+        var serverNote = if (booksSavedToPhone > 0) {
+            "$booksSavedToPhone books cached locally"
+        } else {
+            "Device sync complete"
+        }
 
-        val base = normalizeServerUrl(koConfig.serverUrl)
+        val base = koSyncClient.normalizeServerUrl(koConfig.serverUrl)
         if (base.isNotBlank() && koConfig.user.isNotBlank() && koConfig.pass.isNotBlank()) {
-            val auth = verifyKoSyncServer(base, koConfig.user, koConfig.pass)
+            val auth = koSyncClient.verify(base, koConfig.user, koConfig.pass)
             if (!auth.first) {
                 serverNote = auth.second
             } else {
                 val authKey = TsvSyncCodec.md5Hex(koConfig.pass)
                 for (book in allBooks) {
-                    val docHash = resolveKoSyncHash(
-                        book = book,
+                    val docHash = koSyncClient.resolveHash(
+                        relPath = book.relPath,
+                        fileName = book.fileName,
+                        localFilePath = book.localFilePath,
                         matchByFilename = koConfig.matchByFilename,
                         transport = if (deviceOk) transport else null,
                         cachedKoHashes = cachedKoHashes,
@@ -321,7 +388,7 @@ class BookSyncRepository(
                     )
                     if (docHash.isBlank()) continue
 
-                    val remote = pullSingleKoSyncProgress(base, koConfig.user.trim(), authKey, docHash)
+                    val remote = koSyncClient.pullProgress(base, koConfig.user.trim(), authKey, docHash)
                     val remotePct = ((remote?.first ?: 0f) * 100f).roundToInt().coerceIn(0, 100)
                     val remoteTs = remote?.second ?: 0L
 
@@ -338,12 +405,18 @@ class BookSyncRepository(
                                 )
                             )
                             if (deviceOk) {
-                                transport?.pushBookProgress(book.relPath, remotePct, 0, 0, mergedTs)
+                                transport?.pushBookProgress(
+                                    bookRelPath = book.relPath,
+                                    pct = remotePct,
+                                    ts = mergedTs,
+                                    readingSeconds = book.readingSeconds,
+                                    finished = remotePct >= 100
+                                )
                             }
                             pulled++
                         }
                         book.progressPct > 0 && (remote == null || book.progressPct > remotePct || book.updatedTs > remoteTs + 5) -> {
-                            if (pushSingleKoSyncProgress(base, koConfig.user.trim(), authKey, docHash, book.progressPct)) {
+                            if (koSyncClient.pushProgress(base, koConfig.user.trim(), authKey, docHash, book.progressPct)) {
                                 bookDao.upsert(book.copy(syncedToServer = true))
                                 pushed++
                             }
@@ -361,75 +434,13 @@ class BookSyncRepository(
         CrossSyncResult(
             deviceSynced = deviceOk,
             booksCount = allBooks.size,
+            booksSavedToPhone = booksSavedToPhone,
             serverPulled = pulled,
             serverPushed = pushed,
             clippingsCount = clipsTotal,
             serverNote = serverNote
         )
     }
-
-    private suspend fun resolveKoSyncHash(
-        book: BookEntity,
-        matchByFilename: Boolean,
-        transport: DeviceTransport?,
-        cachedKoHashes: MutableMap<String, String>,
-        onSaveHash: (String, String) -> Unit
-    ): String {
-        if (matchByFilename) {
-            return TsvSyncCodec.md5Hex(book.fileName)
-        }
-        cachedKoHashes[book.relPath]?.takeIf { it.isNotBlank() }?.let { return it }
-        val remoteHashes = transport?.fetchBookKoSyncHashes(book.relPath)
-        val partial = remoteHashes?.first.orEmpty()
-        if (partial.isNotBlank()) {
-            cachedKoHashes[book.relPath] = partial
-            onSaveHash(book.relPath, partial)
-            return partial
-        }
-        return TsvSyncCodec.md5Hex(book.fileName)
-    }
-
-    private fun pullSingleKoSyncProgress(
-        baseUrl: String,
-        user: String,
-        authKey: String,
-        docHash: String
-    ): Pair<Float, Long>? = runCatching {
-        val req = Request.Builder()
-            .url("$baseUrl/syncs/progress/$docHash")
-            .header("Accept", "application/vnd.koreader.v1+json")
-            .header("x-auth-user", user)
-            .header("x-auth-key", authKey)
-            .get()
-            .build()
-        koHttp.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string().orEmpty()
-            val obj = json.parseToJsonElement(body).jsonObject
-            val pct = obj["percentage"]?.jsonPrimitive?.floatOrNull ?: return@use null
-            val ts = obj["timestamp"]?.jsonPrimitive?.longOrNull ?: 0L
-            pct to ts
-        }
-    }.getOrNull()
-
-    private fun pushSingleKoSyncProgress(
-        baseUrl: String,
-        user: String,
-        authKey: String,
-        docHash: String,
-        pct: Int
-    ): Boolean = runCatching {
-        val frac = (pct.coerceIn(0, 100) / 100.0)
-        val body = """{"document":"$docHash","progress":"${pct}%","percentage":$frac,"device":"avocado-companion","device_id":"android-companion"}"""
-        val req = Request.Builder()
-            .url("$baseUrl/syncs/progress")
-            .header("Accept", "application/vnd.koreader.v1+json")
-            .header("x-auth-user", user)
-            .header("x-auth-key", authKey)
-            .put(body.toRequestBody("application/json".toMediaType()))
-            .build()
-        koHttp.newCall(req).execute().use { it.isSuccessful }
-    }.getOrDefault(false)
 
     suspend fun assignCategory(
         relPath: String,
@@ -634,11 +645,7 @@ class BookSyncRepository(
         }
         // 2. Fallback to online cover only if e-reader had no embedded cover
         if (fallbackCoverUrl.isNotBlank()) {
-            val webBytes = runCatching {
-                koHttp.newCall(Request.Builder().url(fallbackCoverUrl).build()).execute().use { r ->
-                    if (r.isSuccessful) r.body?.bytes()?.takeIf { it.size > 64 } else null
-                }
-            }.getOrNull()
+            val webBytes = koSyncClient.downloadBytes(fallbackCoverUrl)
             if (webBytes != null) {
                 runCatching { outFile.writeBytes(webBytes) }
                 if (outFile.exists() && outFile.length() > 64) return outFile.absolutePath
@@ -878,15 +885,33 @@ class BookSyncRepository(
     }
 
     suspend fun deleteClipping(
-        clippingId: Long,
-        bookRelPath: String,
-        highlightIdx: Int,
-        transport: DeviceTransport?
+        clip: ClippingEntity,
+        transport: DeviceTransport?,
+        localLibraryStore: LocalLibraryStore? = null,
+        enqueuePendingDelete: (PendingClipDelete) -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
-        clippingDao.deleteById(clippingId)
-        if (transport != null && transport.ping() != null) {
-            transport.deleteClipping(bookRelPath, highlightIdx)
-        } else true
+        clippingDao.deleteById(clip.id)
+        val curBook = bookDao.getByRelPath(clip.bookRelPath)
+        if (curBook != null) {
+            val updated = curBook.copy(highlightCount = (curBook.highlightCount - 1).coerceAtLeast(0))
+            bookDao.upsert(updated)
+            val cover = updated.localCoverPath.takeIf { it.isNotBlank() }?.let { File(it) }
+            localLibraryStore?.saveMetadataSnapshot(updated, cover)
+        }
+        val synced = if (transport != null && transport.ping() != null) {
+            transport.deleteClipping(clip.bookRelPath, clip.highlightIdx, clip.chapterIdx, clip.text)
+        } else false
+        if (!synced && !clip.pendingSync) {
+            enqueuePendingDelete(
+                PendingClipDelete(
+                    bookRelPath = clip.bookRelPath,
+                    chapterIdx = clip.chapterIdx,
+                    text = clip.text,
+                    highlightIdx = clip.highlightIdx
+                )
+            )
+        }
+        synced || clip.pendingSync
     }
 
     /**
@@ -907,9 +932,9 @@ class BookSyncRepository(
         if (transport != null && transport.ping() != null) {
             ok = transport.deleteBookSync(bookRelPath)
         }
-        val base = normalizeServerUrl(kosyncUrl)
+        val base = koSyncClient.normalizeServerUrl(kosyncUrl)
         if (base.isNotBlank() && kosyncUser.isNotBlank() && kosyncPass.isNotBlank() && docHash.isNotBlank()) {
-            pushSingleKoSyncProgress(base, kosyncUser.trim(), TsvSyncCodec.md5Hex(kosyncPass), docHash, 0)
+            koSyncClient.pushProgress(base, kosyncUser.trim(), TsvSyncCodec.md5Hex(kosyncPass), docHash, 0)
         }
         ok
     }

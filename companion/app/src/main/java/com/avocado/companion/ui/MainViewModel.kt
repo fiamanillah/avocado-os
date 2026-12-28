@@ -2,6 +2,7 @@ package com.avocado.companion.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.ui.graphics.ImageBitmap
@@ -11,14 +12,19 @@ import com.avocado.companion.AvocadoApp
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.CategoryEntity
 import com.avocado.companion.data.local.ClippingEntity
+import com.avocado.companion.data.local.CompanionPrefs
 import com.avocado.companion.data.local.DailyStatEntity
+import com.avocado.companion.data.local.ReaderBookmark
+import com.avocado.companion.data.local.ReaderPrefs
 import com.avocado.companion.data.sync.BookSyncRepository
 import com.avocado.companion.data.sync.DeviceDiscovery
 import com.avocado.companion.data.sync.DeviceSettingsSnapshot
 import com.avocado.companion.data.sync.DeviceStatus
 import com.avocado.companion.data.sync.DeviceTransport
 import com.avocado.companion.data.sync.KoSyncConfig
+import com.avocado.companion.data.sync.LocalLibraryStore
 import com.avocado.companion.data.sync.PairingTokenRequiredException
+import com.avocado.companion.data.sync.PendingClipDelete
 import com.avocado.companion.data.sync.PluginInfoDto
 import com.avocado.companion.data.sync.RemoteFsItem
 import com.avocado.companion.data.sync.TsvSyncCodec
@@ -36,6 +42,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,7 +56,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val avocado = app as AvocadoApp
     private val db = avocado.db
     private val repo: BookSyncRepository = avocado.repo
-    private val prefs = app.getSharedPreferences("avocado_prefs", Context.MODE_PRIVATE)
+    private val companionPrefs = CompanionPrefs(app)
+    private val progressMutex = Mutex()
 
     val books: StateFlow<List<BookEntity>> = db.bookDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -62,40 +71,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val dailyStats: StateFlow<List<DailyStatEntity>> = db.dailyStatDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _wifiUrl = MutableStateFlow(prefs.getString("wifi_url", "http://192.168.4.1:8080") ?: "http://192.168.4.1:8080")
+    private val _wifiUrl = MutableStateFlow(companionPrefs.wifiUrl)
     val wifiUrl = _wifiUrl.asStateFlow()
 
-    private val _usbTreeUri = MutableStateFlow(prefs.getString("usb_tree_uri", null)?.let { Uri.parse(it) })
+    private val _usbTreeUri = MutableStateFlow(companionPrefs.usbTreeUri)
     val usbTreeUri = _usbTreeUri.asStateFlow()
+
+    private val _localFolderUri = MutableStateFlow(companionPrefs.localFolderUri)
+    val localFolderUri = _localFolderUri.asStateFlow()
+
+    private val localLibraryStore = LocalLibraryStore(
+        context = app,
+        treeUriProvider = { _localFolderUri.value },
+        coverCacheDir = avocado.coverCacheDir,
+        tempDir = File(app.cacheDir, "local_scan"),
+        localCacheDir = File(app.filesDir, "books")
+    )
+
+    private val _localFolderLabel = MutableStateFlow(localLibraryStore.folderDisplayName())
+    val localFolderLabel = _localFolderLabel.asStateFlow()
 
     private val _transportMode = MutableStateFlow(TransportMode.WIFI)
     val transportMode = _transportMode.asStateFlow()
 
-    private val _lastSyncTs = MutableStateFlow(prefs.getLong("cache_last_sync_ts", 0L))
+    private val _lastSyncTs = MutableStateFlow(companionPrefs.lastSyncTs)
     val lastSyncTs = _lastSyncTs.asStateFlow()
 
-    private val _deviceStatus = MutableStateFlow(loadCachedDeviceStatus())
+    private val _deviceStatus = MutableStateFlow(companionPrefs.loadCachedDeviceStatus())
     val deviceStatus = _deviceStatus.asStateFlow()
 
-    private val _settings = MutableStateFlow<DeviceSettingsSnapshot?>(loadCachedSettings())
+    private val _settings = MutableStateFlow<DeviceSettingsSnapshot?>(companionPrefs.loadCachedSettings())
     val settings = _settings.asStateFlow()
 
     private val _fsItems = MutableStateFlow<List<RemoteFsItem>>(emptyList())
     val fsItems = _fsItems.asStateFlow()
 
-    private val _screenshots = MutableStateFlow<List<RemoteFsItem>>(loadCachedMediaList("cache_screenshots"))
+    private val _screenshots = MutableStateFlow(companionPrefs.loadCachedMediaList("cache_screenshots"))
     val screenshots = _screenshots.asStateFlow()
 
-    private val _wallpapers = MutableStateFlow<List<RemoteFsItem>>(loadCachedMediaList("cache_wallpapers"))
+    private val _wallpapers = MutableStateFlow(companionPrefs.loadCachedMediaList("cache_wallpapers"))
     val wallpapers = _wallpapers.asStateFlow()
 
     private val _metadataProgress = MutableStateFlow<Pair<Int, Int>?>(null)
     val metadataProgress = _metadataProgress.asStateFlow()
 
-    private val _savedKoSyncUrls = MutableStateFlow(
-        prefs.getString("kosync_url_history", "https://sync.koreader.rocks")
-            .orEmpty().split("\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-    )
+    private val _savedKoSyncUrls = MutableStateFlow(companionPrefs.loadKoSyncUrlHistory())
     val savedKoSyncUrls = _savedKoSyncUrls.asStateFlow()
 
     private val _fsFolders = MutableStateFlow<List<String>>(emptyList())
@@ -125,22 +145,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _usbHardware = MutableStateFlow(UsbHardwareProbe())
     val usbHardware = _usbHardware.asStateFlow()
 
-    private val _koSyncConfig = MutableStateFlow(
-        KoSyncConfig(
-            enabled = prefs.getBoolean("kosync_enabled", false),
-            serverUrl = prefs.getString("kosync_url", "https://sync.koreader.rocks") ?: "https://sync.koreader.rocks",
-            user = prefs.getString("kosync_user", "").orEmpty(),
-            pass = prefs.getString("kosync_pass", "").orEmpty(),
-            matchByFilename = prefs.getBoolean("kosync_match_filename", false)
-        )
-    )
+    private val _koSyncConfig = MutableStateFlow(companionPrefs.loadKoSyncConfig())
     val koSyncConfig = _koSyncConfig.asStateFlow()
 
     private val _koSyncStatus = MutableStateFlow("")
     val koSyncStatus = _koSyncStatus.asStateFlow()
 
-    private val _wifiToken = MutableStateFlow(prefs.getString("wifi_token", "").orEmpty())
+    private val _wifiToken = MutableStateFlow(companionPrefs.wifiToken)
     val wifiToken = _wifiToken.asStateFlow()
+
+    private val _readerPrefs = MutableStateFlow(companionPrefs.loadReaderPrefs())
+    val readerPrefs = _readerPrefs.asStateFlow()
 
     private val wifiTransport = WifiDeviceTransport(
         baseUrlProvider = { _wifiUrl.value },
@@ -155,6 +170,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         (app as? com.avocado.companion.AvocadoApp)?.wifiTokenProvider = { _wifiToken.value }
         viewModelScope.launch(Dispatchers.IO) {
             _usbHardware.value = DeviceDiscovery.probeUsbHardware(app, _usbTreeUri.value)
+            if (_localFolderUri.value != null) {
+                localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                    companionPrefs.saveCachedKoHash(rel, h)
+                }
+            }
         }
         autoDetectDevice(silentIfNotFound = true)
     }
@@ -210,7 +230,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 found.wifiUrl != null -> {
                     _wifiUrl.value = found.wifiUrl
-                    prefs.edit().putString("wifi_url", found.wifiUrl).apply()
+                    companionPrefs.wifiUrl = found.wifiUrl
                     _transportMode.value = TransportMode.WIFI
                     connectAndSync()
                 }
@@ -238,7 +258,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setWifiToken(token: String) {
         val clean = token.trim()
         _wifiToken.value = clean
-        prefs.edit().putString("wifi_token", clean).apply()
+        companionPrefs.wifiToken = clean
     }
 
     fun setWifiUrl(url: String) {
@@ -251,69 +271,128 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val (base, tok) = parseWifiUrlAndToken(normalized)
         _wifiUrl.value = base
-        prefs.edit().putString("wifi_url", base).apply()
+        companionPrefs.wifiUrl = base
         if (tok.isNotBlank()) setWifiToken(tok)
         _transportMode.value = TransportMode.WIFI
         connectAndSync()
     }
 
     fun setUsbTreeUri(uri: Uri) {
+        runCatching {
+            getApplication<Application>().contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
         _usbTreeUri.value = uri
-        prefs.edit().putString("usb_tree_uri", uri.toString()).apply()
+        companionPrefs.usbTreeUri = uri
         _transportMode.value = TransportMode.USB_OTG
         refreshUsbHardwareProbe()
         connectAndSync()
     }
 
+    fun setLocalLibraryFolder(uri: Uri) {
+        runCatching {
+            getApplication<Application>().contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        _localFolderUri.value = uri
+        companionPrefs.localFolderUri = uri
+        _localFolderLabel.value = localLibraryStore.folderDisplayName()
+        scanLocalLibraryFolder(syncIfConnected = true)
+    }
+
+    fun scanLocalLibraryFolder(syncIfConnected: Boolean = true) {
+        if (_localFolderUri.value == null) {
+            _toastMessage.value = "Choose a local library folder first"
+            return
+        }
+        viewModelScope.launch {
+            _busyMessage.value = "Scanning ${_localFolderLabel.value}..."
+            val res = localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                companionPrefs.saveCachedKoHash(rel, h)
+            }
+            _busyMessage.value = null
+            _toastMessage.value = if (res.discoveredCount > 0) {
+                "Found ${res.discoveredCount} new books in ${res.folderLabel}"
+            } else {
+                "Scanned ${res.totalFiles} files in ${res.folderLabel}"
+            }
+            if (syncIfConnected && _deviceStatus.value.connected) {
+                repo.pushPendingChangesToDevice(
+                    transport = activeTransport(),
+                    lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                    localLibraryStore = localLibraryStore,
+                    drainPendingClipDeletes = ::drainPendingClipDeletes
+                )
+            }
+        }
+    }
+
+    private fun enqueuePendingClipDelete(item: PendingClipDelete) =
+        companionPrefs.enqueuePendingClipDelete(item)
+
+    private suspend fun drainPendingClipDeletes(deleteFn: suspend (PendingClipDelete) -> Boolean) {
+        val list = companionPrefs.loadPendingClipDeletes()
+        if (list.isEmpty()) return
+        val remaining = mutableListOf<PendingClipDelete>()
+        for (d in list) {
+            if (!deleteFn(d)) remaining += d
+        }
+        companionPrefs.savePendingClipDeletes(remaining)
+    }
+
     fun connectAndSync() {
         viewModelScope.launch {
             _busyMessage.value = "Syncing with Metalio E-Ink 4 Plus..."
+            if (_localFolderUri.value != null) {
+                localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                    companionPrefs.saveCachedKoHash(rel, h)
+                }
+            }
             val tr = activeTransport()
-            val res = repo.syncFromTransport(tr, pageSize = devicePageSize)
+            val res = repo.syncFromTransport(
+                transport = tr,
+                pageSize = devicePageSize,
+                lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                localLibraryStore = localLibraryStore,
+                drainPendingClipDeletes = ::drainPendingClipDeletes
+            )
             res.onSuccess { st ->
                 _deviceStatus.value = st
                 val now = System.currentTimeMillis()
                 _lastSyncTs.value = now
-                saveCachedDeviceStatus(st, now)
+                companionPrefs.saveCachedDeviceStatus(st, now)
                 devicePageOffset = devicePageSize
                 _hasMoreDeviceBooks.value = (st.booksCount >= devicePageSize)
                 val devSettings = tr.fetchSettings()
                 if (devSettings != null) {
                     _settings.value = devSettings
-                    saveCachedSettings(devSettings)
+                    companionPrefs.saveCachedSettings(devSettings)
                     adoptDeviceKoSyncDefaultsIfEmpty(devSettings)
                 }
                 loadMediaLists()
                 _autoDetectNote.value = "Connected via ${st.transportLabel}"
-                _toastMessage.value = "Synced & cached locally via ${tr.label}"
-                // Pull remaining pages quietly + prune removed books + cache covers & metadata locally
+                _toastMessage.value = "Synced via ${tr.label}"
+                // Pull remaining library entries cleanly only when sync didn't already fetch everything
                 backgroundPagingJob?.cancel()
                 backgroundPagingJob = viewModelScope.launch {
-                    val collected = mutableListOf<String>()
-                    var okAll = true
-                    var offset = 0
-                    while (true) {
-                        val pageRes = repo.syncLibraryPagePaths(tr, offset = offset, limit = devicePageSize)
-                        val paths = pageRes.getOrNull()
-                        if (paths == null) {
-                            okAll = false
-                            break
-                        }
-                        collected += paths
-                        offset += paths.size
-                        devicePageOffset = offset
-                        if (paths.size < devicePageSize) {
+                    if (st.booksCount > devicePageSize && !repo.lastSyncFetchedFullLibrary) {
+                        val paths = repo.syncLibraryPagePaths(tr, offset = 0, limit = 0).getOrNull()
+                        if (paths != null) {
+                            devicePageOffset = paths.size
                             _hasMoreDeviceBooks.value = false
-                            break
+                            repo.pruneMissingDeviceBooks(paths)
                         }
+                    } else {
+                        _hasMoreDeviceBooks.value = false
                     }
-                    if (okAll && collected.isNotEmpty()) {
-                        repo.pruneMissingDeviceBooks(collected)
-                    }
-                    repo.enrichAllBooks(tr, onlyMissing = true, allowOnlineFallback = true)
+                    repo.enrichAllBooks(tr, onlyMissing = true, allowOnlineFallback = false)
                 }
             }.onFailure { err ->
-                val cached = loadCachedDeviceStatus()
+                val cached = companionPrefs.loadCachedDeviceStatus()
                 _deviceStatus.value = cached.copy(
                     connected = false,
                     transportLabel = if (_lastSyncTs.value > 0L) "Offline · Cached Snapshot" else "Disconnected"
@@ -364,13 +443,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun saveKoSyncConfigInternal(cfg: KoSyncConfig) {
         _koSyncConfig.value = cfg
-        prefs.edit()
-            .putBoolean("kosync_enabled", cfg.enabled)
-            .putString("kosync_url", cfg.serverUrl)
-            .putString("kosync_user", cfg.user)
-            .putString("kosync_pass", cfg.pass)
-            .putBoolean("kosync_match_filename", cfg.matchByFilename)
-            .apply()
+        _savedKoSyncUrls.value = companionPrefs.saveKoSyncConfig(cfg)
     }
 
     fun updateAndSyncKoSync(
@@ -395,9 +468,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             matchByFilename = matchByFilename
         )
         saveKoSyncConfigInternal(cfg)
-        val updatedHist = (listOf(cleanUrl) + _savedKoSyncUrls.value).distinct().take(6)
-        _savedKoSyncUrls.value = updatedHist
-        prefs.edit().putString("kosync_url_history", updatedHist.joinToString("\n")).apply()
         viewModelScope.launch {
             if (pushToDevice && _deviceStatus.value.connected) {
                 val map = mutableMapOf(
@@ -440,15 +510,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun crossSyncAll() {
         viewModelScope.launch {
-            _busyMessage.value = "Cross-syncing Device ↔ App ↔ Server..."
+            _busyMessage.value = "Scanning & cross-syncing Device ↔ Phone..."
+            if (_localFolderUri.value != null) {
+                localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                    companionPrefs.saveCachedKoHash(rel, h)
+                }
+            }
             val cfg = _koSyncConfig.value
-            val cachedMap = loadCachedKoHashes()
+            val cachedMap = companionPrefs.loadCachedKoHashes()
             val tr = activeTransport()
             val res = repo.crossSyncAll(
                 transport = tr,
                 koConfig = cfg,
                 cachedKoHashes = cachedMap,
-                onSaveHash = { rel, h -> saveCachedKoHash(rel, h) }
+                onSaveHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                booksCacheDir = booksCacheDir,
+                localLibraryStore = localLibraryStore,
+                drainPendingClipDeletes = ::drainPendingClipDeletes,
+                onBookSyncProgress = { done, total, title ->
+                    _busyMessage.value = "Syncing EPUB ($done/$total): $title"
+                }
             )
             if (res.deviceSynced) {
                 tr.ping()?.let { _deviceStatus.value = it.copy(booksCount = res.booksCount) }
@@ -462,20 +544,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _koSyncStatus.value = summary
             _toastMessage.value = summary
         }
-    }
-
-    private fun loadCachedKoHashes(): MutableMap<String, String> {
-        val map = mutableMapOf<String, String>()
-        prefs.all.forEach { (k, v) ->
-            if (k.startsWith("kh_") && v is String && v.isNotBlank()) {
-                map[k.removePrefix("kh_")] = v
-            }
-        }
-        return map
-    }
-
-    private fun saveCachedKoHash(relPath: String, hash: String) {
-        prefs.edit().putString("kh_$relPath", hash).apply()
     }
 
     fun assignCategory(relPath: String, category: String, series: String = "", seriesIndex: Float = 0f) {
@@ -651,8 +719,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteClipping(clip: ClippingEntity) {
         viewModelScope.launch {
-            val ok = repo.deleteClipping(clip.id, clip.bookRelPath, clip.highlightIdx, activeTransport())
-            _toastMessage.value = if (ok) "Clipping deleted" else "Deleted locally (connect device to sync)"
+            val ok = repo.deleteClipping(
+                clip = clip,
+                transport = activeTransport(),
+                localLibraryStore = localLibraryStore,
+                enqueuePendingDelete = ::enqueuePendingClipDelete
+            )
+            _toastMessage.value = if (ok) "Highlight deleted" else "Deleted locally (will sync deletion on connect)"
         }
     }
 
@@ -660,7 +733,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _busyMessage.value = "Removing book sync..."
             val cfg = _koSyncConfig.value
-            val cachedHash = prefs.getString("kh_${book.relPath}", "").orEmpty()
+            val cachedHash = companionPrefs.getCachedKoHash(book.relPath)
             val koDocHash = cachedHash.ifBlank { TsvSyncCodec.md5Hex(book.fileName) }
             val ok = repo.deleteBookSync(
                 bookRelPath = book.relPath,
@@ -681,8 +754,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun ensureBookCachedLocally(book: BookEntity): File? {
         val tr = if (_deviceStatus.value.connected) activeTransport() else null
-        return repo.downloadBookToCache(book, booksCacheDir, tr)
+        return repo.downloadBookToCache(book, booksCacheDir, tr, localLibraryStore)
     }
+
+    fun updateReaderPrefs(next: ReaderPrefs) {
+        _readerPrefs.value = next
+        companionPrefs.saveReaderPrefs(next)
+    }
+
+    fun getBookBookmarks(relPath: String): List<ReaderBookmark> =
+        companionPrefs.loadBookmarks(relPath)
+
+    fun saveBookBookmarks(relPath: String, list: List<ReaderBookmark>) =
+        companionPrefs.saveBookmarks(relPath, list)
+
+    fun getSavedReaderParagraphIfCurrent(book: BookEntity): Int? =
+        companionPrefs.getSavedReaderParagraphIfCurrent(book.relPath, book.chapterIdx, book.progressPct)
+
+    fun getSavedReaderFracIfCurrent(book: BookEntity): Float? =
+        companionPrefs.getSavedReaderFracIfCurrent(book.relPath, book.chapterIdx, book.progressPct)
+
+    private fun getSavedReaderFracIfCurrent(relPath: String, ch: Int, pct: Int): Float? =
+        companionPrefs.getSavedReaderFracIfCurrent(relPath, ch, pct)
 
     fun updateReaderProgress(
         relPath: String,
@@ -690,29 +783,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         chapterIdx: Int,
         pageIdx: Int,
         addSeconds: Long,
-        pushToDevice: Boolean
+        pushToDevice: Boolean,
+        chapterFrac: Float? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cur = db.bookDao().getByRelPath(relPath) ?: return@launch
-            val nowSec = System.currentTimeMillis() / 1000L
-            val nextPct = pct.coerceIn(0, 100)
-            val nextFin = cur.finished || nextPct >= 100
-            val totalSec = cur.readingSeconds + addSeconds.coerceAtLeast(0L)
-            var pending = true
-            if (pushToDevice && _deviceStatus.value.connected) {
-                val pushed = activeTransport().pushBookProgress(
-                    bookRelPath = relPath,
-                    pct = nextPct,
-                    ch = chapterIdx,
-                    pg = pageIdx,
-                    ts = nowSec,
-                    readingSeconds = totalSec,
-                    finished = nextFin,
-                    force = true
-                )
-                if (pushed) pending = false
+            progressMutex.withLock {
+                val cur = db.bookDao().getByRelPath(relPath) ?: return@withLock
+                val nowSec = System.currentTimeMillis() / 1000L
+                val nextPct = pct.coerceIn(0, 100)
+                val nextFin = cur.finished || nextPct >= 100
+                val totalSec = cur.readingSeconds + addSeconds.coerceAtLeast(0L)
+                if (chapterFrac != null) {
+                    companionPrefs.saveReaderPosition(relPath, chapterIdx, nextPct, pageIdx, chapterFrac)
+                }
+                var pending = true
+                if (pushToDevice && _deviceStatus.value.connected) {
+                    val pushed = activeTransport().pushBookProgress(
+                        bookRelPath = relPath,
+                        pct = nextPct,
+                        ch = chapterIdx,
+                        pg = pageIdx,
+                        ts = nowSec,
+                        readingSeconds = totalSec,
+                        finished = nextFin,
+                        force = true,
+                        chapterFrac = chapterFrac
+                    )
+                    if (pushed) pending = false
+                }
+                db.bookDao().updateProgress(relPath, nextPct, chapterIdx, pageIdx, totalSec, nextFin, nowSec, pending)
             }
-            db.bookDao().updateProgress(relPath, nextPct, chapterIdx, pageIdx, totalSec, nextFin, nowSec, pending)
         }
     }
 
@@ -721,6 +821,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val nowSec = System.currentTimeMillis() / 1000L
             val cleanText = text.replace('\r', ' ').replace('\n', ' ').trim()
             if (cleanText.isBlank()) return@launch
+            val curBook = db.bookDao().getByRelPath(book.relPath) ?: book
             val tr = activeTransport()
             val pushed = if (_deviceStatus.value.connected) {
                 tr.addClipping(book.relPath, chapterIdx, pageIdx, cleanText, note, nowSec)
@@ -729,10 +830,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 listOf(
                     ClippingEntity(
                         bookRelPath = book.relPath,
-                        bookTitle = book.title,
+                        bookTitle = curBook.title,
                         chapterIdx = chapterIdx,
                         pageIdx = pageIdx,
-                        highlightIdx = book.highlightCount,
+                        highlightIdx = curBook.highlightCount,
                         text = cleanText,
                         note = note,
                         createdTs = nowSec,
@@ -742,7 +843,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
             )
-            db.bookDao().upsert(book.copy(highlightCount = book.highlightCount + 1, updatedTs = nowSec))
+            db.bookDao().upsert(curBook.copy(highlightCount = curBook.highlightCount + 1))
             _toastMessage.value = if (pushed) "Highlight saved & synced to e-reader" else "Highlight saved (will sync on connect)"
         }
     }
@@ -757,10 +858,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _busyMessage.value = if (optimizeEpub) "Preparing & optimizing e-book..." else "Importing e-book..."
             val ctx = getApplication<Application>()
-            val fileName = queryDisplayName(ctx, uri) ?: "book_${System.currentTimeMillis()}.epub"
-            val tmpIn = File(ctx.cacheDir, "in_$fileName")
-            val tmpOut = File(ctx.cacheDir, "opt_$fileName")
-            runCatching {
+            val rawName = queryDisplayName(ctx, uri) ?: "book_${System.currentTimeMillis()}.epub"
+            val fileName = rawName.replace('\\', '/').substringAfterLast('/').replace("..", "_")
+                .ifBlank { "book_${System.currentTimeMillis()}.epub" }
+            val tmpIn = File(ctx.cacheDir, "in_${System.currentTimeMillis()}_$fileName")
+            val tmpOut = File(ctx.cacheDir, "opt_${System.currentTimeMillis()}_$fileName")
+            try {
+                runCatching {
                 withContext(Dispatchers.IO) {
                     ctx.contentResolver.openInputStream(uri)?.use { inp ->
                         tmpIn.outputStream().use { out -> inp.copyTo(out) }
@@ -800,7 +904,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 val partialMd5 = withContext(Dispatchers.IO) { TsvSyncCodec.koreaderPartialMd5(localDest) }
-                if (partialMd5.isNotBlank()) saveCachedKoHash(relPath, partialMd5)
+                if (partialMd5.isNotBlank()) companionPrefs.saveCachedKoHash(relPath, partialMd5)
 
                 var onDevice = false
                 var msg = "Saved locally (will auto-sync to e-reader when connected)"
@@ -815,39 +919,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         msg = "Saved locally · upload queued ($upMsg)"
                     }
                 }
-                val hash = TsvSyncCodec.fnv1a64FilenameHex(fileName)
-                db.bookDao().upsert(
-                    BookEntity(
-                        relPath = relPath,
-                        fileName = fileName,
-                        title = title,
-                        author = author,
-                        category = category.ifBlank { "Uncategorized" },
-                        series = series,
-                        genresCsv = genres,
-                        sizeBytes = localDest.length(),
-                        bookHash = hash,
-                        onDevice = onDevice,
-                        localFilePath = localDest.absolutePath,
-                        pendingUploadToDevice = !onDevice,
-                        updatedTs = System.currentTimeMillis() / 1000L
-                    )
+                val hash = TsvSyncCodec.fnv1a64FilenameHex(relPath)
+                val inserted = BookEntity(
+                    relPath = relPath,
+                    fileName = fileName,
+                    title = title,
+                    author = author,
+                    category = category.ifBlank { "Uncategorized" },
+                    series = series,
+                    genresCsv = genres,
+                    sizeBytes = localDest.length(),
+                    bookHash = hash,
+                    onDevice = onDevice,
+                    localFilePath = localDest.absolutePath,
+                    pendingUploadToDevice = !onDevice,
+                    updatedTs = System.currentTimeMillis() / 1000L
                 )
+                db.bookDao().upsert(inserted)
+                localLibraryStore.saveBookAndMetadata(inserted, localDest)
                 if (category.isNotBlank()) {
                     db.categoryDao().upsert(CategoryEntity(name = category))
                 }
                 if (onDevice) {
                     val tr = activeTransport()
                     tr.pushCategories(db.bookDao().getAll())
-                    tr.precacheAll()
                 }
                 _toastMessage.value = msg
             }.onFailure {
                 _toastMessage.value = "Error: ${it.message}"
             }
-            tmpIn.delete()
-            tmpOut.delete()
-            _busyMessage.value = null
+            } finally {
+                tmpIn.delete()
+                tmpOut.delete()
+                _busyMessage.value = null
+            }
         }
     }
 
@@ -926,7 +1031,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val sorted = items.filter { !it.isDir }.sortedByDescending { it.name.lowercase() }
             if (sorted.isNotEmpty() || _deviceStatus.value.connected) {
                 _screenshots.value = sorted
-                saveCachedMediaList("cache_screenshots", sorted)
+                companionPrefs.saveCachedMediaList("cache_screenshots", sorted)
             }
         }
     }
@@ -937,7 +1042,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val sorted = items.filter { !it.isDir }.sortedBy { it.name.lowercase() }
             if (sorted.isNotEmpty() || _deviceStatus.value.connected) {
                 _wallpapers.value = sorted
-                saveCachedMediaList("cache_wallpapers", sorted)
+                companionPrefs.saveCachedMediaList("cache_wallpapers", sorted)
             }
         }
     }
@@ -953,127 +1058,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             _toastMessage.value = "Cleared local cover & media cache"
         }
-    }
-
-    private fun saveCachedDeviceStatus(st: DeviceStatus, ts: Long) {
-        prefs.edit()
-            .putLong("cache_last_sync_ts", ts)
-            .putInt("cache_battery", st.battery)
-            .putInt("cache_books_count", st.booksCount)
-            .putInt("cache_today_min", st.todayMin)
-            .putInt("cache_streak", st.streak)
-            .putString("cache_mode", st.mode)
-            .apply()
-    }
-
-    private fun loadCachedDeviceStatus(): DeviceStatus {
-        val ts = prefs.getLong("cache_last_sync_ts", 0L)
-        if (ts == 0L) return DeviceStatus()
-        return DeviceStatus(
-            connected = false,
-            transportLabel = "Offline · Cached Snapshot",
-            mode = prefs.getString("cache_mode", "").orEmpty(),
-            battery = prefs.getInt("cache_battery", -1),
-            booksCount = prefs.getInt("cache_books_count", 0),
-            todayMin = prefs.getInt("cache_today_min", 0),
-            streak = prefs.getInt("cache_streak", 0)
-        )
-    }
-
-    private fun saveCachedSettings(s: DeviceSettingsSnapshot) {
-        runCatching {
-            val o = JSONObject().apply {
-                put("sleep_style", s.sleepStyle)
-                put("selected_wallpaper", s.selectedWallpaper)
-                put("lock_show_clock", s.lockShowClock)
-                put("lock_show_progress", s.lockShowProgress)
-                put("lock_show_owner", s.lockShowOwner)
-                put("lock_show_battery", s.lockShowBattery)
-                put("owner_name", s.ownerName)
-                put("owner_contact", s.ownerContact)
-                put("owner_message", s.ownerMessage)
-                put("reading_font", s.readingFont)
-                put("ui_font", s.uiFont)
-                put("daily_goal_min", s.dailyGoalMin)
-                put("yearly_book_goal", s.yearlyBookGoal)
-                put("standby_min", s.standbyMin)
-                put("poweroff_min", s.poweroffMin)
-                put("cpu_mode", s.cpuMode)
-                put("kosync_enabled", s.kosyncEnabled)
-                put("kosync_url", s.kosyncUrl)
-                put("kosync_user", s.kosyncUser)
-                put("kosync_match_filename", s.kosyncMatchFilename)
-                put("available_fonts", JSONArray(s.availableFonts))
-                put("available_wallpapers", JSONArray(s.availableWallpapers))
-                put("available_dicts", JSONArray(s.availableDicts))
-            }
-            prefs.edit().putString("cache_settings_json", o.toString()).apply()
-        }
-    }
-
-    private fun loadCachedSettings(): DeviceSettingsSnapshot? {
-        val raw = prefs.getString("cache_settings_json", null) ?: return null
-        return runCatching {
-            val o = JSONObject(raw)
-            fun arr(key: String): List<String> {
-                val a = o.optJSONArray(key) ?: return emptyList()
-                return (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) }
-            }
-            DeviceSettingsSnapshot(
-                sleepStyle = o.optInt("sleep_style", 0),
-                selectedWallpaper = o.optString("selected_wallpaper", ""),
-                lockShowClock = o.optBoolean("lock_show_clock", true),
-                lockShowProgress = o.optBoolean("lock_show_progress", true),
-                lockShowOwner = o.optBoolean("lock_show_owner", false),
-                lockShowBattery = o.optBoolean("lock_show_battery", true),
-                ownerName = o.optString("owner_name", ""),
-                ownerContact = o.optString("owner_contact", ""),
-                ownerMessage = o.optString("owner_message", ""),
-                readingFont = o.optString("reading_font", "UnifiedReader-AllInOne.ttf"),
-                uiFont = o.optString("ui_font", "NotoSans-Regular.ttf"),
-                dailyGoalMin = o.optInt("daily_goal_min", 30),
-                yearlyBookGoal = o.optInt("yearly_book_goal", 24),
-                standbyMin = o.optInt("standby_min", 5),
-                poweroffMin = o.optInt("poweroff_min", 60),
-                cpuMode = o.optInt("cpu_mode", 0),
-                kosyncEnabled = o.optBoolean("kosync_enabled", false),
-                kosyncUrl = o.optString("kosync_url", "https://sync.koreader.rocks"),
-                kosyncUser = o.optString("kosync_user", ""),
-                kosyncMatchFilename = o.optBoolean("kosync_match_filename", false),
-                availableFonts = arr("available_fonts"),
-                availableWallpapers = arr("available_wallpapers"),
-                availableDicts = arr("available_dicts")
-            )
-        }.getOrNull()
-    }
-
-    private fun saveCachedMediaList(key: String, list: List<RemoteFsItem>) {
-        runCatching {
-            val a = JSONArray()
-            list.forEach { item ->
-                a.put(JSONObject().apply {
-                    put("name", item.name)
-                    put("isDir", item.isDir)
-                    put("kb", item.kb)
-                })
-            }
-            prefs.edit().putString(key, a.toString()).apply()
-        }
-    }
-
-    private fun loadCachedMediaList(key: String): List<RemoteFsItem> {
-        val raw = prefs.getString(key, null) ?: return emptyList()
-        return runCatching {
-            val a = JSONArray(raw)
-            (0 until a.length()).map { i ->
-                val o = a.getJSONObject(i)
-                RemoteFsItem(
-                    name = o.optString("name", ""),
-                    isDir = o.optBoolean("isDir", false),
-                    kb = o.optLong("kb", 0L)
-                )
-            }.filter { it.name.isNotBlank() }
-        }.getOrDefault(emptyList())
     }
 
     fun loadMediaLists() {

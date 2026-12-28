@@ -205,5 +205,111 @@ class TsvAndOptimizerTest {
         assertEquals(75, EpubReaderEngine.computeProgressPct(chs, 1, 0))
         val mapped = EpubReaderEngine.mapProgressPctToChapterPara(chs, 75)
         assertEquals(1, mapped.first)
+        val (fCh, fFrac) = EpubReaderEngine.mapProgressPctToChapterAndFrac(chs, 75)
+        assertEquals(1, fCh)
+        assertEquals(0.5f, fFrac, 0.05f)
+        assertEquals(75, EpubReaderEngine.computeProgressPct(chs.map { it.copy(paragraphs = emptyList()) }, 1, 0, 2))
+    }
+
+    @Test
+    fun parsePosPreservesHighlightNote() {
+        val raw = """
+            path=/sdcard/books/test.epub
+            title=Test
+            chapter=2
+            page=5
+            progress=40
+            highlight_c=2|5|0|-1|-1|1700000000|Highlighted sentence
+            highlight_note=0|My study note
+        """.trimIndent()
+        val parsed = TsvSyncCodec.parsePosFile(raw)
+        assertEquals(1, parsed.highlights.size)
+        assertEquals("Highlighted sentence", parsed.highlights[0].text)
+        assertEquals("My study note", parsed.highlights[0].note)
+    }
+
+    @Test
+    fun formatStructuredSubpathSanitizesTitleAuthorCategory() {
+        val (cat, name) = com.avocado.companion.data.sync.LocalLibraryStore.formatStructuredSubpath(
+            category = "Sci:Fi/Classics",
+            title = "Dune: Messiah?",
+            author = "Frank Herbert",
+            fallbackFileName = "dune.epub"
+        )
+        assertEquals("Sci Fi Classics", cat)
+        assertEquals("Dune Messiah - Frank Herbert.epub", name)
+    }
+
+    @Test
+    fun removeHighlightFromPosShiftsSubsequentNotes() {
+        val raw = """
+            path=/sdcard/books/Dune.epub
+            progress=35
+            highlight_c=1|2|0|0|4|1700000001|First quote
+            highlight_c=2|4|0|0|4|1700000002|Second quote
+            highlight_c=3|8|0|0|4|1700000003|Third quote
+            highlight_note=0|Note A
+            highlight_note=2|Note C
+        """.trimIndent()
+        val (ok, updated) = TsvSyncCodec.removeHighlightFromPos(raw, 0, 1, "First quote")
+        assertTrue(ok)
+        val parsed = TsvSyncCodec.parsePosFile(updated)
+        assertEquals(2, parsed.highlights.size)
+        assertEquals("Second quote", parsed.highlights[0].text)
+        assertEquals("", parsed.highlights[0].note)
+        assertEquals("Third quote", parsed.highlights[1].text)
+        assertEquals("Note C", parsed.highlights[1].note)
+    }
+
+    @Test
+    fun nestedNcxTocAndClipParagraphMatching() {
+        val ncx = """
+            <ncx><navMap>
+              <navPoint id="p1"><navLabel><text>Part One</text></navLabel><content src="text/part1.xhtml"/>
+                <navPoint id="c1"><navLabel><text>Chapter 1</text></navLabel><content src="../text/ch1.xhtml#s1"/></navPoint>
+              </navPoint>
+            </navMap></ncx>
+        """.trimIndent()
+        val toc = EpubReaderEngine.parseNcxTocMap(ncx, "OEBPS/toc")
+        assertEquals("Part One", toc["OEBPS/toc/text/part1.xhtml"])
+        assertEquals("Chapter 1", toc["OEBPS/text/ch1.xhtml"])
+
+        val paras = listOf("Opening line.", "This specific passage contains the quote.", "Closing line.")
+        assertEquals(1, EpubReaderEngine.findParagraphMatchingClip(paras, "contains  the\nquote", 0))
+
+        val chs = listOf(ReaderChapter(0, "One", byteLength = 100L), ReaderChapter(1, "Two", byteLength = 100L))
+        assertEquals(75, EpubReaderEngine.computeProgressPctFromFrac(chs, 1, 0.5f))
+    }
+
+    @Test
+    fun probeMetaAndCoverResolvesRelativeParentHref() {
+        val tmp = java.io.File.createTempFile("rel_cover_test", ".epub")
+        try {
+            java.util.zip.ZipOutputStream(tmp.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+                zos.write("""<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>""".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("OEBPS/content.opf"))
+                zos.write("""
+                    <package><metadata>
+                      <dc:title>Relative Cover Book</dc:title>
+                      <dc:creator>Test Author</dc:creator>
+                      <meta name="cover" content="cov"/>
+                    </metadata><manifest>
+                      <item id="cov" href="../Images/cover%20art.jpg" media-type="image/jpeg"/>
+                    </manifest></package>
+                """.trimIndent().toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("Images/cover art.jpg"))
+                zos.write(ByteArray(128) { 0x55 })
+                zos.closeEntry()
+            }
+            val probe = EpubOptimizer.probeMetaAndCover(tmp)!!
+            assertEquals("Relative Cover Book", probe.title)
+            assertEquals("Test Author", probe.author)
+            assertEquals(128, probe.coverBytes?.size)
+        } finally {
+            tmp.delete()
+        }
     }
 }

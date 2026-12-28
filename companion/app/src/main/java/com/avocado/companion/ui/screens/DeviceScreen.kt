@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Usb
@@ -77,12 +78,16 @@ fun DeviceScreen(
     savedKoSyncUrls: List<String>
 ) {
     val wifiToken by vm.wifiToken.collectAsState()
+    val localFolderLabel by vm.localFolderLabel.collectAsState()
     var urlInput by remember(wifiUrl) { mutableStateOf(wifiUrl) }
     var tokenInput by remember(wifiToken) { mutableStateOf(wifiToken) }
     var activeWorkspace by remember { mutableStateOf("Transfer") }
 
     val usbFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.setUsbTreeUri(uri)
+    }
+    val localFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.setLocalLibraryFolder(uri)
     }
 
     val availableCategories = remember(categories, books) {
@@ -233,6 +238,38 @@ fun DeviceScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
                     when (activeWorkspace) {
                         "Transfer" -> {
+                            FolioCard(modifier = Modifier.fillMaxWidth()) {
+                                Eyebrow("Phone Library Folder", color = Folio.Leaf)
+                                Text(
+                                    text = if (localFolderLabel.isBlank()) {
+                                        "Choose a folder on your phone to store synced EPUBs (<Category>/<Title - Author>.epub) and keep cached metadata/covers in Metadata/."
+                                    } else {
+                                        "Active folder: $localFolderLabel (metadata & covers cached in Metadata/)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Folio.InkSoft
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                                    FolioButton(
+                                        text = if (localFolderLabel.isBlank()) "Choose Folder" else "Change Folder",
+                                        icon = Icons.Outlined.Folder,
+                                        style = ButtonStyle.Primary,
+                                        onClick = { localFolderPicker.launch(null) },
+                                        modifier = Modifier.weight(1f),
+                                        compact = true
+                                    )
+                                    if (localFolderLabel.isNotBlank()) {
+                                        FolioButton(
+                                            text = "Scan New Books",
+                                            icon = Icons.Outlined.Sync,
+                                            style = ButtonStyle.Secondary,
+                                            onClick = { vm.scanLocalLibraryFolder(syncIfConnected = true) },
+                                            modifier = Modifier.weight(1f),
+                                            compact = true
+                                        )
+                                    }
+                                }
+                            }
                             SendBookWorkspace(vm = vm, availableCategories = availableCategories)
                             FolioCard(modifier = Modifier.fillMaxWidth()) {
                                 Eyebrow("Maintenance", color = Folio.InkSoft)

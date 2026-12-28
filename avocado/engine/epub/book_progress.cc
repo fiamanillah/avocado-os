@@ -133,6 +133,7 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
         else if (k == "title") out.book_title = v;
         else if (k == "chapter") out.chapter_idx = std::atoi(v.c_str());
         else if (k == "page") out.page_idx = std::atoi(v.c_str());
+        else if (k == "cfrac") out.chapter_frac = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
         else if (k == "progress") out.progress_pct = static_cast<uint8_t>(std::atoi(v.c_str()));
         else if (k == "finished") out.finished = (std::atoi(v.c_str()) != 0);
         else if (k == "finish_prompted") out.finish_prompted = (std::atoi(v.c_str()) != 0);
@@ -201,6 +202,14 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
                 hl.line_idx = std::atoi(v.substr(c2 + 1, c3 - c2 - 1).c_str());
                 hl.text = v.substr(c3 + 1);
                 out.highlights.push_back(std::move(hl));
+            }
+        } else if (k == "highlight_note") {
+            auto c1 = v.find('|');
+            if (c1 != std::string::npos) {
+                size_t hi = static_cast<size_t>(std::strtoul(v.substr(0, c1).c_str(), nullptr, 10));
+                if (hi < out.highlights.size()) {
+                    out.highlights[hi].note = v.substr(c1 + 1);
+                }
             }
         }
     }
@@ -347,6 +356,9 @@ bool BookProgressStore::save(const std::string& book_path, const BookProgress& p
         f << "title=" << sanitize_single_line(saved_title) << "\n";
         f << "chapter=" << prog.chapter_idx << "\n";
         f << "page=" << prog.page_idx << "\n";
+        if (prog.chapter_frac >= 0.0f) {
+            f << "cfrac=" << prog.chapter_frac << "\n";
+        }
         f << "progress=" << static_cast<int>(prog.progress_pct) << "\n";
         if (prog.finished) f << "finished=1\n";
         if (prog.finish_prompted) f << "finish_prompted=1\n";
@@ -378,7 +390,8 @@ bool BookProgressStore::save(const std::string& book_path, const BookProgress& p
             }
             f << "bookmark=" << bm.chapter_idx << "|" << bm.page_idx << "|" << ex << "\n";
         }
-        for (const auto& hl : prog.highlights) {
+        for (size_t hi = 0; hi < prog.highlights.size(); ++hi) {
+            const auto& hl = prog.highlights[hi];
             std::string tx = hl.text;
             for (char& c : tx) {
                 if (c == '\n' || c == '\r' || c == '|') c = ' ';
@@ -391,6 +404,9 @@ bool BookProgressStore::save(const std::string& book_path, const BookProgress& p
                   << "|" << hl.start_word << "|" << hl.end_word << "|" << tx << "\n";
             } else {
                 f << "highlight=" << hl.chapter_idx << "|" << hl.page_idx << "|" << hl.line_idx << "|" << tx << "\n";
+            }
+            if (!hl.note.empty()) {
+                f << "highlight_note=" << hi << "|" << sanitize_single_line(hl.note) << "\n";
             }
         }
         if (!f.good()) {
@@ -474,6 +490,34 @@ bool BookProgressStore::remove_highlight(const std::string& book_path, size_t hi
     BookProgress bp;
     if (!load(book_path, bp) || highlight_idx >= bp.highlights.size()) return false;
     bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(highlight_idx));
+    return save(book_path, bp);
+}
+
+bool BookProgressStore::remove_highlight_match(const std::string& book_path, size_t fallback_idx,
+                                               int chapter_idx, const std::string& text) const {
+    if (book_path.empty()) return false;
+    BookProgress bp;
+    if (!load(book_path, bp)) return false;
+    if (!text.empty()) {
+        auto trim_ws = [](std::string s) {
+            for (char& c : s) {
+                if (c == '\n' || c == '\r' || c == '|') c = ' ';
+            }
+            while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            return s;
+        };
+        const std::string target = trim_ws(text);
+        for (size_t i = 0; i < bp.highlights.size(); ++i) {
+            if ((chapter_idx < 0 || bp.highlights[i].chapter_idx == chapter_idx) &&
+                trim_ws(bp.highlights[i].text) == target) {
+                bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(i));
+                return save(book_path, bp);
+            }
+        }
+    }
+    if (fallback_idx >= bp.highlights.size()) return false;
+    bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(fallback_idx));
     return save(book_path, bp);
 }
 

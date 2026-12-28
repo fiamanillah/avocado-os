@@ -44,6 +44,7 @@ bool AvocadoApp::enable_usb_msc(bool on) {
     } else {
         hal_.set_usb_msc_enabled(false);
         last_usb_msc_state_ = hal_.usb_msc_state();
+        invalidate_font_path_cache();
         reload_icon_fonts();
         reload_ui_fonts();
         dict_attempted_ = false;

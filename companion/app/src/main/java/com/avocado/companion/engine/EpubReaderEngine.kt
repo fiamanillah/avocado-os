@@ -2,6 +2,7 @@ package com.avocado.companion.engine
 
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
@@ -13,18 +14,49 @@ import kotlin.math.roundToInt
 data class ReaderChapter(
     val index: Int,
     val title: String,
-    val paragraphs: List<String>,
-    val byteLength: Long
+    val paragraphs: List<String> = emptyList(),
+    val byteLength: Long = 1L,
+    val zipEntryPath: String = ""
+)
+
+data class BookSearchHit(
+    val chapterIdx: Int,
+    val chapterTitle: String,
+    val paraIdx: Int,
+    val snippet: String
+)
+
+data class ReaderPage(
+    val pageIndex: Int,
+    val firstParaIdx: Int,
+    val lastParaIdx: Int,
+    val segments: List<Pair<Int, String>> // (origParaIdx, textChunk)
 )
 
 data class ParsedBook(
     val title: String,
     val author: String,
     val chapters: List<ReaderChapter>,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val sourceFile: File? = null
 )
 
 object EpubReaderEngine {
+
+    private val CONTAINER_OPF_RE = Regex("""full-path=["']([^"']+)["']""")
+    private val NAV_LINK_RE = Regex("""<a\b[^>]*href=["']([^"'#]+)(?:#[^"']*)?["'][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val NCX_LABEL_CONTENT_RE = Regex("""<navLabel\b[^>]*>\s*<text[^>]*>(.*?)</text>\s*</navLabel>\s*<content\b[^>]*src=["']([^"'#]+)(?:#[^"']*)?["']""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val BODY_RE = Regex("""<body\b[^>]*>(.*)</body>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val NONTEXT_BLOCK_RE = Regex("""<(script|style|head)\b[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val BR_RE = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+    private val BLOCK_END_RE = Regex("""</(p|div|h[1-6]|li|blockquote|section|tr|pre)>""", RegexOption.IGNORE_CASE)
+    private val BLOCK_START_RE = Regex("""<(p|div|h[1-6]|li|blockquote|tr)\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val PARA_SPLIT_RE = Regex("\n{2,}")
+    private val HTML_TAG_RE = Regex("<[^>]+>")
+    private val MULTI_WS_RE = Regex("\\s+")
+    private val DEC_ENTITY_RE = Regex("&#(\\d+);")
+    private val HEX_ENTITY_RE = Regex("&#x([0-9a-fA-F]+);")
+    private val TXT_SPACE_RE = Regex("[ \t]+")
 
     suspend fun loadBook(file: File, fallbackTitle: String = "Book", fallbackAuthor: String = ""): ParsedBook =
         withContext(Dispatchers.IO) {
@@ -35,50 +67,179 @@ object EpubReaderEngine {
             loadEpub(file, fallbackTitle, fallbackAuthor)
         }
 
-    fun computeProgressPct(chapters: List<ReaderChapter>, chapterIdx: Int, paraIdx: Int): Int {
+    suspend fun loadChapterParagraphs(book: ParsedBook, chapterIdx: Int): List<String> = withContext(Dispatchers.IO) {
+        val ch = book.chapters.getOrNull(chapterIdx) ?: return@withContext emptyList()
+        if (ch.paragraphs.isNotEmpty() || ch.zipEntryPath.isBlank()) return@withContext ch.paragraphs
+        val src = book.sourceFile ?: return@withContext ch.paragraphs
+        if (!src.exists()) return@withContext emptyList()
+        ZipFile(src).use { zip ->
+            val ent = zip.getEntry(ch.zipEntryPath) ?: return@use emptyList()
+            val xhtml = zip.getInputStream(ent).bufferedReader(Charsets.UTF_8).readText()
+            extractParagraphsFromXhtml(xhtml).ifEmpty { listOf("(Blank section)") }
+        }
+    }
+
+    suspend fun searchBook(book: ParsedBook, query: String, maxResults: Int = 40): List<BookSearchHit> =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.length < 2) return@withContext emptyList()
+            val hits = mutableListOf<BookSearchHit>()
+            for (ch in book.chapters) {
+                coroutineContext.ensureActive()
+                val paras = if (ch.paragraphs.isNotEmpty()) ch.paragraphs else loadChapterParagraphs(book, ch.index)
+                for ((pIdx, p) in paras.withIndex()) {
+                    val pos = p.indexOf(q, ignoreCase = true)
+                    if (pos >= 0) {
+                        val start = (pos - 36).coerceAtLeast(0)
+                        val end = (pos + q.length + 72).coerceAtMost(p.length)
+                        val snip = buildString {
+                            if (start > 0) append("…")
+                            append(p.substring(start, end))
+                            if (end < p.length) append("…")
+                        }
+                        hits += BookSearchHit(ch.index, ch.title, pIdx, snip)
+                        if (hits.size >= maxResults) return@withContext hits
+                    }
+                }
+            }
+            hits
+        }
+
+    fun paginateChapter(paragraphs: List<String>, maxCharsPerPage: Int = 1150): List<ReaderPage> {
+        if (paragraphs.isEmpty()) return listOf(ReaderPage(0, 0, 0, emptyList()))
+        val pages = mutableListOf<ReaderPage>()
+        var curSegs = mutableListOf<Pair<Int, String>>()
+        var curChars = 0
+
+        fun flushPage() {
+            if (curSegs.isEmpty()) return
+            pages += ReaderPage(
+                pageIndex = pages.size,
+                firstParaIdx = curSegs.first().first,
+                lastParaIdx = curSegs.last().first,
+                segments = curSegs.toList()
+            )
+            curSegs = mutableListOf()
+            curChars = 0
+        }
+
+        val limit = maxCharsPerPage.coerceIn(450, 2200)
+        for ((idx, raw) in paragraphs.withIndex()) {
+            val p = raw.trim()
+            if (p.isEmpty()) continue
+            if (p.length <= limit) {
+                if (curChars > 0 && curChars + p.length + 24 > limit) flushPage()
+                curSegs += idx to p
+                curChars += p.length + 40
+            } else {
+                // Split long paragraphs cleanly along word boundaries
+                var start = 0
+                while (start < p.length) {
+                    val room = (limit - curChars).coerceAtLeast(limit / 2)
+                    var end = (start + room).coerceAtMost(p.length)
+                    if (end < p.length) {
+                        val sp = p.lastIndexOf(' ', end)
+                        if (sp > start + 80) end = sp
+                    }
+                    val chunk = p.substring(start, end).trim()
+                    if (chunk.isNotEmpty()) {
+                        if (curChars > 0 && curChars + chunk.length > limit) flushPage()
+                        curSegs += idx to chunk
+                        curChars += chunk.length + 20
+                        if (end < p.length) flushPage()
+                    }
+                    start = end
+                    while (start < p.length && p[start] == ' ') start++
+                }
+            }
+        }
+        flushPage()
+        return if (pages.isEmpty()) listOf(ReaderPage(0, 0, 0, emptyList())) else pages
+    }
+
+    fun computeProgressPct(
+        chapters: List<ReaderChapter>,
+        chapterIdx: Int,
+        paraIdx: Int,
+        curChapterParaCount: Int = -1
+    ): Int {
+        if (chapters.isEmpty()) return 0
+        val ch = chapterIdx.coerceIn(0, chapters.lastIndex)
+        val cur = chapters[ch]
+        val rawCount = if (curChapterParaCount > 0) curChapterParaCount else cur.paragraphs.size
+        val paraCount = rawCount.coerceAtLeast(1)
+        val fracInChapter = ((paraIdx + 1).toDouble() / paraCount.toDouble()).coerceIn(0.0, 1.0).toFloat()
+        return computeProgressPctFromFrac(chapters, ch, fracInChapter)
+    }
+
+    fun computeProgressPctFromFrac(
+        chapters: List<ReaderChapter>,
+        chapterIdx: Int,
+        chapterFrac: Float
+    ): Int {
         if (chapters.isEmpty()) return 0
         val ch = chapterIdx.coerceIn(0, chapters.lastIndex)
         val totalBytes = chapters.sumOf { it.byteLength.coerceAtLeast(1L) }.coerceAtLeast(1L)
         var before = 0L
         for (i in 0 until ch) before += chapters[i].byteLength.coerceAtLeast(1L)
         val cur = chapters[ch]
-        val paraCount = cur.paragraphs.size.coerceAtLeast(1)
-        val fracInChapter = ((paraIdx + 1).toDouble() / paraCount.toDouble()).coerceIn(0.0, 1.0)
-        val bytesRead = before + (cur.byteLength.coerceAtLeast(1L) * fracInChapter)
+        val bytesRead = before + (cur.byteLength.coerceAtLeast(1L) * chapterFrac.coerceIn(0f, 1f).toDouble())
         return ((bytesRead / totalBytes.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
     }
 
-    fun mapProgressPctToChapterPara(chapters: List<ReaderChapter>, pct: Int): Pair<Int, Int> {
-        if (chapters.isEmpty()) return 0 to 0
+    fun findParagraphMatchingClip(paragraphs: List<String>, clipText: String, fallbackIdx: Int = 0): Int {
+        if (paragraphs.isEmpty()) return 0
+        fun norm(s: String) = s.replace(MULTI_WS_RE, " ").trim()
+        val needle = norm(clipText)
+        if (needle.length >= 6) {
+            val exact = paragraphs.indexOfFirst { p ->
+                val np = norm(p)
+                np.contains(needle, ignoreCase = true) ||
+                    (np.length >= 24 && needle.contains(np.take(40), ignoreCase = true))
+            }
+            if (exact >= 0) return exact
+            val shortNeedle = needle.take(32)
+            val prefixHit = paragraphs.indexOfFirst { norm(it).contains(shortNeedle, ignoreCase = true) }
+            if (prefixHit >= 0) return prefixHit
+        }
+        return fallbackIdx.coerceIn(0, paragraphs.lastIndex)
+    }
+
+    fun mapProgressPctToChapterAndFrac(chapters: List<ReaderChapter>, pct: Int): Pair<Int, Float> {
+        if (chapters.isEmpty()) return 0 to 0f
         val targetBytes = (chapters.sumOf { it.byteLength.coerceAtLeast(1L) } * (pct.coerceIn(0, 100) / 100.0))
         var acc = 0L
         for (c in chapters) {
             val len = c.byteLength.coerceAtLeast(1L)
             if (acc + len >= targetBytes || c.index == chapters.lastIndex) {
-                val frac = ((targetBytes - acc) / len.toDouble()).coerceIn(0.0, 1.0)
-                val para = (frac * (c.paragraphs.size - 1).coerceAtLeast(0)).roundToInt()
-                return c.index to para
+                val frac = ((targetBytes - acc) / len.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                return c.index to frac
             }
             acc += len
         }
-        return 0 to 0
+        return 0 to 0f
+    }
+
+    fun mapProgressPctToChapterPara(chapters: List<ReaderChapter>, pct: Int): Pair<Int, Int> {
+        val (ch, frac) = mapProgressPctToChapterAndFrac(chapters, pct)
+        val c = chapters.getOrNull(ch) ?: return ch to 0
+        val para = (frac * (c.paragraphs.size - 1).coerceAtLeast(0)).roundToInt()
+        return ch to para
     }
 
     private fun loadTxt(file: File, fallbackTitle: String, fallbackAuthor: String): ParsedBook {
-        val raw = file.readText(Charsets.UTF_8)
-        val allParas = raw.replace("\r\n", "\n")
-            .split(Regex("\n{2,}"))
-            .map { it.trim().replace(Regex("[ \t]+"), " ") }
-            .filter { it.isNotEmpty() }
-            .ifEmpty { listOf("(Empty document)") }
-
         val chapters = mutableListOf<ReaderChapter>()
         var buf = mutableListOf<String>()
         var bytesAcc = 0L
         var chIdx = 0
-        for (p in allParas) {
-            buf += p
-            bytesAcc += p.length.toLong() + 1L
+        val paraBuf = StringBuilder()
+
+        fun flushPara() {
+            val clean = paraBuf.toString().trim().replace(TXT_SPACE_RE, " ")
+            paraBuf.setLength(0)
+            if (clean.isEmpty()) return
+            buf += clean
+            bytesAcc += clean.length.toLong() + 1L
             if (bytesAcc >= 12000L && buf.size >= 4) {
                 chapters += ReaderChapter(chIdx, "Section ${chIdx + 1}", buf.toList(), bytesAcc)
                 buf = mutableListOf()
@@ -86,6 +247,19 @@ object EpubReaderEngine {
                 chIdx++
             }
         }
+
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank()) {
+                    flushPara()
+                } else {
+                    if (paraBuf.isNotEmpty()) paraBuf.append(' ')
+                    paraBuf.append(line.trim())
+                }
+            }
+        }
+        flushPara()
         if (buf.isNotEmpty() || chapters.isEmpty()) {
             chapters += ReaderChapter(chIdx, "Section ${chIdx + 1}", buf.ifEmpty { listOf("(Empty document)") }, bytesAcc.coerceAtLeast(1L))
         }
@@ -94,7 +268,8 @@ object EpubReaderEngine {
             title = fallbackTitle.ifBlank { file.nameWithoutExtension },
             author = fallbackAuthor.ifBlank { "Unknown Author" },
             chapters = chapters,
-            totalBytes = total
+            totalBytes = total,
+            sourceFile = file
         )
     }
 
@@ -102,7 +277,7 @@ object EpubReaderEngine {
         ZipFile(file).use { zip ->
             val containerEntry = zip.getEntry("META-INF/container.xml")
             val containerXml = containerEntry?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }.orEmpty()
-            val opfPath = Regex("""full-path=["']([^"']+)["']""").find(containerXml)?.groupValues?.getOrNull(1)
+            val opfPath = CONTAINER_OPF_RE.find(containerXml)?.groupValues?.getOrNull(1)
                 ?: zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf", true) }?.name
                 ?: error("EPUB missing OPF package")
 
@@ -114,25 +289,30 @@ object EpubReaderEngine {
             val tocTitles = parseTocTitles(zip, opfDir, parsedOpf.ncxHref, parsedOpf.navHref)
 
             val chapters = mutableListOf<ReaderChapter>()
-            for ((idx, href) in parsedOpf.spineHrefs.withIndex()) {
-                val cleanHref = href.substringBefore('#')
+            for (href in parsedOpf.spineHrefs) {
+                val cleanHref = decodeHref(href.substringBefore('#'))
                 val fullPath = resolveZipPath(opfDir, cleanHref)
                 val entry = zip.getEntry(fullPath)
                     ?: zip.getEntry(cleanHref)
                     ?: continue
-                val xhtml = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).readText()
-                val paras = extractParagraphsFromXhtml(xhtml)
-                if (paras.isEmpty()) continue
+                val readableBytes = runCatching {
+                    zip.getInputStream(entry).use { countPlainTextBytes(it) }
+                }.getOrElse {
+                    when {
+                        entry.size > 0L -> entry.size
+                        entry.compressedSize > 0L -> entry.compressedSize * 2L
+                        else -> 2048L
+                    }
+                }
                 val tocTitle = tocTitles[fullPath]
                     ?: tocTitles[cleanHref]
-                    ?: extractFirstHeading(xhtml)
                     ?: "Chapter ${chapters.size + 1}"
-                val bytes = paras.sumOf { it.length.toLong() + 1L }.coerceAtLeast(1L)
                 chapters += ReaderChapter(
                     index = chapters.size,
                     title = tocTitle,
-                    paragraphs = paras,
-                    byteLength = bytes
+                    paragraphs = emptyList(),
+                    byteLength = readableBytes.coerceAtLeast(128L),
+                    zipEntryPath = entry.name
                 )
             }
             if (chapters.isEmpty()) {
@@ -142,7 +322,8 @@ object EpubReaderEngine {
                 title = parsedOpf.title.ifBlank { fallbackTitle.ifBlank { file.nameWithoutExtension } },
                 author = parsedOpf.author.ifBlank { fallbackAuthor.ifBlank { "Unknown Author" } },
                 chapters = chapters,
-                totalBytes = chapters.sumOf { it.byteLength }.coerceAtLeast(1L)
+                totalBytes = chapters.sumOf { it.byteLength }.coerceAtLeast(1L),
+                sourceFile = file
             )
         }
     }
@@ -202,14 +383,46 @@ object EpubReaderEngine {
         return OpfPackage(title, author, spine, manifest[ncxId], navHref)
     }
 
+    internal fun parseNcxTocMap(ncxXml: String, ncxDir: String): Map<String, String> {
+        val map = linkedMapOf<String, String>()
+        NCX_LABEL_CONTENT_RE.findAll(ncxXml).forEach { m ->
+            val label = stripTagsAndDecode(m.groupValues[1])
+            val href = resolveZipPath(ncxDir, decodeHref(m.groupValues[2]))
+            if (href.isNotBlank() && label.isNotBlank() && !map.containsKey(href)) map[href] = label
+        }
+        return map
+    }
+
+    private fun countPlainTextBytes(inp: java.io.InputStream): Long {
+        val buf = ByteArray(4096)
+        var inTag = false
+        var prevSpace = true
+        var count = 0L
+        while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            for (i in 0 until n) {
+                val c = buf[i].toInt() and 0xFF
+                when {
+                    c == '<'.code -> inTag = true
+                    c == '>'.code -> { inTag = false; prevSpace = false }
+                    inTag -> Unit
+                    c <= ' '.code -> if (!prevSpace) { count++; prevSpace = true }
+                    else -> { count++; prevSpace = false }
+                }
+            }
+        }
+        return count
+    }
+
     private fun parseTocTitles(zip: ZipFile, opfDir: String, ncxHref: String?, navHref: String?): Map<String, String> {
         val map = linkedMapOf<String, String>()
         if (!navHref.isNullOrBlank()) {
-            val navPath = resolveZipPath(opfDir, navHref)
+            val navPath = resolveZipPath(opfDir, decodeHref(navHref))
             val navDir = navPath.substringBeforeLast('/', "")
             zip.getEntry(navPath)?.let { ent ->
                 val html = zip.getInputStream(ent).bufferedReader(Charsets.UTF_8).readText()
-                Regex("""<a\b[^>]*href=["']([^"'#]+)(?:#[^"']*)?["'][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                NAV_LINK_RE
                     .findAll(html)
                     .forEach { m ->
                         val href = resolveZipPath(navDir, decodeHref(m.groupValues[1]))
@@ -219,45 +432,32 @@ object EpubReaderEngine {
             }
         }
         if (map.isEmpty() && !ncxHref.isNullOrBlank()) {
-            val ncxPath = resolveZipPath(opfDir, ncxHref)
+            val ncxPath = resolveZipPath(opfDir, decodeHref(ncxHref))
             val ncxDir = ncxPath.substringBeforeLast('/', "")
             zip.getEntry(ncxPath)?.let { ent ->
                 val ncx = zip.getInputStream(ent).bufferedReader(Charsets.UTF_8).readText()
-                Regex("""<navPoint\b[^>]*>.*?<text>(.*?)</text>.*?<content\b[^>]*src=["']([^"'#]+)(?:#[^"']*)?["']""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                    .findAll(ncx)
-                    .forEach { m ->
-                        val label = stripTagsAndDecode(m.groupValues[1])
-                        val href = resolveZipPath(ncxDir, decodeHref(m.groupValues[2]))
-                        if (href.isNotBlank() && label.isNotBlank() && !map.containsKey(href)) map[href] = label
-                    }
+                map.putAll(parseNcxTocMap(ncx, ncxDir))
             }
         }
         return map
     }
 
     internal fun extractParagraphsFromXhtml(xhtml: String): List<String> {
-        val body = Regex("""<body\b[^>]*>(.*)</body>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(xhtml)?.groupValues?.getOrNull(1) ?: xhtml
+        val body = BODY_RE.find(xhtml)?.groupValues?.getOrNull(1) ?: xhtml
         val noHead = body
-            .replace(Regex("""<(script|style|head)\b[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
-            .replace(Regex("""</(p|div|h[1-6]|li|blockquote|section|tr|pre)>""", RegexOption.IGNORE_CASE), "\n\n")
-            .replace(Regex("""<(p|div|h[1-6]|li|blockquote|tr)\b[^>]*>""", RegexOption.IGNORE_CASE), "\n\n")
-        return noHead.split(Regex("\n{2,}"))
+            .replace(NONTEXT_BLOCK_RE, " ")
+            .replace(BR_RE, "\n")
+            .replace(BLOCK_END_RE, "\n\n")
+            .replace(BLOCK_START_RE, "\n\n")
+        return noHead.split(PARA_SPLIT_RE)
             .map { stripTagsAndDecode(it) }
             .filter { it.isNotBlank() }
     }
 
-    private fun extractFirstHeading(xhtml: String): String? {
-        val m = Regex("""<h[1-3]\b[^>]*>(.*?)</h[1-3]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(xhtml)
-            ?: return null
-        return stripTagsAndDecode(m.groupValues[1]).takeIf { it.isNotBlank() }
-    }
-
     private fun stripTagsAndDecode(s: String): String {
-        val noTags = s.replace(Regex("<[^>]+>"), " ")
+        val noTags = s.replace(HTML_TAG_RE, " ")
         val decoded = decodeHtmlEntities(noTags)
-        return decoded.replace(Regex("\\s+"), " ").trim()
+        return decoded.replace(MULTI_WS_RE, " ").trim()
     }
 
     private fun decodeHtmlEntities(s: String): String {
@@ -276,16 +476,16 @@ object EpubReaderEngine {
             .replace("&rsquo;", "’")
             .replace("&ldquo;", "“")
             .replace("&rdquo;", "”")
-        out = Regex("&#(\\d+);").replace(out) { m ->
+        out = DEC_ENTITY_RE.replace(out) { m ->
             m.groupValues[1].toIntOrNull()?.let { String(Character.toChars(it)) } ?: m.value
         }
-        out = Regex("&#x([0-9a-fA-F]+);").replace(out) { m ->
+        out = HEX_ENTITY_RE.replace(out) { m ->
             m.groupValues[1].toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: m.value
         }
         return out
     }
 
-    private fun resolveZipPath(baseDir: String, rel: String): String {
+    internal fun resolveZipPath(baseDir: String, rel: String): String {
         val combined = if (baseDir.isBlank()) rel else "$baseDir/$rel"
         val stack = ArrayDeque<String>()
         for (part in combined.replace('\\', '/').split('/')) {
@@ -298,6 +498,6 @@ object EpubReaderEngine {
         return stack.joinToString("/")
     }
 
-    private fun decodeHref(href: String): String =
+    internal fun decodeHref(href: String): String =
         runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
 }

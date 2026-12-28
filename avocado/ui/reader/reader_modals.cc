@@ -141,6 +141,7 @@ void AvocadoApp::reader_toggle_highlight_line(int line_idx) {
         if (it->chapter_idx == cur_chapter_ && it->page_idx == cur_page_ && it->line_idx == line_idx) {
             hls.erase(it);
             save_current_progress();
+            progress_store_.sync_book_clippings_files(hal_.sd_root(), book_.meta().path, book_prog_);
             reader_toast_ = "Highlight removed";
             lv_obj_clean(root_);
             render_reader();

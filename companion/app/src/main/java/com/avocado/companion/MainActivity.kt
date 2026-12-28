@@ -1,6 +1,7 @@
 package com.avocado.companion
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -44,6 +45,17 @@ import com.avocado.companion.ui.theme.AvocadoTheme
 import com.avocado.companion.ui.theme.Folio
 
 class MainActivity : ComponentActivity() {
+    var volumeKeyPageHandler: ((Int) -> Boolean)? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            volumeKeyPageHandler?.invoke(keyCode) == true
+        ) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -110,7 +122,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                     (readingBook.title.isNotBlank() && it.bookTitle.equals(readingBook.title, ignoreCase = true))
             }
         }
-        Box(Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+        Box(Modifier.fillMaxSize()) {
             ReaderScreen(
                 vm = vm,
                 book = readingBook,
@@ -131,7 +143,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     }
 
     if (openBook != null) {
-        Box(Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+        Box(Modifier.fillMaxSize()) {
             BookDetailScreen(
                 vm = vm,
                 book = openBook,

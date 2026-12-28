@@ -1,0 +1,407 @@
+package com.avocado.companion.data.sync
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.documentfile.provider.DocumentFile
+import com.avocado.companion.data.local.BookDao
+import com.avocado.companion.data.local.BookEntity
+import com.avocado.companion.data.local.CategoryDao
+import com.avocado.companion.data.local.CategoryEntity
+import com.avocado.companion.engine.EpubOptimizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+data class LocalScanResult(
+    val discoveredCount: Int,
+    val totalFiles: Int,
+    val folderLabel: String
+)
+
+/**
+ * Manages the user-chosen shared library folder via Android SAF:
+ *  - Books stored cleanly under <UserFolder>/<Category>/<Title - Author>.<ext>
+ *  - Metadata, catalog index & cover cache stored separately in <UserFolder>/Metadata/
+ *  - Auto-discovers any newly added EPUB/TXT files dropped into <UserFolder>
+ */
+class LocalLibraryStore(
+    private val context: Context,
+    private val treeUriProvider: () -> Uri?,
+    private val coverCacheDir: File,
+    private val tempDir: File,
+    private val localCacheDir: File? = null
+) {
+    companion object {
+        const val METADATA_DIR_NAME = "Metadata"
+        private const val COVERS_DIR_NAME = "covers"
+        private const val CATALOG_FILE_NAME = "catalog.tsv"
+
+        private val ILLEGAL_FS_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
+
+        fun sanitizeName(raw: String): String =
+            raw.replace(ILLEGAL_FS_CHARS, " ").replace(Regex("\\s+"), " ").trim().take(90)
+
+        /**
+         * Formats book path in the user folder:
+         * <Category>/<Title> - <Author>.<ext> (or <Title>.<ext> if author unknown)
+         */
+        fun formatStructuredSubpath(
+            category: String,
+            title: String,
+            author: String,
+            fallbackFileName: String
+        ): Pair<String, String> {
+            val ext = fallbackFileName.substringAfterLast('.', "epub").lowercase().ifBlank { "epub" }
+            val cleanTitle = sanitizeName(title).ifBlank {
+                sanitizeName(fallbackFileName.substringBeforeLast('.')).ifBlank { "Book" }
+            }
+            val cleanAuthor = sanitizeName(author).takeIf {
+                it.isNotBlank() && !it.equals("Unknown Author", ignoreCase = true) && !it.equals("Unknown", ignoreCase = true)
+            }
+            val cleanCat = sanitizeName(category.ifBlank { "Uncategorized" }).ifBlank { "Uncategorized" }
+            val fileName = if (cleanAuthor != null) "$cleanTitle - $cleanAuthor.$ext" else "$cleanTitle.$ext"
+            return cleanCat to fileName
+        }
+    }
+
+    private fun rootDoc(): DocumentFile? {
+        val uri = treeUriProvider() ?: return null
+        return runCatching { DocumentFile.fromTreeUri(context, uri) }.getOrNull()?.takeIf { it.exists() && it.isDirectory }
+    }
+
+    fun folderDisplayName(): String {
+        val uri = treeUriProvider() ?: return ""
+        return runCatching {
+            DocumentFile.fromTreeUri(context, uri)?.name
+                ?: DocumentsContract.getTreeDocumentId(uri).substringAfterLast(':').substringAfterLast('/').ifBlank { "Selected Folder" }
+        }.getOrDefault("Selected Folder")
+    }
+
+    private fun ensureDir(parent: DocumentFile, name: String): DocumentFile? {
+        parent.findFile(name)?.takeIf { it.isDirectory }?.let { return it }
+        return runCatching { parent.createDirectory(name) }.getOrNull()
+    }
+
+    private fun ensureMetadataDirs(root: DocumentFile): Pair<DocumentFile, DocumentFile>? {
+        val meta = ensureDir(root, METADATA_DIR_NAME) ?: return null
+        if (meta.findFile(".nomedia") == null) {
+            runCatching { meta.createFile("application/octet-stream", ".nomedia")?.let { context.contentResolver.openOutputStream(it.uri)?.close() } }
+        }
+        val covers = ensureDir(meta, COVERS_DIR_NAME) ?: return null
+        return meta to covers
+    }
+
+    private fun readText(doc: DocumentFile?): String? {
+        if (doc == null || !doc.isFile) return null
+        return runCatching { context.contentResolver.openInputStream(doc.uri)?.bufferedReader()?.use { it.readText() } }.getOrNull()
+    }
+
+    private fun writeBytes(dir: DocumentFile, name: String, mime: String, bytes: ByteArray): Boolean = runCatching {
+        dir.findFile(name)?.delete()
+        val f = dir.createFile(mime, name) ?: return@runCatching false
+        context.contentResolver.openOutputStream(f.uri)?.use { it.write(bytes) } ?: return@runCatching false
+        true
+    }.getOrDefault(false)
+
+    private fun writeFileStream(dir: DocumentFile, name: String, mime: String, srcFile: File): DocumentFile? = runCatching {
+        dir.findFile(name)?.delete()
+        val dst = dir.createFile(mime, name) ?: return@runCatching null
+        val ok = srcFile.inputStream().use { inp ->
+            context.contentResolver.openOutputStream(dst.uri)?.use { out -> inp.copyTo(out); true } ?: false
+        }
+        if (ok) dst else { dst.delete(); null }
+    }.getOrNull()
+
+    private fun readCatalog(metaDir: DocumentFile): MutableMap<String, CatalogEntry> {
+        val map = linkedMapOf<String, CatalogEntry>()
+        val txt = readText(metaDir.findFile(CATALOG_FILE_NAME)) ?: return map
+        for (line in txt.lineSequence()) {
+            val cols = line.split('\t')
+            if (cols.size < 5) continue
+            map[cols[0]] = CatalogEntry(
+                docRelPath = cols[0],
+                size = cols[1].toLongOrNull() ?: 0L,
+                mtime = cols[2].toLongOrNull() ?: 0L,
+                bookRelPath = cols[3],
+                bookHash = cols[4]
+            )
+        }
+        return map
+    }
+
+    private fun writeCatalog(metaDir: DocumentFile, entries: Map<String, CatalogEntry>) {
+        val body = buildString {
+            entries.values.sortedBy { it.docRelPath }.forEach { e ->
+                append(e.docRelPath).append('\t')
+                    .append(e.size).append('\t')
+                    .append(e.mtime).append('\t')
+                    .append(e.bookRelPath).append('\t')
+                    .append(e.bookHash).append('\n')
+            }
+        }
+        writeBytes(metaDir, CATALOG_FILE_NAME, "text/tab-separated-values", body.toByteArray(Charsets.UTF_8))
+    }
+
+    private data class CatalogEntry(
+        val docRelPath: String,
+        val size: Long,
+        val mtime: Long,
+        val bookRelPath: String,
+        val bookHash: String
+    )
+
+    private fun findDocByRel(root: DocumentFile, rel: String): DocumentFile? {
+        var cur: DocumentFile = root
+        for (seg in rel.replace('\\', '/').trim('/').split('/').filter { it.isNotEmpty() }) {
+            cur = cur.findFile(seg) ?: return null
+        }
+        return cur
+    }
+
+    /** Reads indexed relPaths & hashes once so batch sync avoids O(N²) SAF catalog lookups. */
+    suspend fun loadCatalogKeys(): Pair<Set<String>, Set<String>> = withContext(Dispatchers.IO) {
+        val root = rootDoc() ?: return@withContext emptySet<String>() to emptySet()
+        val metaDir = root.findFile(METADATA_DIR_NAME) ?: return@withContext emptySet<String>() to emptySet()
+        val cat = readCatalog(metaDir)
+        val rels = HashSet<String>(cat.size * 2)
+        val hashes = HashSet<String>(cat.size * 2)
+        cat.values.forEach {
+            if (it.bookRelPath.isNotBlank()) rels += it.bookRelPath
+            if (it.docRelPath.isNotBlank()) rels += it.docRelPath
+            if (it.bookHash.isNotBlank()) hashes += it.bookHash
+        }
+        rels to hashes
+    }
+
+    suspend fun hasBook(book: BookEntity): Boolean = withContext(Dispatchers.IO) {
+        val root = rootDoc() ?: return@withContext false
+        val metaDir = root.findFile(METADATA_DIR_NAME)
+        if (metaDir != null) {
+            val cat = readCatalog(metaDir)
+            val hit = cat.values.firstOrNull {
+                it.bookRelPath == book.relPath || (book.bookHash.isNotBlank() && it.bookHash == book.bookHash)
+            }
+            if (hit != null && findDocByRel(root, hit.docRelPath)?.exists() == true) return@withContext true
+        }
+        val (catDir, formattedName) = formatStructuredSubpath(book.category, book.title, book.author, book.fileName)
+        findDocByRel(root, "$catDir/$formattedName")?.exists() == true ||
+            findDocByRel(root, book.relPath)?.exists() == true
+    }
+
+    suspend fun copyBookOut(book: BookEntity, destFile: File): Boolean = withContext(Dispatchers.IO) {
+        val root = rootDoc() ?: return@withContext false
+        val metaDir = root.findFile(METADATA_DIR_NAME)
+        var doc: DocumentFile? = null
+        if (metaDir != null) {
+            val hit = readCatalog(metaDir).values.firstOrNull {
+                it.bookRelPath == book.relPath || (book.bookHash.isNotBlank() && it.bookHash == book.bookHash)
+            }
+            if (hit != null) doc = findDocByRel(root, hit.docRelPath)
+        }
+        if (doc == null) {
+            val (catDir, formattedName) = formatStructuredSubpath(book.category, book.title, book.author, book.fileName)
+            doc = findDocByRel(root, "$catDir/$formattedName") ?: findDocByRel(root, book.relPath)
+        }
+        val src = doc ?: return@withContext false
+        runCatching {
+            destFile.parentFile?.mkdirs()
+            val inp = context.contentResolver.openInputStream(src.uri) ?: return@runCatching false
+            inp.use { s -> destFile.outputStream().use { o -> s.copyTo(o) } }
+            destFile.exists() && destFile.length() > 16L
+        }.getOrDefault(false)
+    }
+
+    suspend fun saveBookAndMetadata(
+        book: BookEntity,
+        sourceFile: File,
+        coverFile: File? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val root = rootDoc() ?: return@withContext false
+        if (!sourceFile.exists() || sourceFile.length() <= 16L) return@withContext false
+        val (metaDir, coversDir) = ensureMetadataDirs(root) ?: return@withContext false
+        val (catDir, formattedName) = formatStructuredSubpath(book.category, book.title, book.author, book.fileName)
+        val targetFolder = ensureDir(root, catDir) ?: return@withContext false
+        val docRel = "$catDir/$formattedName"
+        val mime = if (formattedName.endsWith(".txt", true)) "text/plain" else "application/epub+zip"
+        val written = writeFileStream(targetFolder, formattedName, mime, sourceFile) ?: return@withContext false
+
+        val hash = book.bookHash.ifBlank { TsvSyncCodec.fnv1a64FilenameHex(book.relPath) }
+        if (coverFile != null && coverFile.exists() && coverFile.length() > 64L) {
+            writeFileStream(coversDir, "$hash.jpg", "image/jpeg", coverFile)
+        }
+
+        val catalog = readCatalog(metaDir)
+        catalog[docRel] = CatalogEntry(
+            docRelPath = docRel,
+            size = written.length(),
+            mtime = written.lastModified(),
+            bookRelPath = book.relPath,
+            bookHash = hash
+        )
+        writeCatalog(metaDir, catalog)
+        true
+    }
+
+    suspend fun saveMetadataSnapshot(book: BookEntity, coverFile: File? = null): Unit = withContext(Dispatchers.IO) {
+        if (coverFile == null || !coverFile.exists() || coverFile.length() <= 64L) return@withContext
+        val root = rootDoc() ?: return@withContext
+        val (_, coversDir) = ensureMetadataDirs(root) ?: return@withContext
+        val hash = book.bookHash.ifBlank { TsvSyncCodec.fnv1a64FilenameHex(book.relPath) }
+        if (coversDir.findFile("$hash.jpg") == null) {
+            writeFileStream(coversDir, "$hash.jpg", "image/jpeg", coverFile)
+        }
+    }
+
+    suspend fun scanAndDiscover(
+        bookDao: BookDao,
+        categoryDao: CategoryDao,
+        onSaveKoHash: ((String, String) -> Unit)? = null
+    ): LocalScanResult = withContext(Dispatchers.IO) {
+        val root = rootDoc() ?: return@withContext LocalScanResult(0, 0, "")
+        val (metaDir, coversDir) = ensureMetadataDirs(root)
+            ?: return@withContext LocalScanResult(0, 0, folderDisplayName())
+
+        val catalog = readCatalog(metaDir)
+        val existingBooks = bookDao.getAll()
+        val byRel = existingBooks.associateBy { it.relPath }
+        val byHash = existingBooks.filter { it.bookHash.isNotBlank() }.associateBy { it.bookHash }
+
+        val discoveredFiles = mutableListOf<Triple<DocumentFile, String, String>>() // doc, relDocPath, topFolderCat
+        fun walk(dir: DocumentFile, relPrefix: String, topCat: String) {
+            for (child in dir.listFiles()) {
+                val nm = child.name ?: continue
+                if (nm.startsWith(".") || (relPrefix.isEmpty() && nm.equals(METADATA_DIR_NAME, ignoreCase = true))) continue
+                val rel = if (relPrefix.isEmpty()) nm else "$relPrefix/$nm"
+                if (child.isDirectory) {
+                    val cat = if (topCat.isEmpty()) nm else topCat
+                    walk(child, rel, cat)
+                } else if (nm.endsWith(".epub", true) || nm.endsWith(".txt", true)) {
+                    discoveredFiles += Triple(child, rel, topCat)
+                }
+            }
+        }
+        walk(root, "", "")
+
+        var discoveredCount = 0
+        val nextCatalog = linkedMapOf<String, CatalogEntry>()
+
+        for ((doc, docRel, topCat) in discoveredFiles) {
+            val size = doc.length()
+            val mtime = doc.lastModified()
+            val prevCat = catalog[docRel]
+            if (prevCat != null && prevCat.size == size && prevCat.mtime == mtime && byRel.containsKey(prevCat.bookRelPath)) {
+                nextCatalog[docRel] = prevCat
+                continue
+            }
+
+            // Copy briefly to tempDir so ZipFile / probeMetaAndCover & MD5 work smoothly without holding SAF stream
+            if (!tempDir.exists()) tempDir.mkdirs()
+            val fileName = doc.name ?: "book.epub"
+            val tmpFile = File(tempDir, "scan_${System.currentTimeMillis()}_$fileName")
+            val copied = runCatching {
+                val inp = context.contentResolver.openInputStream(doc.uri) ?: return@runCatching false
+                inp.use { s -> tmpFile.outputStream().use { o -> s.copyTo(o) } }
+                tmpFile.exists() && tmpFile.length() > 16L
+            }.getOrDefault(false)
+
+            if (!copied) {
+                tmpFile.delete()
+                continue
+            }
+
+            try {
+                val isEpub = fileName.endsWith(".epub", true)
+                val probe = if (isEpub) EpubOptimizer.probeMetaAndCover(tmpFile) else null
+                val title = probe?.title?.takeIf { it.isNotBlank() } ?: fileName.substringBeforeLast('.')
+                val author = probe?.author?.takeIf { it.isNotBlank() } ?: "Unknown Author"
+                val category = topCat.ifBlank { "Uncategorized" }
+                val hash = TsvSyncCodec.fnv1a64FilenameHex(docRel)
+
+                val matchedExisting = prevCat?.bookRelPath?.let { byRel[it] }
+                    ?: byRel[docRel]
+                    ?: byHash[hash]
+                    ?: existingBooks.firstOrNull {
+                        val (bCat, bFmt) = formatStructuredSubpath(it.category, it.title, it.author, it.fileName)
+                        docRel.equals("$bCat/$bFmt", ignoreCase = true) ||
+                            (it.relPath.equals(it.fileName, ignoreCase = true) && topCat.isBlank() && it.fileName.equals(fileName, ignoreCase = true)) ||
+                            (it.sizeBytes == size && it.title.equals(title, ignoreCase = true))
+                    }
+
+                val relPath = matchedExisting?.relPath ?: docRel
+                var localFilePath = matchedExisting?.localFilePath.orEmpty()
+                if ((localFilePath.isBlank() || !File(localFilePath).exists()) && localCacheDir != null) {
+                    val safeRel = relPath.replace('\\', '/').trimStart('/').replace("..", "_")
+                    val cacheTarget = File(localCacheDir, safeRel)
+                    cacheTarget.parentFile?.mkdirs()
+                    if (tmpFile.renameTo(cacheTarget) || runCatching { tmpFile.copyTo(cacheTarget, overwrite = true); true }.getOrDefault(false)) {
+                        localFilePath = cacheTarget.absolutePath
+                    }
+                }
+                val partialSource = localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() } ?: tmpFile
+                val partialMd5 = TsvSyncCodec.koreaderPartialMd5(partialSource)
+                if (partialMd5.isNotBlank()) onSaveKoHash?.invoke(relPath, partialMd5)
+
+                var localCover = matchedExisting?.localCoverPath.orEmpty()
+                val coverBytes = probe?.coverBytes
+                if (coverBytes != null && coverBytes.size > 64) {
+                    if (!coverCacheDir.exists()) coverCacheDir.mkdirs()
+                    val key = TsvSyncCodec.md5Hex(relPath)
+                    val coverFile = File(coverCacheDir, "$key.img")
+                    coverFile.writeBytes(coverBytes)
+                    localCover = coverFile.absolutePath
+                    writeBytes(coversDir, "$hash.jpg", "image/jpeg", coverBytes)
+                }
+
+                val finalBook = if (matchedExisting != null) {
+                    matchedExisting.copy(
+                        title = matchedExisting.title.ifBlank { title },
+                        author = if (matchedExisting.author == "Unknown Author" || matchedExisting.author.isBlank()) author else matchedExisting.author,
+                        series = matchedExisting.series.ifBlank { probe?.series.orEmpty() },
+                        genresCsv = matchedExisting.genresCsv.ifBlank { probe?.genres.orEmpty() },
+                        category = if (matchedExisting.category == "Uncategorized" && category != "Uncategorized") category else matchedExisting.category,
+                        localCoverPath = localCover.ifBlank { matchedExisting.localCoverPath },
+                        localFilePath = localFilePath.ifBlank { matchedExisting.localFilePath },
+                        sizeBytes = if (size > 0) size else matchedExisting.sizeBytes,
+                        bookHash = matchedExisting.bookHash.ifBlank { hash }
+                    )
+                } else {
+                    discoveredCount++
+                    BookEntity(
+                        relPath = relPath,
+                        fileName = fileName,
+                        title = title,
+                        author = author,
+                        category = category,
+                        series = probe?.series.orEmpty(),
+                        genresCsv = probe?.genres.orEmpty(),
+                        sizeBytes = size,
+                        bookHash = hash,
+                        onDevice = false,
+                        localCoverPath = localCover,
+                        localFilePath = localFilePath,
+                        pendingUploadToDevice = true,
+                        updatedTs = (mtime / 1000L).takeIf { it > 0L } ?: (System.currentTimeMillis() / 1000L)
+                    )
+                }
+                bookDao.upsert(finalBook)
+                if (finalBook.category.isNotBlank()) {
+                    categoryDao.upsert(CategoryEntity(name = finalBook.category))
+                }
+                nextCatalog[docRel] = CatalogEntry(
+                    docRelPath = docRel,
+                    size = size,
+                    mtime = mtime,
+                    bookRelPath = finalBook.relPath,
+                    bookHash = finalBook.bookHash
+                )
+            } finally {
+                tmpFile.delete()
+            }
+        }
+
+        writeCatalog(metaDir, nextCatalog)
+        LocalScanResult(discoveredCount, discoveredFiles.size, folderDisplayName())
+    }
+}

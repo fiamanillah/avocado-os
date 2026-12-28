@@ -32,7 +32,8 @@ data class ParsedHighlight(
     val chapterIdx: Int,
     val pageIdx: Int,
     val text: String,
-    val createdTs: Long = 0L
+    val createdTs: Long = 0L,
+    val note: String = ""
 )
 
 object TsvSyncCodec {
@@ -144,9 +145,66 @@ object TsvSyncCodec {
                         )
                     }
                 }
+                "highlight_note" -> {
+                    val parts = v.split('|', limit = 2)
+                    val hi = parts.getOrNull(0)?.toIntOrNull()
+                    if (hi != null && hi in hls.indices && parts.size == 2) {
+                        hls[hi] = hls[hi].copy(note = parts[1])
+                    }
+                }
             }
         }
         return ParsedPosRecord(path, title, chapter, page, pct, fin || pct >= 100, secs, ts, bmk, hls)
+    }
+
+    /**
+     * Deletes a matching highlight from a `.pos` file and shifts any subsequent
+     * `highlight_note=<idx>|...` ordinals down, mirroring firmware `remove_highlight_match`.
+     */
+    fun removeHighlightFromPos(
+        rawPos: String,
+        highlightIdx: Int,
+        chapterIdx: Int,
+        text: String
+    ): Pair<Boolean, String> {
+        val targetText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
+        val lines = rawPos.lineSequence().filter { it.isNotBlank() }.toList()
+        val hlLineIndices = mutableListOf<Int>()
+        var matchedOrdinal = -1
+        for ((li, line) in lines.withIndex()) {
+            val isHl = line.startsWith("highlight=") || line.startsWith("highlight_w=") || line.startsWith("highlight_c=")
+            if (!isHl) continue
+            val ord = hlLineIndices.size
+            hlLineIndices += li
+            if (targetText.isNotEmpty()) {
+                val tail = line.substringAfterLast('|', "").trim()
+                val ch = line.substringAfter('=', "").substringBefore('|').toIntOrNull()
+                if (tail == targetText && (chapterIdx < 0 || ch == chapterIdx)) {
+                    matchedOrdinal = ord
+                }
+            }
+        }
+        if (matchedOrdinal < 0 && highlightIdx in hlLineIndices.indices) {
+            matchedOrdinal = highlightIdx
+        }
+        if (matchedOrdinal < 0) return false to rawPos
+        val dropLineIdx = hlLineIndices[matchedOrdinal]
+        val outLines = ArrayList<String>(lines.size)
+        for ((li, line) in lines.withIndex()) {
+            if (li == dropLineIdx) continue
+            if (line.startsWith("highlight_note=")) {
+                val v = line.removePrefix("highlight_note=")
+                val ni = v.substringBefore('|').toIntOrNull()
+                val noteBody = v.substringAfter('|', "")
+                if (ni == matchedOrdinal) continue
+                if (ni != null && ni > matchedOrdinal) {
+                    outLines += "highlight_note=${ni - 1}|$noteBody"
+                    continue
+                }
+            }
+            outLines += line
+        }
+        return true to (outLines.joinToString("\n") + "\n")
     }
 
     fun formatMyClippingsTxt(clippings: List<ClippingEntity>): String = buildString {

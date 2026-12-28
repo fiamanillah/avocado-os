@@ -41,6 +41,7 @@ struct BookProgress {
     std::string book_title;
     int chapter_idx = 0;
     int page_idx = 0;
+    float chapter_frac = -1.0f;  // >= 0 when synced from another renderer; resolved on paginate
     uint8_t progress_pct = 0;
     bool finished = false;
     bool finish_prompted = false;
@@ -115,6 +116,8 @@ public:
         const std::unordered_map<std::string, std::pair<std::string, std::string>>& fallback_by_hash = {}) const;
 
     bool remove_highlight(const std::string& book_path, size_t highlight_idx) const;
+    bool remove_highlight_match(const std::string& book_path, size_t fallback_idx,
+                                int chapter_idx, const std::string& text) const;
     bool remove_record(const std::string& book_path) const;
     bool remove_record_and_sdr(const std::string& book_path) const;
     bool rename_record(const std::string& old_path, const std::string& new_path) const;

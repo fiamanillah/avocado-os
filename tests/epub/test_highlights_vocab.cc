@@ -70,6 +70,16 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     avocado::BookProgress imp;
     TEST_CHECK(avocado::BookProgressStore::import_koreader_sdr(fake_book, imp));
     TEST_CHECK(!imp.highlights.empty());
+
+    // Delete by chapter+text even when index shifted (bp2[1] moved to index 0 after line 63)
+    TEST_CHECK(ps.remove_highlight_match(fake_book, 99, 2, long_quote));
+    avocado::BookProgress after_del;
+    TEST_CHECK(ps.load(fake_book, after_del) && after_del.highlights.empty());
+    TEST_CHECK(ps.sync_book_clippings_files(tmp.str(), fake_book, after_del));
+    avocado::BookProgress imp_after;
+    TEST_CHECK(avocado::BookProgressStore::import_koreader_sdr(fake_book, imp_after));
+    TEST_CHECK(imp_after.highlights.empty());
+
     TEST_CHECK(ps.remove_record_and_sdr(fake_book) && !fs::exists(sdr_p));
 }
 

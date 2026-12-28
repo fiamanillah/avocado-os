@@ -30,6 +30,14 @@ data class EpubOptimizationOptions(
     val overrideGenresCsv: String? = null
 )
 
+data class EpubProbeResult(
+    val title: String,
+    val author: String,
+    val series: String,
+    val genres: String,
+    val coverBytes: ByteArray?
+)
+
 data class EpubOptimizationResult(
     val outputFile: File,
     val originalBytes: Long,
@@ -43,6 +51,50 @@ data class EpubOptimizationResult(
 )
 
 object EpubOptimizer {
+
+    fun probeMetaAndCover(inputFile: File): EpubProbeResult? = runCatching {
+        java.util.zip.ZipFile(inputFile).use { zip ->
+            val containerXml = zip.getEntry("META-INF/container.xml")
+                ?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }.orEmpty()
+            val opfPath = Regex("""full-path=["']([^"']+)["']""").find(containerXml)?.groupValues?.getOrNull(1)
+                ?: zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf", true) }?.name
+                ?: return@runCatching null
+            val opfEntry = zip.getEntry(opfPath) ?: return@runCatching null
+            val opfStr = zip.getInputStream(opfEntry).bufferedReader(Charsets.UTF_8).readText()
+            val opfDir = opfPath.substringBeforeLast('/', "")
+
+            val title = extractTag(opfStr, "dc:title").ifBlank { inputFile.nameWithoutExtension }
+            val author = extractTag(opfStr, "dc:creator").ifBlank { "Unknown Author" }
+            val series = Regex("""name=["']calibre:series["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(opfStr)?.groupValues?.getOrNull(1).orEmpty()
+            val genres = Regex("""<dc:subject[^>]*>(.*?)</dc:subject>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(opfStr).map { it.groupValues[1].replace(Regex("<[^>]+>"), "").trim() }
+                .filter { it.isNotBlank() }.distinct().take(4).joinToString(", ")
+
+            val coverId = Regex("""name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(opfStr)?.groupValues?.getOrNull(1)
+            val coverHref = Regex("""<item\b[^>]*properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(opfStr)?.groupValues?.getOrNull(1)
+                ?: coverId?.let { cid ->
+                    Regex("""<item\b[^>]*id=["']${Regex.escape(cid)}["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                        .find(opfStr)?.groupValues?.getOrNull(1)
+                        ?: Regex("""<item\b[^>]*href=["']([^"']+)["'][^>]*id=["']${Regex.escape(cid)}["']""", RegexOption.IGNORE_CASE)
+                            .find(opfStr)?.groupValues?.getOrNull(1)
+                }
+            val coverBytes = coverHref?.let { rawHref ->
+                val cleanHref = EpubReaderEngine.decodeHref(rawHref.substringBefore('#'))
+                val full = EpubReaderEngine.resolveZipPath(opfDir, cleanHref)
+                val ent = zip.getEntry(full) ?: zip.getEntry(cleanHref)
+                ent?.takeIf { it.size <= 6L * 1024L * 1024L }?.let { ce ->
+                    zip.getInputStream(ce).use { inp ->
+                        val data = inp.readBytes()
+                        data.takeIf { it.size <= 6 * 1024 * 1024 }
+                    }
+                }
+            }
+            EpubProbeResult(title, author, series, genres, coverBytes)
+        }
+    }.getOrNull()
 
     suspend fun optimizeEpub(
         inputFile: File,

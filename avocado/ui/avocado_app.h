@@ -268,6 +268,13 @@ private:
     void free_icon_fonts();
     void free_ui_fonts();
     void reload_ui_fonts();
+    void invalidate_font_path_cache() {
+        resolved_icon_font_.clear();
+        resolved_ui_primary_cfg_.clear();
+        resolved_ui_primary_path_.clear();
+        resolved_ui_bold_path_.clear();
+        script_fonts_probed_ = false;
+    }
     void detach_all_ui_for_font_swap();
     void refresh_library_cache(bool sync_index = true);
     void refresh_library_cache_unlocked(bool sync_index = true);

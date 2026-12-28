@@ -168,6 +168,7 @@ void AvocadoApp::process_incoming_transfers_tick() {
         audio_cache_valid_ = false;
     }
     if (incoming_fs_changed_.exchange(false, std::memory_order_acq_rel)) {
+        invalidate_font_path_cache();
         std::lock_guard<std::mutex> clk(companion_mu_);
         category_store_.load(true);
         progress_store_.invalidate_cache();
@@ -182,22 +183,27 @@ void AvocadoApp::process_incoming_transfers_tick() {
                 book_prog_.bookmarks = latest.bookmarks;
                 if (latest.updated_ts > book_prog_.updated_ts) {
                     const bool pos_changed = (latest.chapter_idx != cur_chapter_ || latest.page_idx != cur_page_ ||
+                                              latest.chapter_frac >= 0.0f ||
                                               latest.progress_pct != book_prog_.progress_pct);
                     book_prog_.progress_pct = latest.progress_pct;
                     book_prog_.chapter_idx = latest.chapter_idx;
                     book_prog_.page_idx = latest.page_idx;
+                    book_prog_.chapter_frac = latest.chapter_frac;
                     book_prog_.finished = latest.finished;
                     book_prog_.reading_seconds = std::max(book_prog_.reading_seconds, latest.reading_seconds);
                     book_prog_.updated_ts = latest.updated_ts;
                     cfg_.current_book_progress = latest.progress_pct;
                     if (pos_changed && screen_ == ScreenId::Reader) {
-                        const int ch = std::clamp(latest.chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
-                        const int pg = std::max(0, latest.page_idx);
-                        open_book_path(book_.meta().path, false);
-                        cur_chapter_ = ch;
-                        cur_page_ = pg;
-                        book_prog_.chapter_idx = ch;
-                        book_prog_.page_idx = pg;
+                        int ch = std::clamp(latest.chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
+                        int pg = std::max(0, latest.page_idx);
+                        if (latest.chapter_idx == 0 && latest.page_idx == 0 && latest.chapter_frac < 0.0f &&
+                            latest.progress_pct > 0 && !book_.chapter_byte_sizes().empty()) {
+                            float cf = 0.0f;
+                            map_percentage_to_chapter_page(book_.chapter_byte_sizes(),
+                                                           static_cast<float>(latest.progress_pct) / 100.0f, ch, cf);
+                            book_prog_.chapter_frac = cf;
+                        }
+                        jump_to_chapter(ch, pg);
                     }
                 }
             }
@@ -257,7 +263,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         const size_t off = off_s.empty() ? 0u : static_cast<size_t>(std::max(0, std::atoi(off_s.c_str())));
         const size_t lim = lim_s.empty() ? total : static_cast<size_t>(std::max(0, std::atoi(lim_s.c_str())));
         const size_t start_i = std::min(off, total);
-        const size_t end_i = (lim == 0 && !lim_s.empty()) ? start_i : std::min(total, start_i + (lim == 0 ? total : lim));
+        const size_t end_i = (lim == 0) ? total : std::min(total, start_i + lim);
 
         std::ostringstream ss;
         ss << "[";
@@ -656,7 +662,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             hl.created_ts = ts;
             bp.highlights.push_back(std::move(hl));
         }
-        if (ts > bp.updated_ts) bp.updated_ts = ts;
+        if (bp.updated_ts == 0) bp.updated_ts = ts;
         bool saved = progress_store_.save(full, bp);
         if (saved) {
             progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
@@ -673,9 +679,12 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::lock_guard<std::mutex> lk(companion_mu_);
         std::string bparam = WebDropServer::query_param(target, "book");
         std::string idx_s = WebDropServer::query_param(target, "idx");
+        std::string ch_s = WebDropServer::query_param(target, "ch");
+        std::string htext = WebDropServer::query_param(target, "text");
         std::string full = resolve_book_full(bparam);
-        size_t idx = static_cast<size_t>(std::strtoull(idx_s.c_str(), nullptr, 10));
-        if (full.empty() || idx_s.empty() || !progress_store_.remove_highlight(full, idx)) {
+        size_t idx = idx_s.empty() ? static_cast<size_t>(-1) : static_cast<size_t>(std::strtoull(idx_s.c_str(), nullptr, 10));
+        int ch = ch_s.empty() ? -1 : std::atoi(ch_s.c_str());
+        if (full.empty() || !progress_store_.remove_highlight_match(full, idx, ch, htext)) {
             out_code = 404;
             out_body = "{\"ok\":false,\"error\":\"Clipping not found\"}";
             return true;
@@ -726,6 +735,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::string pct_s = WebDropServer::query_param(target, "pct");
         std::string ch_s = WebDropServer::query_param(target, "ch");
         std::string pg_s = WebDropServer::query_param(target, "pg");
+        std::string cfrac_s = WebDropServer::query_param(target, "cfrac");
         std::string ts_s = WebDropServer::query_param(target, "ts");
         std::string rsec_s = WebDropServer::query_param(target, "rsec");
         std::string fin_s = WebDropServer::query_param(target, "fin");
@@ -752,6 +762,17 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         bp.progress_pct = static_cast<uint8_t>(pct);
         if (!ch_s.empty()) bp.chapter_idx = std::max(0, std::atoi(ch_s.c_str()));
         if (!pg_s.empty()) bp.page_idx = std::max(0, std::atoi(pg_s.c_str()));
+        bp.chapter_frac = !cfrac_s.empty()
+            ? std::clamp(std::strtof(cfrac_s.c_str(), nullptr), 0.0f, 1.0f)
+            : -1.0f;
+        if (ch_s.empty() && pg_s.empty() && pct > 0 && book_.is_open() && book_.meta().path == full &&
+            !book_.chapter_byte_sizes().empty()) {
+            float mfrac = 0.0f;
+            int mch = 0;
+            map_percentage_to_chapter_page(book_.chapter_byte_sizes(), static_cast<float>(pct) / 100.0f, mch, mfrac);
+            bp.chapter_idx = mch;
+            bp.chapter_frac = mfrac;
+        }
         if (!rsec_s.empty()) {
             uint32_t rsec = static_cast<uint32_t>(std::strtoul(rsec_s.c_str(), nullptr, 10));
             bp.reading_seconds = std::max(bp.reading_seconds, rsec);

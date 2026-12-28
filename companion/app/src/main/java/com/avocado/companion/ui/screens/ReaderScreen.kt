@@ -1,10 +1,11 @@
 package com.avocado.companion.ui.screens
 
+import android.app.Activity
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,36 +15,31 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.List
-import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
-import androidx.compose.material.icons.automirrored.outlined.NavigateNext
-import androidx.compose.material.icons.outlined.Sync
-import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -51,36 +47,39 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.avocado.companion.MainActivity
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.ClippingEntity
+import com.avocado.companion.data.local.ReaderBookmark
 import com.avocado.companion.engine.EpubReaderEngine
 import com.avocado.companion.engine.ParsedBook
 import com.avocado.companion.ui.MainViewModel
 import com.avocado.companion.ui.components.ButtonStyle
-import com.avocado.companion.ui.components.Eyebrow
 import com.avocado.companion.ui.components.FolioButton
-import com.avocado.companion.ui.components.FolioDialog
-import com.avocado.companion.ui.components.FolioTextField
-import com.avocado.companion.ui.components.IconAction
-import com.avocado.companion.ui.components.ProgressLine
 import com.avocado.companion.ui.components.Space
-import com.avocado.companion.ui.components.Tag
-import com.avocado.companion.ui.components.ToggleRow
+import com.avocado.companion.ui.screens.reader.PlayBooksHorizontalPager
+import com.avocado.companion.ui.screens.reader.ReaderAppearanceSheet
+import com.avocado.companion.ui.screens.reader.ReaderHighlightDialog
+import com.avocado.companion.ui.screens.reader.ReaderMarksDialog
+import com.avocado.companion.ui.screens.reader.ReaderOverlayChrome
+import com.avocado.companion.ui.screens.reader.ReaderSearchDialog
+import com.avocado.companion.ui.screens.reader.ReaderTheme
 import com.avocado.companion.ui.theme.Folio
 import kotlinx.coroutines.flow.distinctUntilChanged
-
-private enum class ReaderTheme(val label: String, val bg: Color, val fg: Color, val muted: Color, val bar: Color) {
-    PAPER("Paper", Color(0xFFF6F4EE), Color(0xFF171A17), Color(0xFF6B6F68), Color(0xFFEDEAE0)),
-    SEPIA("Sepia", Color(0xFFF2E8D5), Color(0xFF2B2116), Color(0xFF7B6B58), Color(0xFFE7DAC2)),
-    NIGHT("Night", Color(0xFF141714), Color(0xFFE5EAE4), Color(0xFF939B93), Color(0xFF1D221E))
-}
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -92,44 +91,169 @@ fun ReaderScreen(
     onBack: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val rp by vm.readerPrefs.collectAsState()
+    val theme = remember(rp.themeId) { ReaderTheme.fromId(rp.themeId) }
+
+    DisposableEffect(rp.keepScreenOn) {
+        view.keepScreenOn = rp.keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
+
+    var chromeVisible by remember { mutableStateOf(false) }
+
+    // Immersive Play Books system bars + custom brightness scoped strictly to ReaderScreen
+    DisposableEffect(chromeVisible, theme) {
+        val window = (view.context as? Activity)?.window
+        val ctrl = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (ctrl != null) {
+            val lightIcons = theme != ReaderTheme.NIGHT
+            ctrl.isAppearanceLightStatusBars = lightIcons
+            ctrl.isAppearanceLightNavigationBars = lightIcons
+            ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (chromeVisible) ctrl.show(WindowInsetsCompat.Type.systemBars())
+            else ctrl.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            ctrl?.show(WindowInsetsCompat.Type.systemBars())
+            ctrl?.isAppearanceLightStatusBars = true
+            ctrl?.isAppearanceLightNavigationBars = true
+        }
+    }
+
+    DisposableEffect(rp.brightness) {
+        val window = (view.context as? Activity)?.window
+        val orig = window?.attributes?.screenBrightness ?: -1f
+        if (window != null) {
+            val lp = window.attributes
+            lp.screenBrightness = if (rp.brightness < 0f) -1f else rp.brightness.coerceIn(0.05f, 1f)
+            window.attributes = lp
+        }
+        onDispose {
+            if (window != null) {
+                val lp = window.attributes
+                lp.screenBrightness = orig
+                window.attributes = lp
+            }
+        }
+    }
 
     var parsedBook by remember(book.relPath) { mutableStateOf<ParsedBook?>(null) }
+    val chapterParasMap = remember(book.relPath) { mutableStateMapOf<Int, List<String>>() }
     var loadError by remember(book.relPath) { mutableStateOf<String?>(null) }
-    var chapterIdx by remember(book.relPath) { mutableIntStateOf(book.chapterIdx) }
-    var initialScrollPara by remember(book.relPath) { mutableIntStateOf(book.pageIdx) }
+    var chapterIdx by remember(book.relPath) { mutableIntStateOf(book.chapterIdx.coerceAtLeast(0)) }
 
-    var theme by remember { mutableStateOf(ReaderTheme.PAPER) }
-    var fontSizeSp by remember { mutableFloatStateOf(18f) }
-    var lineHeightMult by remember { mutableFloatStateOf(1.55f) }
-    var useSerif by remember { mutableStateOf(true) }
-    var showToc by remember { mutableStateOf(false) }
-    var showTypo by remember { mutableStateOf(false) }
-    var highlightTarget by remember { mutableStateOf<Pair<Int, String>?>(null) }
-    var highlightNote by remember { mutableStateOf("") }
+    var jumpSerial by remember(book.relPath) { mutableIntStateOf(0) }
+    var pendingTargetPageInChapter by remember(book.relPath) { mutableStateOf<Int?>(null) }
+    var pendingTargetPara by remember(book.relPath) { mutableStateOf<Int?>(null) }
+    var pendingTargetFrac by remember(book.relPath) { mutableStateOf<Float?>(null) }
+    var undoSpot by remember(book.relPath) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var externalTurnCmd by remember { mutableStateOf(0 to 0) }
 
-    val sessionStartMs = remember(book.relPath) { System.currentTimeMillis() }
+    var showMarks by remember { mutableStateOf(false) }
+    var showAppearance by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var highlightTarget by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
+    var bookmarks by remember(book.relPath) { mutableStateOf(vm.getBookBookmarks(book.relPath)) }
 
-    fun persistProgress(curCh: Int, curPara: Int, pushLive: Boolean) {
+    var livePara by remember(book.relPath) { mutableIntStateOf(0) }
+    var livePageInChapter by remember(book.relPath) { mutableIntStateOf(0) }
+    var liveTotalPages by remember(book.relPath) { mutableIntStateOf(1) }
+    var liveChapterFrac by remember(book.relPath) { mutableFloatStateOf(0f) }
+    var lastFlushedMs by remember(book.relPath) { mutableLongStateOf(System.currentTimeMillis()) }
+
+    val listState = rememberLazyListState()
+
+    fun currentScrollPara(paraCount: Int): Int =
+        (listState.firstVisibleItemIndex - 1).coerceIn(0, (paraCount - 1).coerceAtLeast(0))
+
+    fun persistProgressFrac(curCh: Int, curPara: Int, chFrac: Float, pushLive: Boolean) {
         val pb = parsedBook ?: return
-        val pct = EpubReaderEngine.computeProgressPct(pb.chapters, curCh, curPara)
-        val elapsedSec = ((System.currentTimeMillis() - sessionStartMs) / 1000L).coerceAtLeast(0L)
+        val clampedFrac = chFrac.coerceIn(0f, 1f)
+        livePara = curPara.coerceAtLeast(0)
+        liveChapterFrac = clampedFrac
+        val pct = EpubReaderEngine.computeProgressPctFromFrac(pb.chapters, curCh, clampedFrac)
+        val nowMs = System.currentTimeMillis()
+        val deltaSec = ((nowMs - lastFlushedMs) / 1000L).coerceAtLeast(0L)
+        if (deltaSec > 0L) lastFlushedMs += deltaSec * 1000L
         vm.updateReaderProgress(
             relPath = book.relPath,
             pct = pct,
             chapterIdx = curCh,
-            pageIdx = curPara,
-            addSeconds = elapsedSec,
-            pushToDevice = pushLive
+            pageIdx = livePara,
+            addSeconds = deltaSec,
+            pushToDevice = pushLive,
+            chapterFrac = clampedFrac
         )
     }
 
-    val listState = rememberLazyListState()
-
-    BackHandler {
-        persistProgress(chapterIdx, listState.firstVisibleItemIndex, pushLive = isConnected)
-        onBack()
+    fun jumpToPosition(
+        targetCh: Int,
+        targetPara: Int = 0,
+        targetFrac: Float? = null,
+        pushLive: Boolean = isConnected,
+        recordUndo: Boolean = true
+    ) {
+        val pb = parsedBook ?: return
+        if (recordUndo) {
+            undoSpot = chapterIdx to livePara
+        }
+        val clampedCh = targetCh.coerceIn(0, pb.chapters.lastIndex)
+        pendingTargetPageInChapter = null
+        pendingTargetPara = if (targetFrac == null) targetPara.coerceAtLeast(0) else null
+        pendingTargetFrac = targetFrac
+        jumpSerial++
+        chapterIdx = clampedCh
+        scope.launch {
+            val paras = chapterParasMap[clampedCh]
+                ?: EpubReaderEngine.loadChapterParagraphs(pb, clampedCh).also { chapterParasMap[clampedCh] = it }
+            val safeP = if (targetFrac != null) {
+                (targetFrac.coerceIn(0f, 1f) * (paras.size - 1).coerceAtLeast(0)).roundToInt()
+            } else {
+                targetPara.coerceIn(0, (paras.size - 1).coerceAtLeast(0))
+            }
+            val frac = targetFrac ?: if (paras.size <= 1) 0f else (safeP.toFloat() / (paras.size - 1).toFloat())
+            if (!rp.pagedMode) {
+                val item = if (safeP > 0) (safeP + 1).coerceIn(0, paras.size) else 0
+                listState.scrollToItem(item)
+            }
+            if (pushLive) persistProgressFrac(clampedCh, safeP, frac, pushLive = true)
+        }
     }
 
+    // Hardware volume keys turn pages when enabled in Paged mode
+    val latestPaged by rememberUpdatedState(rp.pagedMode)
+    DisposableEffect(rp.volumeKeysTurn, rp.pagedMode) {
+        val act = view.context as? MainActivity
+        act?.volumeKeyPageHandler = if (rp.volumeKeysTurn && rp.pagedMode) { keyCode ->
+            val delta = when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_DOWN -> 1
+                KeyEvent.KEYCODE_VOLUME_UP -> -1
+                else -> 0
+            }
+            if (delta != 0 && latestPaged) {
+                externalTurnCmd = (externalTurnCmd.first + 1) to delta
+                true
+            } else false
+        } else null
+        onDispose { act?.volumeKeyPageHandler = null }
+    }
+
+    BackHandler {
+        when {
+            showAppearance -> showAppearance = false
+            showMarks -> showMarks = false
+            showSearch -> showSearch = false
+            highlightTarget != null -> highlightTarget = null
+            else -> {
+                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = isConnected)
+                onBack()
+            }
+        }
+    }
+
+    // Initial book load + restore saved position
     LaunchedEffect(book.relPath, book.localFilePath) {
         loadError = null
         val cached = vm.ensureBookCachedLocally(book)
@@ -137,370 +261,362 @@ fun ReaderScreen(
             loadError = if (isConnected) {
                 "Could not download book from your e-reader."
             } else {
-                "Connect to your e-reader once to cache this book for offline reading."
+                "Connect to your e-reader once to sync this book to your folder."
             }
             return@LaunchedEffect
         }
         runCatching {
-            EpubReaderEngine.loadBook(cached, book.title, book.author)
-        }.onSuccess { pb ->
-            parsedBook = pb
-            val (initCh, initPara) = if (book.chapterIdx > 0 || book.pageIdx > 0) {
-                book.chapterIdx.coerceIn(0, pb.chapters.lastIndex) to book.pageIdx.coerceAtLeast(0)
-            } else if (book.progressPct > 0) {
-                EpubReaderEngine.mapProgressPctToChapterPara(pb.chapters, book.progressPct)
-            } else 0 to 0
+            val pb = EpubReaderEngine.loadBook(cached, book.title, book.author)
+            val savedPara = vm.getSavedReaderParagraphIfCurrent(book)
+            val savedFrac = vm.getSavedReaderFracIfCurrent(book)
+            val (initCh, initPara, initFrac) = when {
+                savedPara != null -> {
+                    val ch = book.chapterIdx.coerceIn(0, pb.chapters.lastIndex)
+                    Triple(ch, savedPara, savedFrac)
+                }
+                book.progressPct > 0 -> {
+                    val (pctCh, pctFrac) = EpubReaderEngine.mapProgressPctToChapterAndFrac(pb.chapters, book.progressPct)
+                    val ch = if (book.chapterIdx in pb.chapters.indices && abs(book.chapterIdx - pctCh) <= 1) book.chapterIdx else pctCh
+                    val frac = when {
+                        ch == pctCh -> pctFrac
+                        ch > pctCh -> 0f
+                        else -> 0.9f
+                    }
+                    Triple(ch, 0, frac)
+                }
+                else -> Triple(0, 0, 0f)
+            }
+            chapterParasMap[initCh] = EpubReaderEngine.loadChapterParagraphs(pb, initCh)
+            pendingTargetPara = if (initFrac == null) initPara else null
+            pendingTargetFrac = initFrac
             chapterIdx = initCh
-            initialScrollPara = initPara
+            jumpSerial++
+            parsedBook = pb
         }.onFailure {
             loadError = it.message ?: "Failed to parse book"
         }
     }
 
-    LaunchedEffect(parsedBook, chapterIdx) {
+    // Preload current + adjacent chapters so horizontal swiping crosses chapters seamlessly
+    LaunchedEffect(parsedBook, chapterIdx, rp.pagedMode) {
         val pb = parsedBook ?: return@LaunchedEffect
-        val cur = pb.chapters.getOrNull(chapterIdx) ?: return@LaunchedEffect
-        val target = initialScrollPara.coerceIn(0, (cur.paragraphs.size - 1).coerceAtLeast(0))
-        listState.scrollToItem(target)
-        initialScrollPara = 0
-    }
+        val paras = chapterParasMap[chapterIdx]
+            ?: EpubReaderEngine.loadChapterParagraphs(pb, chapterIdx).also { chapterParasMap[chapterIdx] = it }
 
-    LaunchedEffect(parsedBook, chapterIdx) {
-        val pb = parsedBook ?: return@LaunchedEffect
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .collect { firstPara ->
-                persistProgress(chapterIdx, firstPara, pushLive = false)
+        val neighbors = listOfNotNull(
+            (chapterIdx - 1).takeIf { it >= 0 },
+            (chapterIdx + 1).takeIf { it <= pb.chapters.lastIndex }
+        )
+        neighbors.forEach { adj ->
+            if (!chapterParasMap.containsKey(adj)) {
+                launch {
+                    chapterParasMap[adj] = EpubReaderEngine.loadChapterParagraphs(pb, adj)
+                }
             }
+        }
+        if (chapterParasMap.size > 8) {
+            chapterParasMap.keys.filter { abs(it - chapterIdx) > 2 }.forEach { chapterParasMap.remove(it) }
+        }
+
+        if (!rp.pagedMode) {
+            val targetP = pendingTargetFrac?.let { (it.coerceIn(0f, 1f) * (paras.size - 1).coerceAtLeast(0)).roundToInt() }
+                ?: (pendingTargetPara ?: 0)
+            val safeP = targetP.coerceIn(0, (paras.size - 1).coerceAtLeast(0))
+            listState.scrollToItem(if (safeP > 0) (safeP + 1).coerceIn(0, paras.size) else 0)
+            snapshotFlow { currentScrollPara(paras.size) }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { firstP ->
+                    val frac = if (paras.size <= 1) 1f else (firstP.toFloat() / (paras.size - 1).toFloat()).coerceIn(0f, 1f)
+                    persistProgressFrac(chapterIdx, firstP, frac, pushLive = false)
+                }
+        }
     }
 
     DisposableEffect(book.relPath) {
         onDispose {
             if (parsedBook != null) {
-                persistProgress(chapterIdx, listState.firstVisibleItemIndex, pushLive = isConnected)
+                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = isConnected)
             }
         }
     }
 
     val pb = parsedBook
     val currentChapter = pb?.chapters?.getOrNull(chapterIdx)
+    val currentParas = chapterParasMap[chapterIdx]
     val livePct = if (pb != null) {
-        EpubReaderEngine.computeProgressPct(pb.chapters, chapterIdx, listState.firstVisibleItemIndex)
+        EpubReaderEngine.computeProgressPctFromFrac(pb.chapters, chapterIdx, liveChapterFrac)
     } else book.progressPct
 
-    if (showToc && pb != null) {
-        FolioDialog(
-            title = "Contents",
-            eyebrow = "${pb.chapters.size} Chapters",
-            onDismiss = { showToc = false },
-            confirmLabel = "Close",
-            onConfirm = { showToc = false }
-        ) {
-            LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                items(pb.chapters, key = { it.index }) { ch ->
-                    val active = ch.index == chapterIdx
-                    Surface(
-                        onClick = {
-                            chapterIdx = ch.index
-                            initialScrollPara = 0
-                            showToc = false
-                            persistProgress(ch.index, 0, pushLive = isConnected)
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (active) Folio.LeafWash else Color.Transparent
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = ch.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) Folio.Leaf else Folio.Ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Eyebrow("CH ${ch.index + 1}", color = if (active) Folio.Leaf else Folio.InkFaint)
-                        }
-                    }
-                }
-            }
-        }
+    val isBookmarkedHere = remember(bookmarks, chapterIdx, livePara) {
+        bookmarks.any { it.chapterIdx == chapterIdx && abs(it.paraIdx - livePara) <= 1 }
     }
 
-    if (showTypo) {
-        FolioDialog(
-            title = "Reading Style",
-            eyebrow = "Typography & Theme",
-            onDismiss = { showTypo = false },
-            confirmLabel = "Done",
-            onConfirm = { showTypo = false }
-        ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
-                ReaderTheme.entries.forEach { t ->
-                    val active = t == theme
-                    Surface(
-                        onClick = { theme = t },
-                        shape = RoundedCornerShape(10.dp),
-                        color = t.bg,
-                        modifier = Modifier
-                            .weight(1f)
-                            .border(if (active) 2.dp else 1.dp, if (active) Folio.Leaf else Folio.Rule, RoundedCornerShape(10.dp))
-                    ) {
-                        Text(
-                            t.label,
-                            color = t.fg,
-                            style = MaterialTheme.typography.labelLarge,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(vertical = 10.dp)
-                        )
-                    }
+    val horizPadDp = when (rp.marginMode) {
+        0 -> 14.dp
+        2 -> 32.dp
+        else -> 22.dp
+    }
+
+    if (showMarks && pb != null) {
+        ReaderMarksDialog(
+            pb = pb,
+            currentChapterIdx = chapterIdx,
+            currentPct = livePct,
+            bookmarks = bookmarks,
+            clippings = bookClippings,
+            onSelectChapter = { ch -> jumpToPosition(ch, 0, targetFrac = 0f) },
+            onJumpBookmark = { bm -> jumpToPosition(bm.chapterIdx, bm.paraIdx) },
+            onDeleteBookmark = { bm ->
+                val next = bookmarks.filterNot { it == bm }
+                bookmarks = next
+                vm.saveBookBookmarks(book.relPath, next)
+            },
+            onJumpClipping = { clip ->
+                scope.launch {
+                    val paras = chapterParasMap[clip.chapterIdx]
+                        ?: EpubReaderEngine.loadChapterParagraphs(pb, clip.chapterIdx).also { chapterParasMap[clip.chapterIdx] = it }
+                    val matchedPara = EpubReaderEngine.findParagraphMatchingClip(paras, clip.text, clip.pageIdx)
+                    jumpToPosition(clip.chapterIdx, matchedPara)
                 }
-            }
-            Column {
-                Eyebrow("Font Size · ${fontSizeSp.toInt()} pt", color = Folio.InkSoft)
-                Slider(
-                    value = fontSizeSp,
-                    onValueChange = { fontSizeSp = it },
-                    valueRange = 14f..26f,
-                    colors = SliderDefaults.colors(thumbColor = Folio.Leaf, activeTrackColor = Folio.Leaf)
-                )
-            }
-            Column {
-                Eyebrow("Line Spacing · ${String.format("%.2f", lineHeightMult)}x", color = Folio.InkSoft)
-                Slider(
-                    value = lineHeightMult,
-                    onValueChange = { lineHeightMult = it },
-                    valueRange = 1.25f..1.90f,
-                    colors = SliderDefaults.colors(thumbColor = Folio.Leaf, activeTrackColor = Folio.Leaf)
-                )
-            }
-            ToggleRow(
-                title = "Editorial Serif Font",
-                subtitle = "Uses serif typeface for long-form reading",
-                checked = useSerif,
-                onCheckedChange = { useSerif = it }
-            )
-        }
+            },
+            onDeleteClipping = { clip -> vm.deleteClipping(clip) },
+            onJumpPercent = { pct ->
+                val (ch, frac) = EpubReaderEngine.mapProgressPctToChapterAndFrac(pb.chapters, pct)
+                jumpToPosition(ch, targetFrac = frac)
+            },
+            onDismiss = { showMarks = false }
+        )
+    }
+
+    if (showAppearance) {
+        ReaderAppearanceSheet(
+            prefs = rp,
+            onUpdate = { vm.updateReaderPrefs(it) },
+            onDismiss = { showAppearance = false }
+        )
+    }
+
+    if (showSearch && pb != null) {
+        ReaderSearchDialog(
+            pb = pb,
+            onJumpHit = { hit -> jumpToPosition(hit.chapterIdx, hit.paraIdx) },
+            onDismiss = { showSearch = false }
+        )
     }
 
     val hlTarget = highlightTarget
     if (hlTarget != null) {
-        val (paraIdx, paraText) = hlTarget
-        FolioDialog(
-            title = "Highlight & Note",
-            eyebrow = "Chapter ${chapterIdx + 1}",
-            onDismiss = { highlightTarget = null; highlightNote = "" },
-            confirmLabel = "Save Highlight",
-            onConfirm = {
+        val (hlCh, paraIdx, paraText) = hlTarget
+        val existingClip = bookClippings.firstOrNull { c ->
+            c.chapterIdx == hlCh && (paraText.contains(c.text.trim()) || c.text.trim().contains(paraText.take(40)))
+        }
+        ReaderHighlightDialog(
+            chapterIdx = hlCh,
+            paraIdx = paraIdx,
+            paraText = paraText,
+            existingClip = existingClip,
+            onSaveHighlight = { note ->
                 vm.addReaderHighlight(
                     book = book,
-                    chapterIdx = chapterIdx,
+                    chapterIdx = hlCh,
                     pageIdx = paraIdx,
                     text = paraText.take(360),
-                    note = highlightNote.trim()
+                    note = note
                 )
-                highlightTarget = null
-                highlightNote = ""
-            }
-        ) {
-            Surface(shape = RoundedCornerShape(10.dp), color = Folio.PaperSunken) {
-                Text(
-                    "“${paraText.take(220)}${if (paraText.length > 220) "…" else ""}”",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Serif),
-                    color = Folio.Ink,
-                    modifier = Modifier.padding(Space.md)
-                )
-            }
-            FolioTextField(
-                value = highlightNote,
-                onValueChange = { highlightNote = it },
-                label = "Note (optional)"
-            )
-            FolioButton(
-                text = "Copy Text",
-                style = ButtonStyle.Secondary,
-                compact = true,
-                onClick = {
-                    clipboard.setText(AnnotatedString(paraText))
-                    highlightTarget = null
-                    highlightNote = ""
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
+            },
+            onDeleteHighlight = { clip -> vm.deleteClipping(clip) },
+            onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
+            onDismiss = { highlightTarget = null }
+        )
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(theme.bg)) {
-        // Top reader chrome
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(theme.bar)
-                .padding(horizontal = Space.md, vertical = Space.sm),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.xs)
-        ) {
-            IconAction(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = theme.fg, onClick = {
-                persistProgress(chapterIdx, listState.firstVisibleItemIndex, pushLive = isConnected)
-                onBack()
-            })
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = currentChapter?.title ?: book.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = theme.fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${book.title} · $livePct%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = theme.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+    Box(modifier = Modifier.fillMaxSize().background(theme.bg)) {
+        when {
+            loadError != null -> {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(Space.xl)
+                        .statusBarsPadding(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.md)
+                ) {
+                    Text(loadError!!, style = MaterialTheme.typography.bodyMedium, color = theme.fg, textAlign = TextAlign.Center)
+                    FolioButton(text = "Go Back", style = ButtonStyle.Secondary, onClick = onBack)
+                }
+            }
+            pb == null || currentParas == null || currentChapter == null -> {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.sm)
+                ) {
+                    CircularProgressIndicator(color = Folio.Leaf)
+                    Text("Opening book…", style = MaterialTheme.typography.bodySmall, color = theme.muted)
+                }
+            }
+            rp.pagedMode -> {
+                PlayBooksHorizontalPager(
+                    pb = pb,
+                    chapterIdx = chapterIdx,
+                    chapterParasMap = chapterParasMap,
+                    rp = rp,
+                    theme = theme,
+                    horizPadDp = horizPadDp,
+                    chapterClippings = bookClippings,
+                    jumpSerial = jumpSerial,
+                    pendingTargetPageInChapter = pendingTargetPageInChapter,
+                    pendingTargetPara = pendingTargetPara,
+                    pendingTargetFrac = pendingTargetFrac,
+                    externalTurnCmd = externalTurnCmd,
+                    onCurrentPageChanged = { pg ->
+                        livePageInChapter = pg.pageInChapter
+                        liveTotalPages = pg.totalPagesInChapter
+                        if (pg.chapterIdx == chapterIdx) {
+                            persistProgressFrac(pg.chapterIdx, pg.firstParaIdx, pg.chapterFrac, pushLive = false)
+                        }
+                    },
+                    onChapterSwiped = { newCh, pgInCh, pgFrac ->
+                        chapterIdx = newCh
+                        pendingTargetPageInChapter = pgInCh
+                        pendingTargetPara = null
+                        pendingTargetFrac = pgFrac
+                        jumpSerial++
+                        val paras = chapterParasMap[newCh]
+                        if (paras != null) {
+                            val approxP = (pgFrac * (paras.size - 1).coerceAtLeast(0)).roundToInt()
+                            persistProgressFrac(newCh, approxP, pgFrac, pushLive = isConnected)
+                        }
+                    },
+                    onToggleChrome = { chromeVisible = !chromeVisible },
+                    onLongPressParagraph = { ch, pIdx, pTxt -> highlightTarget = Triple(ch, pIdx, pTxt) }
                 )
             }
-            IconAction(Icons.AutoMirrored.Outlined.List, "Contents", onClick = { showToc = true }, tint = theme.fg)
-            IconAction(Icons.Outlined.TextFields, "Typography", onClick = { showTypo = true }, tint = theme.fg)
-            IconAction(Icons.Outlined.Sync, "Sync progress to reader", onClick = {
-                persistProgress(chapterIdx, listState.firstVisibleItemIndex, pushLive = true)
-            }, tint = if (isConnected) Folio.Leaf else theme.muted)
-        }
-        ProgressLine(progress = (livePct / 100f).coerceIn(0f, 1f))
-
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                loadError != null -> {
-                    Column(
-                        Modifier.fillMaxSize().padding(Space.xl),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(loadError!!, style = MaterialTheme.typography.bodyMedium, color = theme.fg, textAlign = TextAlign.Center)
-                        Spacer(Modifier.height(Space.md))
-                        FolioButton(text = "Back", style = ButtonStyle.Secondary, onClick = onBack)
-                    }
+            else -> {
+                val fontFamily = if (rp.useSerif) FontFamily.Serif else FontFamily.SansSerif
+                val textAlign = if (rp.justified) TextAlign.Justify else TextAlign.Start
+                val chapterHlTexts = remember(bookClippings, chapterIdx) {
+                    bookClippings.filter { it.chapterIdx == chapterIdx }.map { it.text.trim() }.filter { it.isNotBlank() }
                 }
-                pb == null || currentChapter == null -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Folio.Leaf)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
+                    contentPadding = PaddingValues(horizontal = horizPadDp, vertical = 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    item {
+                        Text(
+                            text = currentChapter.title,
+                            style = MaterialTheme.typography.headlineSmall.copy(fontFamily = fontFamily, fontWeight = FontWeight.SemiBold),
+                            color = theme.fg,
+                            modifier = Modifier.padding(bottom = Space.xs)
+                        )
+                        HorizontalDivider(color = theme.muted.copy(alpha = 0.2f))
                     }
-                }
-                else -> {
-                    val chapterHlTexts = remember(bookClippings, chapterIdx) {
-                        bookClippings.filter { it.chapterIdx == chapterIdx }.map { it.text.trim() }.toSet()
-                    }
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        item {
-                            Text(
-                                text = currentChapter.title,
-                                style = MaterialTheme.typography.headlineSmall.copy(
-                                    fontFamily = if (useSerif) FontFamily.Serif else FontFamily.SansSerif,
-                                    fontWeight = FontWeight.SemiBold
-                                ),
-                                color = theme.fg,
-                                modifier = Modifier.padding(bottom = Space.xs)
-                            )
-                            HorizontalDivider(color = theme.muted.copy(alpha = 0.2f))
+                    itemsIndexed(currentParas) { pIdx, para ->
+                        val isHighlighted = chapterHlTexts.any { h ->
+                            para.contains(h) || (para.length >= 24 && h.length >= 24 && h.contains(para.take(40)))
                         }
-                        itemsIndexed(currentChapter.paragraphs) { pIdx, para ->
-                            val isHighlighted = chapterHlTexts.any { h -> h.isNotBlank() && (para.contains(h) || h.contains(para.take(40))) }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isHighlighted) Folio.Leaf.copy(alpha = 0.14f) else Color.Transparent)
-                                    .combinedClickable(
-                                        onClick = {},
-                                        onLongClick = { highlightTarget = pIdx to para }
-                                    )
-                                    .padding(horizontal = if (isHighlighted) 8.dp else 0.dp, vertical = if (isHighlighted) 6.dp else 0.dp)
-                            ) {
-                                Text(
-                                    text = para,
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * lineHeightMult).sp,
-                                    fontFamily = if (useSerif) FontFamily.Serif else FontFamily.SansSerif,
-                                    color = theme.fg
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isHighlighted) Folio.Leaf.copy(alpha = 0.14f) else Color.Transparent)
+                                .combinedClickable(
+                                    onClick = { chromeVisible = !chromeVisible },
+                                    onLongClick = { highlightTarget = Triple(chapterIdx, pIdx, para) }
+                                )
+                                .padding(horizontal = if (isHighlighted) 8.dp else 0.dp, vertical = if (isHighlighted) 6.dp else 0.dp)
+                        ) {
+                            Text(
+                                text = para,
+                                fontSize = rp.fontSizeSp.sp,
+                                lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
+                                fontFamily = fontFamily,
+                                textAlign = textAlign,
+                                color = theme.fg
+                            )
+                        }
+                    }
+                    item {
+                        Spacer(Modifier.height(Space.lg))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            if (chapterIdx > 0) {
+                                FolioButton(
+                                    text = "Previous Chapter",
+                                    style = ButtonStyle.Secondary,
+                                    compact = true,
+                                    onClick = { jumpToPosition(chapterIdx - 1, 0, targetFrac = 0f) }
+                                )
+                            } else Spacer(Modifier.width(1.dp))
+                            if (chapterIdx < pb.chapters.lastIndex) {
+                                FolioButton(
+                                    text = "Next Chapter",
+                                    style = ButtonStyle.Primary,
+                                    compact = true,
+                                    onClick = { jumpToPosition(chapterIdx + 1, 0, targetFrac = 0f) }
                                 )
                             }
                         }
-                        item {
-                            Spacer(Modifier.height(Space.lg))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                if (chapterIdx > 0) {
-                                    FolioButton(
-                                        text = "Previous Chapter",
-                                        style = ButtonStyle.Secondary,
-                                        compact = true,
-                                        onClick = {
-                                            chapterIdx -= 1
-                                            initialScrollPara = 0
-                                            persistProgress(chapterIdx, 0, pushLive = isConnected)
-                                        }
-                                    )
-                                } else Spacer(Modifier.width(1.dp))
-                                if (chapterIdx < pb.chapters.lastIndex) {
-                                    FolioButton(
-                                        text = "Next Chapter",
-                                        style = ButtonStyle.Primary,
-                                        compact = true,
-                                        onClick = {
-                                            chapterIdx += 1
-                                            initialScrollPara = 0
-                                            persistProgress(chapterIdx, 0, pushLive = isConnected)
-                                        }
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(Space.xl))
-                        }
+                        Spacer(Modifier.height(Space.xl))
                     }
                 }
             }
         }
 
-        // Bottom reader footer
         if (pb != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(theme.bar)
-                    .padding(horizontal = Space.md, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconAction(Icons.AutoMirrored.Outlined.NavigateBefore, "Previous chapter", onClick = {
-                    if (chapterIdx > 0) {
-                        chapterIdx -= 1
-                        initialScrollPara = 0
-                        persistProgress(chapterIdx, 0, pushLive = isConnected)
+            ReaderOverlayChrome(
+                visible = chromeVisible,
+                theme = theme,
+                chapterTitle = currentChapter?.title.orEmpty(),
+                bookTitle = book.title,
+                chapterIdx = chapterIdx,
+                chaptersCount = pb.chapters.size,
+                pageInChapter = livePageInChapter,
+                totalPagesInChapter = liveTotalPages,
+                livePct = livePct,
+                isBookmarkedHere = isBookmarkedHere,
+                isConnected = isConnected,
+                canUndoJump = undoSpot != null,
+                onBack = {
+                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = isConnected)
+                    onBack()
+                },
+                onToggleBookmark = {
+                    val next = if (isBookmarkedHere) {
+                        bookmarks.filterNot { it.chapterIdx == chapterIdx && abs(it.paraIdx - livePara) <= 1 }
+                    } else {
+                        val preview = currentParas?.getOrNull(livePara)?.take(64).orEmpty()
+                        bookmarks + ReaderBookmark(chapterIdx, livePara, preview, System.currentTimeMillis() / 1000L)
                     }
-                }, tint = theme.fg)
-                Text(
-                    text = "Ch ${chapterIdx + 1}/${pb.chapters.size} · Long-press paragraph to highlight",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = theme.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                IconAction(Icons.AutoMirrored.Outlined.NavigateNext, "Next chapter", onClick = {
-                    if (chapterIdx < pb.chapters.lastIndex) {
-                        chapterIdx += 1
-                        initialScrollPara = 0
-                        persistProgress(chapterIdx, 0, pushLive = isConnected)
+                    bookmarks = next
+                    vm.saveBookBookmarks(book.relPath, next)
+                },
+                onOpenSearch = { showSearch = true },
+                onOpenMarks = { showMarks = true },
+                onOpenAppearance = { showAppearance = true },
+                onSyncNow = {
+                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = true)
+                },
+                onPrevChapter = {
+                    if (chapterIdx > 0) jumpToPosition(chapterIdx - 1, 0, targetFrac = 0f)
+                },
+                onNextChapter = {
+                    if (chapterIdx < pb.chapters.lastIndex) jumpToPosition(chapterIdx + 1, 0, targetFrac = 0f)
+                },
+                onScrubPercent = { pct ->
+                    val (ch, frac) = EpubReaderEngine.mapProgressPctToChapterAndFrac(pb.chapters, pct)
+                    jumpToPosition(ch, targetFrac = frac)
+                },
+                onUndoJump = {
+                    val spot = undoSpot
+                    if (spot != null) {
+                        undoSpot = null
+                        jumpToPosition(spot.first, spot.second, recordUndo = false)
                     }
-                }, tint = theme.fg)
-            }
+                }
+            )
         }
     }
 }

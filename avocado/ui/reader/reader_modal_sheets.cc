@@ -234,6 +234,7 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
             lv_obj_set_style_pad_all(db, 0, 0);
             lv_obj_set_ext_click_area(db, 10);
             lv_obj_clear_flag(db, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_clear_flag(db, LV_OBJ_FLAG_EVENT_BUBBLE);
             if (font_icon_sm_) lv_obj_center(r_icon(db, icons::ICON_TRASH, font_icon_sm_, rc_muted()));
             else lv_obj_center(r_label(db, "×", f_md(), rc_muted()));
             lv_obj_set_user_data(db, reinterpret_cast<void*>(idx));
@@ -312,12 +313,14 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                         lv_event_stop_bubbling(e);
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                         size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.highlights.size()) {
                             a->book_prog_.highlights.erase(a->book_prog_.highlights.begin() + static_cast<ptrdiff_t>(idx));
                             a->clippings_dirty_ = true;
                             a->clippings_dirty_ms_ = a->last_tick_ms_;
                             a->save_current_progress();
+                            a->progress_store_.sync_book_clippings_files(
+                                a->hal_.sd_root(), a->book_.meta().path, a->book_prog_);
                             lv_obj_clean(a->root_);
                             a->render_reader();
                             a->open_reader_marks(1);
