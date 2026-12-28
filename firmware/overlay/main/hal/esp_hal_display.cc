@@ -301,8 +301,8 @@ bool EspHal::poll_face_down() {
     if (!face_down_sleep_ || !Accelerometer_Ok()) return false;
     int x = 0, y = 0, z = 0;
     if (!Accelerometer_GetReadingGravity(&x, &y, &z)) return false;
-    // Flat face-down: Z dominates (sign verified on hardware) and X/Y are near level.
-    return (z < -750) && std::abs(x) < 450 && std::abs(y) < 450;
+    // Flat face-down: on Metalio E-Ink 4 Plus SC7A20H, face-up reads z ~ -1000 mg and face-down reads z ~ +1000 mg.
+    return (z > 750) && std::abs(x) < 450 && std::abs(y) < 450;
 }
 
 int EspHal::poll_orientation_mode() {

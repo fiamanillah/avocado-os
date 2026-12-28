@@ -687,9 +687,13 @@ void AvocadoApp::tick(uint32_t now_ms) {
             }
         }
     }
-    // Face-down auto-sleep (SC7A20H Z-axis sustained >= 1.2s; locks touch & bezel keys via Sleep)
+    // Face-down auto-sleep (SC7A20H Z-axis sustained >= 1.2s after 2.5s post-wake grace; locks touch & bezel keys via Sleep)
+    const uint32_t guard_cur_ms = lv_tick_get();
+    const bool face_down_grace_ok =
+        (sleep_toggle_guard_ms_ == 0 || guard_cur_ms < sleep_toggle_guard_ms_ ||
+         (guard_cur_ms - sleep_toggle_guard_ms_) >= 2500u);
     if (cfg_.face_down_sleep && screen_ != ScreenId::Boot && screen_ != ScreenId::Sleep &&
-        !is_usb_msc_active() && !hal_.epd_busy() &&
+        !is_usb_msc_active() && !hal_.epd_busy() && face_down_grace_ok &&
         (now_ms - last_face_down_poll_ms_) >= 400u) {
         last_face_down_poll_ms_ = now_ms;
         if (hal_.poll_face_down()) {
