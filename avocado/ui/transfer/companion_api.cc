@@ -175,6 +175,33 @@ void AvocadoApp::process_incoming_transfers_tick() {
         refresh_library_cache(true);
         audio_cache_valid_ = false;
         wallpapers_cache_valid_ = false;
+        if (book_.is_open()) {
+            BookProgress latest;
+            if (progress_store_.load(book_.meta().path, latest)) {
+                book_prog_.highlights = latest.highlights;
+                book_prog_.bookmarks = latest.bookmarks;
+                if (latest.updated_ts > book_prog_.updated_ts) {
+                    const bool pos_changed = (latest.chapter_idx != cur_chapter_ || latest.page_idx != cur_page_ ||
+                                              latest.progress_pct != book_prog_.progress_pct);
+                    book_prog_.progress_pct = latest.progress_pct;
+                    book_prog_.chapter_idx = latest.chapter_idx;
+                    book_prog_.page_idx = latest.page_idx;
+                    book_prog_.finished = latest.finished;
+                    book_prog_.reading_seconds = std::max(book_prog_.reading_seconds, latest.reading_seconds);
+                    book_prog_.updated_ts = latest.updated_ts;
+                    cfg_.current_book_progress = latest.progress_pct;
+                    if (pos_changed && screen_ == ScreenId::Reader) {
+                        const int ch = std::clamp(latest.chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
+                        const int pg = std::max(0, latest.page_idx);
+                        open_book_path(book_.meta().path, false);
+                        cur_chapter_ = ch;
+                        cur_page_ = pg;
+                        book_prog_.chapter_idx = ch;
+                        book_prog_.page_idx = pg;
+                    }
+                }
+            }
+        }
     }
     if (run_precache_all) {
         std::lock_guard<std::mutex> clk(companion_mu_);
@@ -251,7 +278,9 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             bool finished = false;
             uint32_t rsec = 0;
             uint16_t hcnt = 0;
-            progress_store_.get_summary(f.full_path, pct, ts, &bmk, &started, &finished, &rsec, &hcnt);
+            int ch_idx = 0;
+            int pg_idx = 0;
+            progress_store_.get_summary(f.full_path, pct, ts, &bmk, &started, &finished, &rsec, &hcnt, &ch_idx, &pg_idx);
             finished = finished || pct >= 100;
             if (!first) ss << ",";
             first = false;
@@ -263,6 +292,8 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
                << ",\"series_index\":" << sidx
                << ",\"genres\":\"" << esc(genres) << "\""
                << ",\"progress_pct\":" << static_cast<int>(pct)
+               << ",\"chapter_idx\":" << ch_idx
+               << ",\"page_idx\":" << pg_idx
                << ",\"finished\":" << (finished ? "true" : "false")
                << ",\"reading_seconds\":" << rsec
                << ",\"updated_ts\":" << ts
@@ -562,6 +593,82 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         return true;
     }
 
+    if (method == "POST" && target.rfind("/api/clippings/add", 0) == 0) {
+        std::lock_guard<std::mutex> lk(companion_mu_);
+        std::string bparam = WebDropServer::query_param(target, "book");
+        std::string ch_s = WebDropServer::query_param(target, "ch");
+        std::string pg_s = WebDropServer::query_param(target, "pg");
+        std::string ts_s = WebDropServer::query_param(target, "ts");
+        std::string htext = WebDropServer::query_param(target, "text");
+        std::string hnote = WebDropServer::query_param(target, "note");
+        if (!body.empty()) {
+            std::istringstream iss(body);
+            std::string line;
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                auto eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = line.substr(0, eq);
+                std::string v = line.substr(eq + 1);
+                if (k == "book" && !v.empty()) bparam = v;
+                else if ((k == "ch" || k == "chapter_idx") && !v.empty()) ch_s = v;
+                else if ((k == "pg" || k == "page_idx") && !v.empty()) pg_s = v;
+                else if ((k == "ts" || k == "created_ts") && !v.empty()) ts_s = v;
+                else if (k == "text" && !v.empty()) htext = v;
+                else if (k == "note") hnote = v;
+            }
+        }
+        auto flatten = [](std::string s) {
+            for (char& c : s) {
+                if (c == '\n' || c == '\r' || c == '|') c = ' ';
+            }
+            return s;
+        };
+        htext = flatten(htext);
+        hnote = flatten(hnote);
+        std::string full = resolve_book_full(bparam);
+        std::error_code ec;
+        if (full.empty() || !fs::exists(full, ec) || htext.empty()) {
+            out_code = full.empty() || !fs::exists(full, ec) ? 404 : 400;
+            out_body = "{\"ok\":false,\"error\":\"Book or highlight text missing\"}";
+            return true;
+        }
+        BookProgress bp;
+        (void)progress_store_.load(full, bp);
+        bp.book_path = full;
+        const int ch = ch_s.empty() ? 0 : std::max(0, std::atoi(ch_s.c_str()));
+        const int pg = pg_s.empty() ? 0 : std::max(0, std::atoi(pg_s.c_str()));
+        const uint64_t ts = ts_s.empty() ? rtc_epoch_sec() : static_cast<uint64_t>(std::strtoull(ts_s.c_str(), nullptr, 10));
+        bool duplicate = false;
+        for (auto& h : bp.highlights) {
+            if (h.chapter_idx == ch && h.text == htext) {
+                if (!hnote.empty() && h.note != hnote) h.note = hnote;
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            Highlight hl;
+            hl.chapter_idx = ch;
+            hl.page_idx = pg;
+            hl.text = std::move(htext);
+            hl.note = std::move(hnote);
+            hl.created_ts = ts;
+            bp.highlights.push_back(std::move(hl));
+        }
+        if (ts > bp.updated_ts) bp.updated_ts = ts;
+        bool saved = progress_store_.save(full, bp);
+        if (saved) {
+            progress_store_.export_my_clippings(hal_.sd_root() + "/My Clippings.txt");
+            BookProgressStore::export_koreader_sdr(full, bp);
+            incoming_fs_changed_.store(true, std::memory_order_release);
+        } else {
+            out_code = 500;
+        }
+        out_body = saved ? "{\"ok\":true,\"count\":" + std::to_string(bp.highlights.size()) + "}" : "{\"ok\":false}";
+        return true;
+    }
+
     if (method == "POST" && target.rfind("/api/clippings/delete", 0) == 0) {
         std::lock_guard<std::mutex> lk(companion_mu_);
         std::string bparam = WebDropServer::query_param(target, "book");
@@ -620,26 +727,54 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::string ch_s = WebDropServer::query_param(target, "ch");
         std::string pg_s = WebDropServer::query_param(target, "pg");
         std::string ts_s = WebDropServer::query_param(target, "ts");
+        std::string rsec_s = WebDropServer::query_param(target, "rsec");
+        std::string fin_s = WebDropServer::query_param(target, "fin");
+        std::string force_s = WebDropServer::query_param(target, "force");
+        const bool force = (force_s == "1" || force_s == "true");
         int pct = std::clamp(std::atoi(pct_s.c_str()), 0, 100);
         uint64_t ts = ts_s.empty() ? 0ull : static_cast<uint64_t>(std::strtoull(ts_s.c_str(), nullptr, 10));
 
         BookProgress bp;
         (void)progress_store_.load(full, bp);
         bp.book_path = full;
-        if (!ts_s.empty() && bp.updated_ts > ts && pct <= static_cast<int>(bp.progress_pct)) {
-            out_body = "{\"ok\":true,\"skipped\":true}";
+        if (!force && !ts_s.empty() && bp.updated_ts > ts && pct <= static_cast<int>(bp.progress_pct)) {
+            std::ostringstream ss;
+            ss << "{\"ok\":true,\"skipped\":true"
+               << ",\"progress_pct\":" << static_cast<int>(bp.progress_pct)
+               << ",\"chapter_idx\":" << bp.chapter_idx
+               << ",\"page_idx\":" << bp.page_idx
+               << ",\"reading_seconds\":" << bp.reading_seconds
+               << ",\"finished\":" << (bp.finished ? "true" : "false")
+               << ",\"updated_ts\":" << bp.updated_ts << "}";
+            out_body = ss.str();
             return true;
         }
         bp.progress_pct = static_cast<uint8_t>(pct);
         if (!ch_s.empty()) bp.chapter_idx = std::max(0, std::atoi(ch_s.c_str()));
         if (!pg_s.empty()) bp.page_idx = std::max(0, std::atoi(pg_s.c_str()));
-        if (pct >= 100) bp.finished = true;
-        bp.updated_ts = (ts > 0) ? ts : bp.updated_ts;
+        if (!rsec_s.empty()) {
+            uint32_t rsec = static_cast<uint32_t>(std::strtoul(rsec_s.c_str(), nullptr, 10));
+            bp.reading_seconds = std::max(bp.reading_seconds, rsec);
+        }
+        if (fin_s == "1" || fin_s == "true" || pct >= 100) bp.finished = true;
+        bp.updated_ts = (ts > 0) ? ts : rtc_epoch_sec();
         bool saved = progress_store_.save(full, bp);
         BookProgressStore::export_koreader_sdr(full, bp);
         incoming_fs_changed_.store(true, std::memory_order_release);
-        out_body = saved ? "{\"ok\":true}" : "{\"ok\":false}";
-        if (!saved) out_code = 500;
+        if (!saved) {
+            out_code = 500;
+            out_body = "{\"ok\":false}";
+        } else {
+            std::ostringstream ss;
+            ss << "{\"ok\":true"
+               << ",\"progress_pct\":" << static_cast<int>(bp.progress_pct)
+               << ",\"chapter_idx\":" << bp.chapter_idx
+               << ",\"page_idx\":" << bp.page_idx
+               << ",\"reading_seconds\":" << bp.reading_seconds
+               << ",\"finished\":" << (bp.finished ? "true" : "false")
+               << ",\"updated_ts\":" << bp.updated_ts << "}";
+            out_body = ss.str();
+        }
         return true;
     }
 

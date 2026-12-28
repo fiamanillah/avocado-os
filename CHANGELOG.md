@@ -17,6 +17,20 @@
 
 ---
 
+## [v0.8.39] — 2026-12-28
+- **Agent / Author**: Antigravity AI (Fast Wakeup, TouchLock Bezel Fix, Companion E-Book Reader & Cross-Sync)
+- **Summary**: Accelerated sleep wakeup, kept bottom capacitive bezel buttons working while Touch Lock is enabled, added an offline EPUB/TXT reader + bidirectional cross-sync in the companion app & firmware, and redesigned the Library top bar.
+- **Root Cause**:
+  1. `EspHal::set_touch_locked(true)` called `touch_input_set_hibernate(true)`, putting the FT6336U controller to sleep and disabling `BezelPrev`/`BezelHome`/`BezelNext` below the screen.
+  2. `EspHal::exit_sleep()` blocked the UI thread for `310 ms` inside `epd_board_adapter_tp_reset()`, waited an extra `30 ms` in `avocado_s31_standby_sleep_once()`, ran `SdEnsureAppLayout()` on every remount, and re-probed ~25 SD font paths on every wake.
+- **Changes**:
+  - Implemented `TouchLockSet`/`TouchLockIsOn` in `lv_adapter_epdiy_touch.cc` and switched `EspHal::set_touch_locked()` to gate only screen touch/swipes while leaving bottom capacitive bezel buttons active.
+  - Made FT6336U wake reset asynchronous (`touch_wake_task`) so EPD wakeup refresh starts immediately in parallel, removed the extra `30 ms` delay and remount `SdEnsureAppLayout()` re-check in `apply_overlay.py`, and cached resolved font paths in `AvocadoApp`.
+  - Extended firmware companion APIs (`/api/library` returning `chapter_idx`/`page_idx`, `/api/sync/progress` with `reading_seconds`/`finished`/`force`, new `POST /api/clippings/add`, and live open-book progress reload).
+  - Upgraded `companion/` (`AppDatabase` v2, `EpubReaderEngine.kt`, `ReaderScreen.kt`, `BookSyncRepository.kt`, `DeviceTransport.kt`, `LibraryScreen.kt`, `BookDetailScreen.kt`) with offline EPUB/TXT reading, highlights/notes, queued offline book/progress/clipping sync, and a compact Folio Library top bar with collapsible search.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `firmware/tools/apply_overlay.py`, `firmware/overlay/main/hal/esp_hal_display.cc`, `firmware/overlay/main/hal/esp_hal_system.cc`, `firmware/overlay/main/ui/common/drawing/adapter/epdiy/lv_adapter_epdiy_touch.cc`, `avocado/ui/avocado_app.h`, `avocado/ui/app/app_fonts_chrome.cc`, `avocado/engine/epub/book_progress.{h,cc}`, `avocado/ui/transfer/companion_api.cc`, `tests/epub/test_epub_book.cc`, `companion/*`.
+- **Verification**: `make -j$(nproc) test`, `make test-asan`, `./gradlew testDebugUnitTest assembleDebug assembleRelease`, `./firmware/tools/build_firmware.sh`, device flash & ADB APK install.
+
 ## [v0.8.38] — 2026-12-28
 - **Agent / Author**: Antigravity AI (Standby Wake Fix, Folio Companion UI Redesign & Unified Versioning)
 - **Summary**: Fixed the long-standby wake failure requiring a forced power-button restart, completed the Folio editorial UI redesign across all companion screens, and aligned Android APK versioning with `VERSION`.

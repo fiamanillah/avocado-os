@@ -181,13 +181,20 @@ void AvocadoApp::free_icon_fonts() {
 void AvocadoApp::reload_icon_fonts() {
     free_icon_fonts();
     if (is_usb_msc_active()) return;
-    auto load_icon = [&](uint32_t size) -> lv_font_t* {
+    if (resolved_icon_font_.empty()) {
         std::string p = hal_.sd_root() + "/metalio/e-ink/system/avocado_icons.ttf";
         if (!std::ifstream(p).good()) p = "assets/icons/avocado_icons.ttf";
         if (!std::ifstream(p).good()) p = "assets/icons/lucide.ttf";
-        if (!std::ifstream(p).good()) return nullptr;
-        lv_font_t* f = lv_freetype_font_create(p.c_str(), LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
+        if (std::ifstream(p).good()) resolved_icon_font_ = std::move(p);
+    }
+    if (resolved_icon_font_.empty()) return;
+    auto load_icon = [&](uint32_t size) -> lv_font_t* {
+        lv_font_t* f = lv_freetype_font_create(resolved_icon_font_.c_str(), LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
                                                size, LV_FREETYPE_FONT_STYLE_NORMAL);
+        if (!f) {
+            resolved_icon_font_.clear();
+            return nullptr;
+        }
         wrap_ft_glyph_bitmap(f);
         return f;
     };
@@ -281,26 +288,24 @@ void AvocadoApp::reload_ui_fonts() {
     std::vector<lv_font_t*> old_fallbacks = std::move(ui_fallback_fonts_);
     ui_fallback_fonts_.clear();
 
-    // Prefer UnifiedReader-AllInOne.ttf from SD card (single FreeType face covering Latin + Bangla + Arabic)
-    std::string primary_name = cfg_.ui_font;
-    std::string primary_path = resolve_font_file(primary_name);
-    if (primary_path.empty()) {
-        primary_name = "UnifiedReader-AllInOne.ttf";
-        primary_path = resolve_font_file(primary_name);
-    }
-    if (primary_path.empty()) {
-        primary_name = "NotoSans-Regular.ttf";
-        primary_path = resolve_font_file(primary_name);
-    }
-    if (primary_path.empty()) {
-        auto avail = paths_.list_fonts();
-        if (!avail.empty()) {
-            primary_name = avail[0].name;
-            primary_path = avail[0].full_path;
+    // Prefer UnifiedReader-AllInOne.ttf from SD card (cached path avoids ~25 FatFS opens on every sleep wake)
+    if (resolved_ui_primary_cfg_ != cfg_.ui_font || resolved_ui_primary_path_.empty()) {
+        resolved_ui_primary_cfg_ = cfg_.ui_font;
+        std::string p = resolve_font_file(cfg_.ui_font);
+        if (p.empty()) p = resolve_font_file("UnifiedReader-AllInOne.ttf");
+        if (p.empty()) p = resolve_font_file("NotoSans-Regular.ttf");
+        if (p.empty()) {
+            auto avail = paths_.list_fonts();
+            if (!avail.empty()) p = avail[0].full_path;
         }
+        resolved_ui_primary_path_ = std::move(p);
     }
-    std::string bold_path = resolve_font_file("NotoSerif-Bold.ttf");
-    if (bold_path.empty()) bold_path = primary_path;
+    if (resolved_ui_bold_path_.empty()) {
+        resolved_ui_bold_path_ = resolve_font_file("NotoSerif-Bold.ttf");
+        if (resolved_ui_bold_path_.empty()) resolved_ui_bold_path_ = resolved_ui_primary_path_;
+    }
+    const std::string& primary_path = resolved_ui_primary_path_;
+    const std::string& bold_path = resolved_ui_bold_path_;
 
     font_ui_xs_ = load_ttf_path(primary_path, 16);
     font_ui_sm_ = load_ttf_path(primary_path, 20);
@@ -317,12 +322,15 @@ void AvocadoApp::reload_ui_fonts() {
         if (letter >= 0x20 && dsc->gid.index == 0 && font->fallback != nullptr) return false;
         return true;
     };
-    resolved_bn_font_ = resolve_font_file("NotoSansBengali-Regular.ttf");
-    resolved_serif_bn_font_ = resolve_font_file("NotoSerifBengali-Regular.ttf");
-    resolved_ar_font_ = resolve_font_file("NotoNaskhArabic-Regular.ttf");
-    resolved_unified_font_ = resolve_font_file("UnifiedReader-AllInOne.ttf");
-    resolved_noto_sans_font_ = resolve_font_file("NotoSans-Regular.ttf");
-    resolved_noto_serif_font_ = resolve_font_file("NotoSerif-Regular.ttf");
+    if (!script_fonts_probed_) {
+        script_fonts_probed_ = true;
+        resolved_bn_font_ = resolve_font_file("NotoSansBengali-Regular.ttf");
+        resolved_serif_bn_font_ = resolve_font_file("NotoSerifBengali-Regular.ttf");
+        resolved_ar_font_ = resolve_font_file("NotoNaskhArabic-Regular.ttf");
+        resolved_unified_font_ = resolve_font_file("UnifiedReader-AllInOne.ttf");
+        resolved_noto_sans_font_ = resolve_font_file("NotoSans-Regular.ttf");
+        resolved_noto_serif_font_ = resolve_font_file("NotoSerif-Regular.ttf");
+    }
 
     auto attach_script_fallbacks = [&](lv_font_t* base, uint32_t sz, bool is_bold) {
         if (!base) return;
@@ -360,7 +368,7 @@ void AvocadoApp::reload_ui_fonts() {
     // Detach any live widgets from old font pointers before freeing them (zero UAF)
     detach_all_ui_for_font_swap();
     if (clock_label_) lv_obj_set_style_text_font(clock_label_, f_sm(), 0);
-    refresh_status_bar();
+    if (screen_ != ScreenId::Sleep) refresh_status_bar();
 
     auto del = [](lv_font_t* f) {
         if (f) lv_freetype_font_delete(f);

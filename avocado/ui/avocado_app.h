@@ -699,7 +699,12 @@ private:
     // Reader-only orientation (0=Portrait, 1=LandscapeLeft, 2=LandscapeRight)
     int reader_orient_ = 0;
 
-    // Cached resolved font paths (avoids repeated SD ifstream probes on Dict/Footnote/Reader open)
+    // Cached resolved font paths (avoids repeated SD ifstream probes on Dict/Footnote/Reader open & sleep wake)
+    std::string resolved_icon_font_;
+    std::string resolved_ui_primary_cfg_;
+    std::string resolved_ui_primary_path_;
+    std::string resolved_ui_bold_path_;
+    bool script_fonts_probed_ = false;
     std::string resolved_bn_font_;
     std::string resolved_serif_bn_font_;
     std::string resolved_ar_font_;

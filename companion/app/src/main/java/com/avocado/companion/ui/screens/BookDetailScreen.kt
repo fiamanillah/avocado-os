@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -63,6 +64,8 @@ fun BookDetailScreen(
     categories: List<CategoryEntity>,
     allBooks: List<BookEntity>,
     allClippings: List<ClippingEntity>,
+    isConnected: Boolean,
+    onRead: () -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -219,9 +222,28 @@ fun BookDetailScreen(
                 }
             }
 
-            // Quick category picker & action buttons
+            // Primary Read CTA + Category picker & action buttons
             item {
+                val hasLocal = book.localFilePath.isNotBlank() && java.io.File(book.localFilePath).exists()
+                val readLabel = when {
+                    hasLocal && book.progressPct > 0 -> "Continue Reading (${book.progressPct}%)"
+                    hasLocal -> "Read Offline in App"
+                    isConnected -> "Download & Read in App"
+                    else -> "Read in App (Cache via Sync)"
+                }
                 FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    FolioButton(
+                        text = readLabel,
+                        icon = Icons.AutoMirrored.Outlined.MenuBook,
+                        style = ButtonStyle.Primary,
+                        onClick = onRead,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                        if (hasLocal) Tag("Cached Offline", color = Folio.Leaf, bg = Folio.LeafWash)
+                        if (book.pendingUploadToDevice) Tag("Queued for Reader", color = Folio.Clay, bg = Folio.ClayWash)
+                        if (book.pendingProgressSync) Tag("Progress Pending Sync", color = Folio.Leaf, bg = Folio.LeafWash)
+                    }
                     CategoryPicker(
                         selected = book.category.ifBlank { "Uncategorized" },
                         options = availableCategories,

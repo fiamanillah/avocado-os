@@ -139,7 +139,24 @@ interface DeviceTransport {
     suspend fun saveSettings(pairs: Map<String, String>): Boolean
     suspend fun precacheAll(): Boolean
     suspend fun fetchBookKoSyncHashes(relPath: String): Pair<String, String>? = null
-    suspend fun pushBookProgress(bookRelPath: String, pct: Int, ch: Int, pg: Int, ts: Long): Boolean = false
+    suspend fun pushBookProgress(
+        bookRelPath: String,
+        pct: Int,
+        ch: Int,
+        pg: Int,
+        ts: Long,
+        readingSeconds: Long = 0L,
+        finished: Boolean = false,
+        force: Boolean = false
+    ): Boolean = false
+    suspend fun addClipping(
+        bookRelPath: String,
+        chapterIdx: Int,
+        pageIdx: Int,
+        text: String,
+        note: String = "",
+        createdTs: Long = System.currentTimeMillis() / 1000L
+    ): Boolean = false
     suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? = null
     suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean = false
     suspend fun pushBookMetadataBatch(items: List<Pair<String, DeviceBookMeta>>): Boolean {
@@ -220,6 +237,8 @@ class WifiDeviceTransport(
                 seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
                 genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 progressPct = o["progress_pct"]?.jsonPrimitive?.intOrNull ?: 0,
+                chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
                 readingSeconds = o["reading_seconds"]?.jsonPrimitive?.longOrNull ?: 0L,
                 finished = o["finished"]?.jsonPrimitive?.booleanOrNull ?: false,
                 updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -404,10 +423,35 @@ class WifiDeviceTransport(
         pct: Int,
         ch: Int,
         pg: Int,
-        ts: Long
+        ts: Long,
+        readingSeconds: Long,
+        finished: Boolean,
+        force: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
-        val url = "${baseUrl()}/api/sync/progress?book=${enc(bookRelPath)}&pct=$pct&ch=$ch&pg=$pg&ts=$ts"
+        val finVal = if (finished || pct >= 100) 1 else 0
+        val fVal = if (force) 1 else 0
+        val url = "${baseUrl()}/api/sync/progress?book=${enc(bookRelPath)}&pct=$pct&ch=$ch&pg=$pg&ts=$ts&rsec=$readingSeconds&fin=$finVal&force=$fVal"
         postText(url, "") != null
+    }
+
+    override suspend fun addClipping(
+        bookRelPath: String,
+        chapterIdx: Int,
+        pageIdx: Int,
+        text: String,
+        note: String,
+        createdTs: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        fun flat(s: String) = s.replace('\r', ' ').replace('\n', ' ').trim()
+        val body = buildString {
+            append("book=").append(flat(bookRelPath)).append('\n')
+            append("ch=").append(chapterIdx.coerceAtLeast(0)).append('\n')
+            append("pg=").append(pageIdx.coerceAtLeast(0)).append('\n')
+            append("ts=").append(createdTs.coerceAtLeast(1L)).append('\n')
+            append("text=").append(flat(text)).append('\n')
+            if (note.isNotBlank()) append("note=").append(flat(note)).append('\n')
+        }
+        postText("${baseUrl()}/api/clippings/add", body) != null
     }
 
     override suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? =
@@ -688,6 +732,8 @@ class UsbOtgDeviceTransport(
                 seriesIndex = cr?.seriesIndex ?: 0f,
                 genresCsv = cr?.genres.orEmpty(),
                 progressPct = pos?.progressPct ?: 0,
+                chapterIdx = pos?.chapterIdx ?: 0,
+                pageIdx = pos?.pageIdx ?: 0,
                 readingSeconds = pos?.readingSeconds ?: 0L,
                 finished = pos?.finished ?: false,
                 updatedTs = pos?.updatedTs ?: (child.lastModified() / 1000L),
@@ -973,7 +1019,10 @@ class UsbOtgDeviceTransport(
         pct: Int,
         ch: Int,
         pg: Int,
-        ts: Long
+        ts: Long,
+        readingSeconds: Long,
+        finished: Boolean,
+        force: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
         val norm = bookRelPath.replace('\\', '/').trimStart('/')
@@ -994,8 +1043,38 @@ class UsbOtgDeviceTransport(
         setKey("progress", pct.coerceIn(0, 100).toString())
         setKey("chapter", ch.coerceAtLeast(0).toString())
         setKey("page", pg.coerceAtLeast(0).toString())
-        if (pct >= 100) setKey("finished", "1")
+        if (readingSeconds > 0L) setKey("seconds", readingSeconds.toString())
+        if (finished || pct >= 100) setKey("finished", "1")
         if (ts > 0) setKey("updated_ts", ts.toString())
+        writeText(booksDir, "$hash.pos", lines.filter { it.isNotBlank() }.joinToString("\n") + "\n")
+    }
+
+    override suspend fun addClipping(
+        bookRelPath: String,
+        chapterIdx: Int,
+        pageIdx: Int,
+        text: String,
+        note: String,
+        createdTs: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        val r = rootDoc() ?: return@withContext false
+        val norm = bookRelPath.replace('\\', '/').trimStart('/')
+        val fname = norm.substringAfterLast('/')
+        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(fname)
+        val booksDir = ensureDir(r, "metalio/e-ink/settings/books") ?: return@withContext false
+        val hash = if (booksDir.findFile("$relHash.pos") != null || booksDir.findFile("$baseHash.pos") == null) relHash else baseHash
+        val posDoc = booksDir.findFile("$hash.pos")
+        val lines = readText(posDoc)?.lines()?.toMutableList() ?: mutableListOf(
+            "path=/sdcard/books/$bookRelPath",
+            "title=${fname.substringBeforeLast('.')}"
+        )
+        val cleanText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
+        if (cleanText.isBlank()) return@withContext false
+        val dup = lines.any { it.startsWith("highlight") && it.endsWith("|$cleanText") }
+        if (!dup) {
+            lines.add("highlight_c=$chapterIdx|$pageIdx|0|-1|-1|$createdTs|$cleanText")
+        }
         writeText(booksDir, "$hash.pos", lines.filter { it.isNotBlank() }.joinToString("\n") + "\n")
     }
 

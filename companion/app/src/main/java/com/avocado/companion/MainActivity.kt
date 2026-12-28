@@ -38,6 +38,7 @@ import com.avocado.companion.ui.screens.BookDetailScreen
 import com.avocado.companion.ui.screens.ClippingsScreen
 import com.avocado.companion.ui.screens.DeviceScreen
 import com.avocado.companion.ui.screens.LibraryScreen
+import com.avocado.companion.ui.screens.ReaderScreen
 import com.avocado.companion.ui.screens.StatsScreen
 import com.avocado.companion.ui.theme.AvocadoTheme
 import com.avocado.companion.ui.theme.Folio
@@ -88,6 +89,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
 
     var currentTab by remember { mutableIntStateOf(0) }
     var selectedBookPath by remember { mutableStateOf<String?>(null) }
+    var readingBookPath by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(toastMsg) {
@@ -96,6 +98,32 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
             snackbarHostState.showSnackbar(msg)
             vm.clearToast()
         }
+    }
+
+    val readingBook = remember(books, readingBookPath) {
+        readingBookPath?.let { p -> books.find { it.relPath == p } }
+    }
+    if (readingBook != null) {
+        val bookClips = remember(clippings, readingBook) {
+            clippings.filter {
+                it.bookRelPath == readingBook.relPath ||
+                    (readingBook.title.isNotBlank() && it.bookTitle.equals(readingBook.title, ignoreCase = true))
+            }
+        }
+        Box(Modifier.fillMaxSize().background(Folio.Paper).statusBarsPadding()) {
+            ReaderScreen(
+                vm = vm,
+                book = readingBook,
+                bookClippings = bookClips,
+                isConnected = status.connected,
+                onBack = { readingBookPath = null }
+            )
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(Space.lg)
+            )
+        }
+        return
     }
 
     val openBook = remember(books, selectedBookPath) {
@@ -110,6 +138,8 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 categories = categories,
                 allBooks = books,
                 allClippings = clippings,
+                isConnected = status.connected,
+                onRead = { readingBookPath = openBook.relPath },
                 onBack = { selectedBookPath = null }
             )
             SnackbarHost(
@@ -142,6 +172,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                         hasMoreDeviceBooks = hasMoreDeviceBooks,
                         isLoadingMoreBooks = isLoadingMoreBooks,
                         onOpenBook = { selectedBookPath = it.relPath },
+                        onReadBook = { readingBookPath = it.relPath },
                         onOpenDeviceTab = { currentTab = 3 }
                     )
                     1 -> ClippingsScreen(vm = vm, clippings = clippings)

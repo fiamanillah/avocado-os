@@ -11,7 +11,9 @@ import com.avocado.companion.data.sync.parseWifiUrlAndToken
 import kotlinx.serialization.json.Json
 import com.avocado.companion.engine.EpubOptimizationOptions
 import com.avocado.companion.engine.EpubOptimizer
+import com.avocado.companion.engine.EpubReaderEngine
 import com.avocado.companion.engine.MediaImageDecoder
+import com.avocado.companion.engine.ReaderChapter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -175,5 +177,33 @@ class TsvAndOptimizerTest {
         assertEquals(16, hSub.length)
         assertTrue(hSub != hBase)
         assertEquals("2f4720c7471022b4", hSub)
+    }
+
+    @Test
+    fun parsePosIncludesChapterAndPage() {
+        val raw = "version=1\npath=/sdcard/books/Dune.epub\nchapter=4\npage=11\nprogress=65\nupdated_ts=1735400000\n"
+        val rec = TsvSyncCodec.parsePosFile(raw)
+        assertEquals(4, rec.chapterIdx)
+        assertEquals(11, rec.pageIdx)
+        assertEquals(65, rec.progressPct)
+    }
+
+    @Test
+    fun epubReaderEngineExtractsParagraphsAndComputesProgress() {
+        val html = "<html><body><h1>Chapter One</h1><p>First &ldquo;paragraph&rdquo; text.</p><p>Second &mdash; line.</p></body></html>"
+        val paras = EpubReaderEngine.extractParagraphsFromXhtml(html)
+        assertEquals(3, paras.size)
+        assertEquals("Chapter One", paras[0])
+        assertEquals("First “paragraph” text.", paras[1])
+        assertEquals("Second — line.", paras[2])
+
+        val chs = listOf(
+            ReaderChapter(0, "One", listOf("a", "b"), 100L),
+            ReaderChapter(1, "Two", listOf("c", "d"), 100L)
+        )
+        assertEquals(25, EpubReaderEngine.computeProgressPct(chs, 0, 0))
+        assertEquals(75, EpubReaderEngine.computeProgressPct(chs, 1, 0))
+        val mapped = EpubReaderEngine.mapProgressPctToChapterPara(chs, 75)
+        assertEquals(1, mapped.first)
     }
 }

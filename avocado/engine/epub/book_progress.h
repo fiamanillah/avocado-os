@@ -102,7 +102,8 @@ public:
     bool get_summary(const std::string& book_path, uint8_t& out_pct, uint64_t& out_ts,
                      uint16_t* out_bookmarks = nullptr, bool* out_started = nullptr,
                      bool* out_finished = nullptr, uint32_t* out_reading_seconds = nullptr,
-                     uint16_t* out_highlights = nullptr) const;
+                     uint16_t* out_highlights = nullptr,
+                     int* out_chapter = nullptr, int* out_page = nullptr) const;
     void cache_summary(const std::string& book_path, uint8_t pct, uint64_t ts) const;
     // Scan settings/books/ once into RAM so Library open/paging does zero FatFS fopen() for unread books.
     void preload_dir() const;
@@ -139,6 +140,8 @@ private:
         bool started = false;
         bool finished = false;
         bool exists = false;
+        int chapter_idx = 0;
+        int page_idx = 0;
     };
     std::string record_path(const std::string& book_path) const;
     std::string settings_dir_;

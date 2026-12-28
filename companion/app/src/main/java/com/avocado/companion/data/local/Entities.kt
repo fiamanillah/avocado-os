@@ -31,7 +31,12 @@ data class BookEntity(
     val pageCount: Int = 0,
     val coverUrl: String = "",
     val metadataFetchedAt: Long = 0L,
-    val syncedToServer: Boolean = false
+    val syncedToServer: Boolean = false,
+    val chapterIdx: Int = 0,
+    val pageIdx: Int = 0,
+    val localFilePath: String = "",
+    val pendingProgressSync: Boolean = false,
+    val pendingUploadToDevice: Boolean = false
 )
 
 @Entity(tableName = "categories")
@@ -53,7 +58,8 @@ data class ClippingEntity(
     val note: String = "",
     val createdTs: Long = 0L,
     val updatedTs: Long = 0L,
-    val source: String = "device" // "device" | "kobo_koreader" | "local"
+    val source: String = "device", // "device" | "kobo_koreader" | "local"
+    val pendingSync: Boolean = false
 )
 
 @Entity(tableName = "daily_stats")

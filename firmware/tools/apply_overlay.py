@@ -1335,11 +1335,40 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         )
         if "touch_input_set_hibernate" not in txt:
             hib_fn = (
-                "\nvoid touch_input_set_hibernate(bool hibernate) {\n"
-                "    if (!s_ok || s_hibernated == hibernate) {\n"
+                "\nstatic uint32_t s_hibernate_gen = 0;\n"
+                "static void touch_wake_task(void* arg) {\n"
+                "    const uint32_t gen = (uint32_t)(uintptr_t)arg;\n"
+                "    epd_board_adapter_tp_reset();\n"
+                "    bool still_want = false;\n"
+                "    portENTER_CRITICAL(&s_mux);\n"
+                "    still_want = (!s_hibernated && s_hibernate_gen == gen);\n"
+                "    portEXIT_CRITICAL(&s_mux);\n"
+                "    if (still_want) {\n"
+                "        ft_write(FT_REG_INT_MODE, 0x00);\n"
+                "        touch_input_discard_pending();\n"
+                "    }\n"
+                "    touch_input_set_feed_paused(false);\n"
+                "    if (still_want && s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
+                "        xSemaphoreGive(s_irq_sem);\n"
+                "    }\n"
+                "    vTaskDelete(NULL);\n"
+                "}\n\n"
+                "void touch_input_set_hibernate(bool hibernate) {\n"
+                "    if (!s_ok) {\n"
                 "        return;\n"
                 "    }\n"
-                "    s_hibernated = hibernate;\n"
+                "    uint32_t gen = 0;\n"
+                "    bool changed = false;\n"
+                "    portENTER_CRITICAL(&s_mux);\n"
+                "    if (s_hibernated != hibernate) {\n"
+                "        s_hibernated = hibernate;\n"
+                "        gen = ++s_hibernate_gen;\n"
+                "        changed = true;\n"
+                "    }\n"
+                "    portEXIT_CRITICAL(&s_mux);\n"
+                "    if (!changed) {\n"
+                "        return;\n"
+                "    }\n"
                 "    if (hibernate) {\n"
                 "        touch_input_set_feed_paused(true);\n"
                 "        const esp_err_t err = ft_write(FT_REG_PMODE, 0x03);\n"
@@ -1347,12 +1376,15 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "            ESP_LOGW(TAG, \"FT6336U hibernate failed: %s\", esp_err_to_name(err));\n"
                 "        }\n"
                 "    } else {\n"
-                "        epd_board_adapter_tp_reset();\n"
-                "        ft_write(FT_REG_INT_MODE, 0x00);\n"
-                "        touch_input_discard_pending();\n"
-                "        touch_input_set_feed_paused(false);\n"
-                "        if (s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
-                "            xSemaphoreGive(s_irq_sem);\n"
+                "        // Reset FT6336U (~310 ms) asynchronously so EPD wakeup refresh starts immediately in parallel.\n"
+                "        if (FirmwareCreateTask(touch_wake_task, \"tp_wake\", 3072, (void*)(uintptr_t)gen, 3, NULL, tskNO_AFFINITY, 0) != pdPASS) {\n"
+                "            epd_board_adapter_tp_reset();\n"
+                "            ft_write(FT_REG_INT_MODE, 0x00);\n"
+                "            touch_input_discard_pending();\n"
+                "            touch_input_set_feed_paused(false);\n"
+                "            if (s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
+                "                xSemaphoreGive(s_irq_sem);\n"
+                "            }\n"
                 "        }\n"
                 "    }\n"
                 "}\n"
@@ -1741,7 +1773,11 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     if sd_mgr.exists():
         txt = sd_mgr.read_text(encoding="utf-8")
         if ".max_files = 12," in txt:
-            sd_mgr.write_text(txt.replace(".max_files = 12,", ".max_files = 48,", 1), encoding="utf-8")
+            txt = txt.replace(".max_files = 12,", ".max_files = 48,", 1)
+        old_layout = "    } else if (!SdEnsureAppLayout()) {\n        ESP_LOGW(TAG, \"app layout incomplete\");\n    }"
+        if old_layout in txt:
+            txt = txt.replace(old_layout, "    }", 1)
+        sd_mgr.write_text(txt, encoding="utf-8")
     usb_vd = stage_dir / "main" / "boards" / "common" / "storage" / "usb_virtual_disk.cc"
     if usb_vd.exists():
         txt = usb_vd.read_text(encoding="utf-8")
@@ -2147,7 +2183,6 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "    }\n"
                 "    // Drain any key-click emitted by waking button press so SleepWake doesn't immediately re-lock.\n"
                 "    if (key_woke && !rtc_fired) {\n"
-                "        vTaskDelay(pdMS_TO_TICKS(30));\n"
                 "        (void)InputTakePowerClick();\n"
                 "        InputEvent ev{};\n"
                 "        while (InputTakeEvent(&ev)) {}\n"

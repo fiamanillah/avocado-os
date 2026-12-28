@@ -240,14 +240,17 @@ bool BookProgressStore::load(const std::string& book_path, BookProgress& out) co
                            ok ? static_cast<uint16_t>(out.highlights.size()) : static_cast<uint16_t>(0),
                            started,
                            ok && out.finished,
-                           ok};
+                           ok,
+                           ok ? out.chapter_idx : 0,
+                           ok ? out.page_idx : 0};
     return ok;
 }
 
 bool BookProgressStore::get_summary(const std::string& book_path, uint8_t& out_pct, uint64_t& out_ts,
                                     uint16_t* out_bookmarks, bool* out_started,
                                     bool* out_finished, uint32_t* out_reading_seconds,
-                                    uint16_t* out_highlights) const {
+                                    uint16_t* out_highlights,
+                                    int* out_chapter, int* out_page) const {
     const std::string key = hash_book_filename(book_path);
     auto it = summary_cache_.find(key);
     if (it != summary_cache_.end()) {
@@ -259,6 +262,8 @@ bool BookProgressStore::get_summary(const std::string& book_path, uint8_t& out_p
             if (out_finished) *out_finished = it->second.finished;
             if (out_reading_seconds) *out_reading_seconds = it->second.reading_seconds;
             if (out_highlights) *out_highlights = it->second.highlight_count;
+            if (out_chapter) *out_chapter = it->second.chapter_idx;
+            if (out_page) *out_page = it->second.page_idx;
         }
         return it->second.exists;
     }
@@ -272,6 +277,8 @@ bool BookProgressStore::get_summary(const std::string& book_path, uint8_t& out_p
     if (out_finished) *out_finished = bp.finished;
     if (out_reading_seconds) *out_reading_seconds = bp.reading_seconds;
     if (out_highlights) *out_highlights = static_cast<uint16_t>(bp.highlights.size());
+    if (out_chapter) *out_chapter = bp.chapter_idx;
+    if (out_page) *out_page = bp.page_idx;
     return true;
 }
 
@@ -283,7 +290,9 @@ void BookProgressStore::cache_summary(const std::string& book_path, uint8_t pct,
     uint32_t rsec = (it != summary_cache_.end()) ? it->second.reading_seconds : 0;
     uint16_t hcnt = (it != summary_cache_.end()) ? it->second.highlight_count : 0;
     bool fin = (it != summary_cache_.end()) ? it->second.finished : (pct >= 100);
-    summary_cache_[key] = {pct, ts, bm, rsec, hcnt, pct > 0 || fin, fin, true};
+    int ch = (it != summary_cache_.end()) ? it->second.chapter_idx : 0;
+    int pg = (it != summary_cache_.end()) ? it->second.page_idx : 0;
+    summary_cache_[key] = {pct, ts, bm, rsec, hcnt, pct > 0 || fin, fin, true, ch, pg};
 }
 
 void BookProgressStore::preload_dir() const {
@@ -309,7 +318,7 @@ void BookProgressStore::preload_dir() const {
         summary_cache_[it->path().stem().string()] = {
             bp.progress_pct, bp.updated_ts, static_cast<uint16_t>(bp.bookmarks.size()),
             bp.reading_seconds, static_cast<uint16_t>(bp.highlights.size()),
-            started, bp.finished, true};
+            started, bp.finished, true, bp.chapter_idx, bp.page_idx};
     }
 }
 
@@ -402,7 +411,7 @@ bool BookProgressStore::save(const std::string& book_path, const BookProgress& p
         summary_cache_[hash_book_filename(book_path)] = {
             prog.progress_pct, ts, static_cast<uint16_t>(prog.bookmarks.size()),
             prog.reading_seconds, static_cast<uint16_t>(prog.highlights.size()),
-            started, prog.finished, true};
+            started, prog.finished, true, prog.chapter_idx, prog.page_idx};
     }
     return ok;
 }

@@ -423,9 +423,7 @@ bool EspHal::touch_active() const {
 void EspHal::set_touch_locked(bool locked) {
     if (touch_locked_ == locked) return;
     touch_locked_ = locked;
-    if (!in_sleep_standby_) {
-        touch_input_set_hibernate(locked);
-    }
+    ::TouchLockSet(locked);
 }
 
 bool EspHal::input_pending() const {

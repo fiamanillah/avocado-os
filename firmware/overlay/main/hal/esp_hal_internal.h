@@ -56,6 +56,7 @@
 #include "ui/common/drawing/display.h"
 #include "ui/common/drawing/display_orient.h"
 #include "ui/common/drawing/rendering/epd_reader_aa.h"
+#include "ui/common/runtime/input/touch_lock.h"
 #include "wifi_scan_lease.h"
 #include "wifi_station.h"
 

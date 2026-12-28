@@ -39,8 +39,10 @@ static void test_progress_store_and_subfolder_hashes() {
     uint8_t pct = 0;
     uint64_t ts = 0;
     bool started = false;
-    TEST_CHECK(ps2.get_summary("/sdcard/books/Meditations.epub", pct, ts, nullptr, &started));
-    TEST_CHECK(pct == 42 && started);
+    int ch_idx = -1;
+    int pg_idx = -1;
+    TEST_CHECK(ps2.get_summary("/sdcard/books/Meditations.epub", pct, ts, nullptr, &started, nullptr, nullptr, nullptr, &ch_idx, &pg_idx));
+    TEST_CHECK(pct == 42 && started && ch_idx == 3 && pg_idx == 7);
     TEST_CHECK(!ps2.get_summary("/sdcard/books/never_opened.epub", pct, ts, nullptr, &started));
     TEST_CHECK(store.remove_record("/sdcard/books/Meditations.epub"));
     ps2.invalidate_cache();

@@ -67,6 +67,7 @@ class BookSyncRepository(
         withContext(Dispatchers.IO) {
             runCatching {
                 val status = transport.pingResult().getOrThrow()
+                pushPendingChangesToDevice(transport)
                 val pageCount = syncLibraryPage(transport, offset = 0, limit = pageSize).getOrDefault(0)
 
                 transport.fetchClippingsResult().onSuccess { clips ->
@@ -80,29 +81,124 @@ class BookSyncRepository(
             }
         }
 
+    suspend fun pushPendingChangesToDevice(transport: DeviceTransport): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        var uploadedBooks = 0
+        var syncedProgress = 0
+        val pendingUploads = bookDao.getPendingUploads()
+        if (pendingUploads.isNotEmpty()) {
+            val existingRemote = transport.fetchLibrary(offset = 0, limit = 0)
+            val remotePaths = existingRemote.map { it.relPath }.toSet()
+            val remoteHashes = existingRemote.map { it.bookHash }.filter { it.isNotBlank() }.toSet()
+            for (b in pendingUploads) {
+                val alreadyThere = b.relPath in remotePaths || (b.bookHash.isNotBlank() && b.bookHash in remoteHashes)
+                if (alreadyThere) {
+                    bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
+                    continue
+                }
+                val f = b.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                if (f != null && f.exists()) {
+                    val subdir = b.relPath.substringBeforeLast('/', "").let { if (it == b.relPath) "" else it }
+                    val (ok, _) = transport.uploadFile("books", subdir, b.fileName, f)
+                    if (ok) {
+                        bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
+                        uploadedBooks++
+                    }
+                }
+            }
+            if (uploadedBooks > 0) {
+                transport.pushCategories(bookDao.getAll())
+                transport.precacheAll()
+            }
+        }
+        for (b in bookDao.getPendingProgress()) {
+            if (!b.onDevice && b.pendingUploadToDevice) continue
+            val ok = transport.pushBookProgress(
+                bookRelPath = b.relPath,
+                pct = b.progressPct,
+                ch = b.chapterIdx,
+                pg = b.pageIdx,
+                ts = b.updatedTs,
+                readingSeconds = b.readingSeconds,
+                finished = b.finished,
+                force = true
+            )
+            if (ok) {
+                bookDao.upsert(b.copy(pendingProgressSync = false))
+                syncedProgress++
+            }
+        }
+        val pendingClips = clippingDao.getPendingSync()
+        if (pendingClips.isNotEmpty()) {
+            val syncedIds = mutableListOf<Long>()
+            for (c in pendingClips) {
+                if (transport.addClipping(c.bookRelPath, c.chapterIdx, c.pageIdx, c.text, c.note, c.createdTs)) {
+                    syncedIds += c.id
+                }
+            }
+            if (syncedIds.isNotEmpty()) clippingDao.markSynced(syncedIds)
+        }
+        uploadedBooks to syncedProgress
+    }
+
+    suspend fun downloadBookToCache(
+        book: BookEntity,
+        booksCacheDir: File,
+        transport: DeviceTransport?
+    ): File? = withContext(Dispatchers.IO) {
+        val existing = book.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (existing != null && existing.exists() && existing.length() > 16L) return@withContext existing
+        val safeRel = book.relPath.replace('\\', '/').trimStart('/').replace("..", "_")
+        val target = File(booksCacheDir, safeRel)
+        if (target.exists() && target.length() > 16L) {
+            bookDao.updateLocalFilePath(book.relPath, target.absolutePath)
+            return@withContext target
+        }
+        val tr = transport ?: return@withContext null
+        val bytes = tr.downloadFsBytes("books", book.relPath) ?: return@withContext null
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeBytes(bytes)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) tmp.copyTo(target, overwrite = true).also { tmp.delete() }
+        bookDao.updateLocalFilePath(book.relPath, target.absolutePath)
+        target
+    }
+
+    private fun mergeDeviceAndLocalBook(old: BookEntity?, rb: BookEntity): BookEntity {
+        if (old == null) return rb
+        val keepLocalProgress = old.pendingProgressSync && old.updatedTs >= rb.updatedTs
+        val useRemote = !keepLocalProgress && (rb.updatedTs > old.updatedTs ||
+            (!old.pendingProgressSync && (rb.progressPct != old.progressPct || rb.chapterIdx != old.chapterIdx)))
+        return rb.copy(
+            description = old.description,
+            isbn = old.isbn,
+            publisher = old.publisher,
+            publishYear = old.publishYear,
+            pageCount = old.pageCount,
+            coverUrl = old.coverUrl,
+            localCoverPath = old.localCoverPath,
+            localFilePath = old.localFilePath,
+            metadataFetchedAt = old.metadataFetchedAt,
+            syncedToServer = old.syncedToServer,
+            progressPct = if (useRemote) rb.progressPct else old.progressPct,
+            chapterIdx = if (useRemote) rb.chapterIdx else old.chapterIdx,
+            pageIdx = if (useRemote) rb.pageIdx else old.pageIdx,
+            readingSeconds = maxOf(rb.readingSeconds, old.readingSeconds),
+            finished = rb.finished || old.finished,
+            updatedTs = maxOf(rb.updatedTs, old.updatedTs),
+            pendingProgressSync = keepLocalProgress,
+            pendingUploadToDevice = false,
+            genresCsv = rb.genresCsv.ifBlank { old.genresCsv },
+            category = if (old.category != "Uncategorized" && rb.category == "Uncategorized") old.category else rb.category
+        )
+    }
+
     suspend fun syncLibraryPagePaths(transport: DeviceTransport, offset: Int, limit: Int): Result<List<String>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val remoteBooks = transport.fetchLibrary(offset = offset, limit = limit)
                 val existing = bookDao.getAll().associateBy { it.relPath }
-                val merged = remoteBooks.map { rb ->
-                    val old = existing[rb.relPath]
-                    if (old == null) rb else rb.copy(
-                        description = old.description,
-                        isbn = old.isbn,
-                        publisher = old.publisher,
-                        publishYear = old.publishYear,
-                        pageCount = old.pageCount,
-                        coverUrl = old.coverUrl,
-                        localCoverPath = old.localCoverPath,
-                        metadataFetchedAt = old.metadataFetchedAt,
-                        syncedToServer = old.syncedToServer,
-                        progressPct = maxOf(rb.progressPct, if (old.updatedTs > rb.updatedTs) old.progressPct else rb.progressPct),
-                        updatedTs = maxOf(rb.updatedTs, old.updatedTs),
-                        genresCsv = rb.genresCsv.ifBlank { old.genresCsv },
-                        category = if (old.category != "Uncategorized" && rb.category == "Uncategorized") old.category else rb.category
-                    )
-                }
+                val merged = remoteBooks.map { rb -> mergeDeviceAndLocalBook(existing[rb.relPath], rb) }
                 if (merged.isNotEmpty()) {
                     bookDao.upsertAll(merged)
                     val cats = merged.map { it.category }.distinct().mapIndexed { i, nm ->
@@ -119,50 +215,22 @@ class BookSyncRepository(
     }
 
     suspend fun syncLibraryPage(transport: DeviceTransport, offset: Int, limit: Int): Result<Int> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val remoteBooks = transport.fetchLibrary(offset = offset, limit = limit)
-                val existing = bookDao.getAll().associateBy { it.relPath }
-                val merged = remoteBooks.map { rb ->
-                    val old = existing[rb.relPath]
-                    if (old == null) rb else rb.copy(
-                        description = old.description,
-                        isbn = old.isbn,
-                        publisher = old.publisher,
-                        publishYear = old.publishYear,
-                        pageCount = old.pageCount,
-                        coverUrl = old.coverUrl,
-                        localCoverPath = old.localCoverPath,
-                        metadataFetchedAt = old.metadataFetchedAt,
-                        syncedToServer = old.syncedToServer,
-                        progressPct = maxOf(rb.progressPct, if (old.updatedTs > rb.updatedTs) old.progressPct else rb.progressPct),
-                        updatedTs = maxOf(rb.updatedTs, old.updatedTs),
-                        genresCsv = rb.genresCsv.ifBlank { old.genresCsv },
-                        category = if (old.category != "Uncategorized" && rb.category == "Uncategorized") old.category else rb.category
-                    )
-                }
-                if (merged.isNotEmpty()) {
-                    bookDao.upsertAll(merged)
-                    val cats = merged.map { it.category }.distinct().mapIndexed { i, nm ->
-                        CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
-                    }
-                    categoryDao.upsertAll(cats)
-                }
-                remoteBooks.size
-            }
-        }
+        syncLibraryPagePaths(transport, offset, limit).map { it.size }
 
     private suspend fun mergeClippingsFromDevice(deviceClips: List<ClippingEntity>) {
-        // Deduplicate by (bookRelPath, chapterIdx, pageIdx, text) so local copies are never lost
+        // Deduplicate by (bookRelPath, chapterIdx, pageIdx, text) while keeping unsynced local highlights intact
         val byKey = linkedMapOf<String, ClippingEntity>()
         deviceClips.forEach { c ->
             val k = "${c.bookRelPath}|${c.chapterIdx}|${c.pageIdx}|${c.text.trim()}"
             byKey[k] = c
         }
         db.withTransaction {
-            clippingDao.deleteAll()
+            clippingDao.deleteAllSynced()
             if (byKey.isNotEmpty()) {
-                clippingDao.insertAll(byKey.values.toList())
+                val pendingTexts = clippingDao.getPendingSync()
+                    .map { "${it.bookRelPath}|${it.chapterIdx}|${it.text.trim()}" }.toSet()
+                val toInsert = byKey.values.filter { "${it.bookRelPath}|${it.chapterIdx}|${it.text.trim()}" !in pendingTexts }
+                if (toInsert.isNotEmpty()) clippingDao.insertAll(toInsert)
             }
         }
     }

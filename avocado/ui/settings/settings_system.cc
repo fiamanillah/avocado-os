@@ -669,7 +669,7 @@ void AvocadoApp::render_about_settings() {
                             size_t u = r.body.rfind("\"browser_download_url\"", p);
                             if (u != std::string::npos) json_extract_str(r.body.substr(u, 512), "browser_download_url", dl_url);
                         }
-                        if (ver == "0.8.38") {
+                        if (ver == a->hal_.get_ota_info().running_version) {
                             a->ota_github_status_ = "Already up to date (v" + ver + ").";
                         } else if (!tag.empty() && !dl_url.empty()) {
                             a->ota_github_tag_ = tag;

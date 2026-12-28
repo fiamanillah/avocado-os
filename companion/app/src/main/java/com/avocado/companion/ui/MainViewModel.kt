@@ -675,6 +675,78 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val booksCacheDir: File by lazy {
+        File(getApplication<Application>().filesDir, "books").apply { mkdirs() }
+    }
+
+    suspend fun ensureBookCachedLocally(book: BookEntity): File? {
+        val tr = if (_deviceStatus.value.connected) activeTransport() else null
+        return repo.downloadBookToCache(book, booksCacheDir, tr)
+    }
+
+    fun updateReaderProgress(
+        relPath: String,
+        pct: Int,
+        chapterIdx: Int,
+        pageIdx: Int,
+        addSeconds: Long,
+        pushToDevice: Boolean
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cur = db.bookDao().getByRelPath(relPath) ?: return@launch
+            val nowSec = System.currentTimeMillis() / 1000L
+            val nextPct = pct.coerceIn(0, 100)
+            val nextFin = cur.finished || nextPct >= 100
+            val totalSec = cur.readingSeconds + addSeconds.coerceAtLeast(0L)
+            var pending = true
+            if (pushToDevice && _deviceStatus.value.connected) {
+                val pushed = activeTransport().pushBookProgress(
+                    bookRelPath = relPath,
+                    pct = nextPct,
+                    ch = chapterIdx,
+                    pg = pageIdx,
+                    ts = nowSec,
+                    readingSeconds = totalSec,
+                    finished = nextFin,
+                    force = true
+                )
+                if (pushed) pending = false
+            }
+            db.bookDao().updateProgress(relPath, nextPct, chapterIdx, pageIdx, totalSec, nextFin, nowSec, pending)
+        }
+    }
+
+    fun addReaderHighlight(book: BookEntity, chapterIdx: Int, pageIdx: Int, text: String, note: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val cleanText = text.replace('\r', ' ').replace('\n', ' ').trim()
+            if (cleanText.isBlank()) return@launch
+            val tr = activeTransport()
+            val pushed = if (_deviceStatus.value.connected) {
+                tr.addClipping(book.relPath, chapterIdx, pageIdx, cleanText, note, nowSec)
+            } else false
+            db.clippingDao().insertAll(
+                listOf(
+                    ClippingEntity(
+                        bookRelPath = book.relPath,
+                        bookTitle = book.title,
+                        chapterIdx = chapterIdx,
+                        pageIdx = pageIdx,
+                        highlightIdx = book.highlightCount,
+                        text = cleanText,
+                        note = note,
+                        createdTs = nowSec,
+                        updatedTs = nowSec,
+                        source = "local",
+                        pendingSync = !pushed
+                    )
+                )
+            )
+            db.bookDao().upsert(book.copy(highlightCount = book.highlightCount + 1, updatedTs = nowSec))
+            _toastMessage.value = if (pushed) "Highlight saved & synced to e-reader" else "Highlight saved (will sync on connect)"
+        }
+    }
+
     fun sendBookWithOptimization(
         uri: Uri,
         category: String,
@@ -683,7 +755,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         grayscale: Boolean
     ) {
         viewModelScope.launch {
-            _busyMessage.value = if (optimizeEpub) "Optimizing EPUB locally for E-Ink..." else "Preparing book..."
+            _busyMessage.value = if (optimizeEpub) "Preparing & optimizing e-book..." else "Importing e-book..."
             val ctx = getApplication<Application>()
             val fileName = queryDisplayName(ctx, uri) ?: "book_${System.currentTimeMillis()}.epub"
             val tmpIn = File(ctx.cacheDir, "in_$fileName")
@@ -719,38 +791,57 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     genres = res.probedGenres
                 }
 
-                val partialMd5 = withContext(Dispatchers.IO) { TsvSyncCodec.koreaderPartialMd5(finalFile) }
                 val subdir = if (category == "Uncategorized" || category.isBlank()) "" else category.replace('/', '_')
                 val relPath = if (subdir.isBlank()) fileName else "$subdir/$fileName"
+                val localDest = File(booksCacheDir, relPath.replace("..", "_"))
+                withContext(Dispatchers.IO) {
+                    localDest.parentFile?.mkdirs()
+                    finalFile.copyTo(localDest, overwrite = true)
+                }
+
+                val partialMd5 = withContext(Dispatchers.IO) { TsvSyncCodec.koreaderPartialMd5(localDest) }
                 if (partialMd5.isNotBlank()) saveCachedKoHash(relPath, partialMd5)
 
-                _busyMessage.value = "Sending $fileName to e-reader..."
-                val tr = activeTransport()
-                val (ok, msg) = tr.uploadFile("books", subdir, fileName, finalFile)
-                if (ok) {
-                    val hash = TsvSyncCodec.fnv1a64FilenameHex(fileName)
-                    db.bookDao().upsert(
-                        BookEntity(
-                            relPath = relPath,
-                            fileName = fileName,
-                            title = title,
-                            author = author,
-                            category = category.ifBlank { "Uncategorized" },
-                            series = series,
-                            genresCsv = genres,
-                            sizeBytes = finalFile.length(),
-                            bookHash = hash,
-                            onDevice = true,
-                            updatedTs = System.currentTimeMillis() / 1000L
-                        )
-                    )
-                    if (category.isNotBlank()) {
-                        db.categoryDao().upsert(CategoryEntity(name = category))
+                var onDevice = false
+                var msg = "Saved locally (will auto-sync to e-reader when connected)"
+                if (_deviceStatus.value.connected) {
+                    _busyMessage.value = "Syncing $fileName to e-reader..."
+                    val tr = activeTransport()
+                    val (ok, upMsg) = tr.uploadFile("books", subdir, fileName, localDest)
+                    if (ok) {
+                        onDevice = true
+                        msg = "Sent & cached for reading: $upMsg"
+                    } else {
+                        msg = "Saved locally · upload queued ($upMsg)"
                     }
+                }
+                val hash = TsvSyncCodec.fnv1a64FilenameHex(fileName)
+                db.bookDao().upsert(
+                    BookEntity(
+                        relPath = relPath,
+                        fileName = fileName,
+                        title = title,
+                        author = author,
+                        category = category.ifBlank { "Uncategorized" },
+                        series = series,
+                        genresCsv = genres,
+                        sizeBytes = localDest.length(),
+                        bookHash = hash,
+                        onDevice = onDevice,
+                        localFilePath = localDest.absolutePath,
+                        pendingUploadToDevice = !onDevice,
+                        updatedTs = System.currentTimeMillis() / 1000L
+                    )
+                )
+                if (category.isNotBlank()) {
+                    db.categoryDao().upsert(CategoryEntity(name = category))
+                }
+                if (onDevice) {
+                    val tr = activeTransport()
                     tr.pushCategories(db.bookDao().getAll())
                     tr.precacheAll()
                 }
-                _toastMessage.value = if (ok) "Sent & optimized: $msg" else "Send failed: $msg"
+                _toastMessage.value = msg
             }.onFailure {
                 _toastMessage.value = "Error: ${it.message}"
             }

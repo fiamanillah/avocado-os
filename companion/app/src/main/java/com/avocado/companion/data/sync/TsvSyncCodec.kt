@@ -18,6 +18,8 @@ data class CategoryRow(
 data class ParsedPosRecord(
     val bookPath: String = "",
     val bookTitle: String = "",
+    val chapterIdx: Int = 0,
+    val pageIdx: Int = 0,
     val progressPct: Int = 0,
     val finished: Boolean = false,
     val readingSeconds: Long = 0L,
@@ -87,6 +89,8 @@ object TsvSyncCodec {
     fun parsePosFile(text: String): ParsedPosRecord {
         var path = ""
         var title = ""
+        var chapter = 0
+        var page = 0
         var pct = 0
         var fin = false
         var secs = 0L
@@ -102,6 +106,8 @@ object TsvSyncCodec {
             when (k) {
                 "path" -> path = v
                 "title" -> title = v
+                "chapter" -> chapter = v.toIntOrNull() ?: 0
+                "page" -> page = v.toIntOrNull() ?: 0
                 "progress" -> pct = v.toIntOrNull() ?: 0
                 "finished" -> fin = (v.toIntOrNull() ?: 0) != 0
                 "seconds" -> secs = v.toLongOrNull() ?: 0L
@@ -140,7 +146,7 @@ object TsvSyncCodec {
                 }
             }
         }
-        return ParsedPosRecord(path, title, pct, fin || pct >= 100, secs, ts, bmk, hls)
+        return ParsedPosRecord(path, title, chapter, page, pct, fin || pct >= 100, secs, ts, bmk, hls)
     }
 
     fun formatMyClippingsTxt(clippings: List<ClippingEntity>): String = buildString {

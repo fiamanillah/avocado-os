@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.outlined.Add
@@ -36,6 +37,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -71,7 +74,6 @@ import com.avocado.companion.ui.components.FolioCard
 import com.avocado.companion.ui.components.FolioDialog
 import com.avocado.companion.ui.components.IconAction
 import com.avocado.companion.ui.components.ProgressLine
-import com.avocado.companion.ui.components.ScreenHeader
 import com.avocado.companion.ui.components.SearchField
 import com.avocado.companion.ui.components.SmartDeleteCategoryDialog
 import com.avocado.companion.ui.components.Space
@@ -99,13 +101,16 @@ fun LibraryScreen(
     hasMoreDeviceBooks: Boolean,
     isLoadingMoreBooks: Boolean,
     onOpenBook: (BookEntity) -> Unit,
+    onReadBook: (BookEntity) -> Unit,
     onOpenDeviceTab: () -> Unit
 ) {
     var search by remember { mutableStateOf("") }
+    var searchExpanded by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf("All") }
     var gridView by remember { mutableStateOf(true) }
     var sort by remember { mutableStateOf(LibrarySort.RECENT) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showActionsMenu by remember { mutableStateOf(false) }
 
     var showCategoriesDialog by remember { mutableStateOf(false) }
     var deleteCatTarget by remember { mutableStateOf<String?>(null) }
@@ -250,10 +255,10 @@ fun LibraryScreen(
     val pUri = pendingBookUri
     if (pUri != null) {
         FolioDialog(
-            title = "Send Book to E-Reader",
-            eyebrow = "Optimize & Upload",
+            title = if (status.connected) "Add & Sync Book" else "Import Book Offline",
+            eyebrow = if (status.connected) "Optimize & Upload" else "Queued for Reader Sync",
             onDismiss = { pendingBookUri = null },
-            confirmLabel = "Send Book",
+            confirmLabel = if (status.connected) "Send & Save" else "Import Offline",
             onConfirm = {
                 pendingBookUri = null
                 vm.sendBookWithOptimization(
@@ -294,97 +299,156 @@ fun LibraryScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        ScreenHeader(
-            title = "Library",
-            eyebrow = if (lastSyncTs > 0) "${books.size} Volumes" else "Offline Snapshot",
-            trailing = {
-                StatusPill(
-                    connected = status.connected,
-                    label = if (status.connected) "Live" else "Offline",
-                    onClick = onOpenDeviceTab
+        // Redesigned streamlined Folio Library top bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = Space.gutter, end = Space.gutter - Space.xs, top = Space.md, bottom = Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.sm)
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Library",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = Folio.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(Space.sm),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Eyebrow(
+                        text = if (lastSyncTs > 0) "${books.size} Volumes" else "${books.size} Local",
+                        color = Folio.Leaf
+                    )
+                    StatusPill(
+                        connected = status.connected,
+                        label = if (status.connected) "Live" else "Offline",
+                        onClick = onOpenDeviceTab
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconAction(
-                    icon = Icons.Outlined.CreateNewFolder,
-                    contentDescription = "Manage Categories",
-                    onClick = { showCategoriesDialog = true }
+                    icon = if (searchExpanded) Icons.Outlined.Close else Icons.Outlined.Search,
+                    contentDescription = "Search library",
+                    onClick = {
+                        if (searchExpanded) {
+                            search = ""
+                            searchExpanded = false
+                        } else {
+                            searchExpanded = true
+                        }
+                    }
                 )
+                Box {
+                    IconAction(
+                        icon = Icons.Outlined.MoreVert,
+                        contentDescription = "Library actions",
+                        onClick = { showActionsMenu = true }
+                    )
+                    DropdownMenu(expanded = showActionsMenu, onDismissRequest = { showActionsMenu = false }, containerColor = Folio.PaperRaised) {
+                        DropdownMenuItem(
+                            text = { Text("Cross-Sync Reader") },
+                            leadingIcon = { Icon(Icons.Outlined.Sync, null, Modifier.size(18.dp)) },
+                            onClick = { showActionsMenu = false; vm.crossSyncAll() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Manage Categories") },
+                            leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null, Modifier.size(18.dp)) },
+                            onClick = { showActionsMenu = false; showCategoriesDialog = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Enrich All Metadata") },
+                            leadingIcon = { Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(18.dp)) },
+                            onClick = { showActionsMenu = false; vm.fetchAllBooksMetadata(onlyMissing = false) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (gridView) "Switch to List View" else "Switch to Grid View") },
+                            leadingIcon = {
+                                Icon(if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView, null, Modifier.size(18.dp))
+                            },
+                            onClick = { showActionsMenu = false; gridView = !gridView }
+                        )
+                    }
+                }
                 IconAction(
                     icon = Icons.Outlined.Add,
-                    contentDescription = "Send Book",
+                    contentDescription = "Add or send book",
                     filled = true,
                     onClick = { bookPicker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) }
                 )
             }
-        )
+        }
 
-        Column(
-            modifier = Modifier.padding(horizontal = Space.gutter),
-            verticalArrangement = Arrangement.spacedBy(Space.sm)
-        ) {
+        if (searchExpanded || search.isNotBlank()) {
             SearchField(
                 value = search,
                 onValueChange = { search = it },
-                placeholder = "Search title, author, series…"
+                placeholder = "Search title, author, series…",
+                modifier = Modifier.padding(horizontal = Space.gutter, vertical = Space.xs)
             )
+        }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
-                    Box {
-                        Surface(
-                            onClick = { showSortMenu = true },
-                            shape = RoundedCornerShape(50),
-                            color = Folio.PaperSunken
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.gutter, vertical = Space.xs),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    Surface(
+                        onClick = { showSortMenu = true },
+                        shape = RoundedCornerShape(50),
+                        color = Folio.PaperSunken
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(15.dp), tint = Folio.InkSoft)
-                                Text(sort.label, style = MaterialTheme.typography.labelMedium, color = Folio.Ink)
-                            }
-                        }
-                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }, containerColor = Folio.PaperRaised) {
-                            LibrarySort.entries.forEach { s ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            s.label,
-                                            fontWeight = if (s == sort) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (s == sort) Folio.Leaf else Folio.Ink
-                                        )
-                                    },
-                                    onClick = { sort = s; showSortMenu = false }
-                                )
-                            }
+                            Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(15.dp), tint = Folio.InkSoft)
+                            Text(sort.label, style = MaterialTheme.typography.labelMedium, color = Folio.Ink)
                         }
                     }
-                    if (metadataProgress != null) {
-                        Tag("${metadataProgress.first}/${metadataProgress.second} enriched", color = Folio.Leaf, bg = Folio.LeafWash)
+                    DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }, containerColor = Folio.PaperRaised) {
+                        LibrarySort.entries.forEach { s ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.label,
+                                        fontWeight = if (s == sort) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (s == sort) Folio.Leaf else Folio.Ink
+                                    )
+                                },
+                                onClick = { sort = s; showSortMenu = false }
+                            )
+                        }
                     }
                 }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    IconAction(
-                        icon = Icons.Outlined.AutoAwesome,
-                        contentDescription = "Enrich all metadata",
-                        onClick = { vm.fetchAllBooksMetadata(onlyMissing = false) }
-                    )
-                    IconAction(
-                        icon = if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
-                        contentDescription = if (gridView) "List view" else "Grid view",
-                        onClick = { gridView = !gridView }
-                    )
-                    IconAction(
-                        icon = Icons.Outlined.Sync,
-                        contentDescription = "Sync library",
-                        onClick = { vm.crossSyncAll() }
-                    )
+                if (metadataProgress != null) {
+                    Tag("${metadataProgress.first}/${metadataProgress.second} enriched", color = Folio.Leaf, bg = Folio.LeafWash)
                 }
+                val pendingUploads = books.count { it.pendingUploadToDevice || it.pendingProgressSync }
+                if (pendingUploads > 0) {
+                    Tag("$pendingUploads queued", color = Folio.Clay, bg = Folio.ClayWash)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconAction(
+                    icon = if (gridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
+                    contentDescription = if (gridView) "List view" else "Grid view",
+                    onClick = { gridView = !gridView }
+                )
+                IconAction(
+                    icon = Icons.Outlined.Sync,
+                    contentDescription = "Cross-sync library",
+                    onClick = { vm.crossSyncAll() }
+                )
             }
         }
 
@@ -393,7 +457,7 @@ fun LibraryScreen(
             selected = selectedCategory,
             counts = categoryCounts,
             onSelect = { selectedCategory = it },
-            modifier = Modifier.padding(top = Space.sm)
+            modifier = Modifier.padding(top = Space.xs)
         )
 
         if (selectedPaths.isNotEmpty()) {
@@ -501,6 +565,7 @@ fun LibraryScreen(
                         onLongClick = {
                             selectedPaths = if (isSelected) selectedPaths - book.relPath else selectedPaths + book.relPath
                         },
+                        onRead = { onReadBook(book) },
                         onQuickCategory = { quickAssignBook = book }
                     )
                 }
@@ -582,6 +647,7 @@ private fun BookListItem(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onRead: () -> Unit,
     onQuickCategory: () -> Unit
 ) {
     FolioCard(
@@ -626,6 +692,7 @@ private fun BookListItem(
                     Eyebrow("${book.progressPct}%", color = Folio.Leaf)
                 }
             }
+            IconAction(Icons.AutoMirrored.Outlined.MenuBook, "Read book", tint = Folio.Leaf, onClick = onRead)
             IconAction(Icons.Outlined.DriveFileMove, "Assign category", onQuickCategory)
         }
     }

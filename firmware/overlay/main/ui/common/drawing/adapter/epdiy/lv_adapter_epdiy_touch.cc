@@ -58,6 +58,7 @@ esp_timer_handle_t s_bezel_dbl_timer = nullptr;
 int s_bezel_dbl_pending = -1;
 std::atomic<bool> s_finger_down{false};
 std::atomic<bool> s_touch_cancelled{false};
+std::atomic<bool> s_touch_locked{false};
 
 void OnBezelDoubleTimeout(void* /*arg*/) {
     int pending = -1;
@@ -142,9 +143,9 @@ uint32_t OnTouchSample(touch_input_sample_state_t state, int raw_x, int raw_y, i
         return 0;
     }
 
-    PowerPolicy::GetInstance().NotifyUserActivity();
     const int bk = HitBezelKey(raw_x, raw_y);
     if (s_bezel_held < 0 && !s_finger_down.load(std::memory_order_relaxed) && bk >= 0) {
+        PowerPolicy::GetInstance().NotifyUserActivity();
         int pending = -1;
         {
             std::lock_guard<std::mutex> lk(s_bezel_dbl_mu);
@@ -176,6 +177,7 @@ uint32_t OnTouchSample(touch_input_sample_state_t state, int raw_x, int raw_y, i
         return 0;
     }
     if (s_bezel_held >= 0) {
+        PowerPolicy::GetInstance().NotifyUserActivity();
         touch_input_set_ui_suppress(true);
         const int64_t held_ms = (esp_timer_get_time() - s_bezel_down_us) / 1000LL;
         if (!s_bezel_down_fired && !s_bezel_long_fired && held_ms >= 450) {
@@ -189,6 +191,14 @@ uint32_t OnTouchSample(touch_input_sample_state_t state, int raw_x, int raw_y, i
         return 0;
     }
 
+    if (s_touch_locked.load(std::memory_order_acquire)) {
+        // Keep FT6336U active for the 3 bottom capacitive bezel keys while ignoring display touches/swipes.
+        touch_input_set_ui_suppress(true);
+        s_finger_down.store(false, std::memory_order_relaxed);
+        return 0;
+    }
+
+    PowerPolicy::GetInstance().NotifyUserActivity();
     touch_input_set_ui_suppress(false);
     s_finger_down.store(true, std::memory_order_relaxed);
     LvAdapterEpdiy_WakeTick();
@@ -198,8 +208,13 @@ uint32_t OnTouchSample(touch_input_sample_state_t state, int raw_x, int raw_y, i
 }  // namespace
 
 // Minimal compatibility shims expected by retained upstream runtime/haptics
-void TouchLockSet(bool /*locked*/) {}
-bool TouchLockIsOn() { return false; }
+void TouchLockSet(bool locked) {
+    if (s_touch_locked.exchange(locked, std::memory_order_acq_rel) != locked && locked) {
+        s_finger_down.store(false, std::memory_order_relaxed);
+        s_touch_cancelled.store(true, std::memory_order_release);
+    }
+}
+bool TouchLockIsOn() { return s_touch_locked.load(std::memory_order_acquire); }
 bool TouchUiFingerIsDown() { return s_finger_down.load(std::memory_order_relaxed); }
 bool TouchUiHasPendingEdges() { return touch_input_has_pending_edges(); }
 
@@ -226,7 +241,7 @@ void LvAdapterEpdiy_TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
 
     touch_input_point_t p = {};
     const bool pressed = touch_input_read(&p);
-    if (StandbyPresentation::IsActive()) {
+    if (StandbyPresentation::IsActive() || s_touch_locked.load(std::memory_order_acquire)) {
         top_tracking = false;
         top_consumed = false;
         data->state = LV_INDEV_STATE_RELEASED;

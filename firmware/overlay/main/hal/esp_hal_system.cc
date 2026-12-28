@@ -300,6 +300,7 @@ void EspHal::exit_sleep() {
     TimeServiceRestoreRtc();
     set_cpu_power_mode(cpu_mode_);
     touch_locked_ = false;
+    ::TouchLockSet(false);
     touch_input_set_hibernate(false);
     BatteryGauge::GetInstance().ResumeFromStandby();
     invalidate_battery_cache();
