@@ -265,6 +265,8 @@ public:
     bool is_wifi_saved(const std::string& ssid) const;
     void start_wifi_connect_async(const std::string& ssid, const std::string& pass, bool save_creds,
                                   bool from_saved = false);
+    const std::string& transfer_error() const { return transfer_status_; }
+    size_t highlights_count() const { return all_highlights_.size(); }
     const DeviceConfig& config() const { return cfg_; }
 
 private:

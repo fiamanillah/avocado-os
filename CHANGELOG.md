@@ -17,6 +17,22 @@
 
 ---
 
+## [v0.8.44] — 2026-12-28
+- **Agent / Author**: Antigravity AI
+- **Summary**: Fixed the Highlights screen Delete button doing nothing on saved highlights.
+- **Root Cause**:
+  1. `GlobalHighlight` did not track the originating `.pos` file path (`pos_path`), and `refresh_highlights_cache()` ran before `library_index_.load()` on fresh boots, causing `remove_highlight_match()` to fail or write to a mismatched hash when `.pos` entries had empty/legacy paths.
+  2. In `highlights_sync_screen.cc`, the `44x44` delete `lv_button` sat inside a nested `lv_button` card without refreshing `all_highlights_` indices on erase.
+- **Changes**:
+  - Added `pos_path` to `GlobalHighlight` (`book_progress.{h,cc}`) and updated `BookProgressStore::remove_highlight_match()` + `save_to_path()` to update the originating `.pos` file and `summary_cache_` atomically even when `book_path` is empty or legacy-hashed.
+  - Loaded `library_index_.load()` if empty inside `refresh_highlights_cache()` (`apps_menu_screen.cc`).
+  - Converted highlight cards in `highlights_sync_screen.cc` to clickable `lv_obj_create`, enlarged & foregrounded the `52x52` Trash button, passed `item.pos_path`, and called `refresh_highlights_cache()` + `show_screen(ScreenId::HighlightsApp, -1, false)`.
+  - Added real LVGL pointer click test `highlights_app_delete_button_touch` in `tests/ui/test_app_refresh.cc`.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `avocado/engine/epub/book_progress.{h,cc}`, `avocado/ui/apps/{apps_menu_screen,highlights_sync_screen}.cc`, `avocado/ui/avocado_app.h`, `tests/ui/test_app_refresh.cc`.
+- **Verification**: `make -j$(nproc) test`, `make -j$(nproc) test-asan`, `./firmware/tools/build_firmware.sh`, ESP32-S31 hardware flash, and GitHub release `v0.8.44`.
+
+---
+
 ## [v0.8.43] — 2026-12-28
 - **Agent / Author**: Antigravity AI
 - **Summary**: Fixed Open Wi-Fi Settings navigation from Same-Wi-Fi Drop, added distinct status bar icons for Wi-Fi Off / On-Disconnected / Connected, and fixed remembered Wi-Fi networks prompting for passwords.

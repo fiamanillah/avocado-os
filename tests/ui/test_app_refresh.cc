@@ -662,6 +662,86 @@ static void test_transfer_open_wifi_and_saved_networks() {
     TEST_CHECK(app.transfer_mode_for_test() == 2);
 }
 
+static void test_highlights_app_delete_button_touch() {
+    avocado::test::TempDir tmp("avocado_test_hl_del");
+    reset_lvgl_layers();
+    static lv_indev_data_t ptr_state{};
+    ptr_state.state = LV_INDEV_STATE_RELEASED;
+    lv_indev_t* ptr = lv_indev_create();
+    lv_indev_set_type(ptr, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(ptr, [](lv_indev_t*, lv_indev_data_t* d) {
+        *d = ptr_state;
+    });
+
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    // 1. Seed both a normal book highlight and an orphan/legacy .pos file with empty path=
+    avocado::BookProgressStore ps(tmp.str() + "/metalio/e-ink/settings");
+    avocado::BookProgress bp1;
+    bp1.book_path = tmp.str() + "/books/Sajid.epub";
+    bp1.book_title = "Sajid";
+    bp1.highlights.push_back({4, 8, 1, "\xE0\xA6\x95\xE0\xA6\xB0\xE0\xA7\x87\xE0\xA6\x9B\xE0\xA7\x87\xE0\xA6\xA8\xE0\xA5\xA4", 0, 2, 1700000200, ""});
+    TEST_CHECK(ps.save(bp1.book_path, bp1));
+
+    const std::string orphan_pos = tmp.str() + "/metalio/e-ink/settings/books/deadbeef12345678.pos";
+    {
+        std::ofstream pf(orphan_pos);
+        pf << "version=1\npath=\ntitle=Orphan Book\nchapter=1\npage=2\n"
+              "updated_ts=1700000100\nhighlight_c=1|2|0|0|1|1700000100|Orphan quote text\n";
+    }
+
+    app.open_highlights_app(0);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::HighlightsApp);
+    TEST_CHECK(app.highlights_count() == 2);
+
+    // Find the first 52x52 delete button on screen and simulate a real LVGL pointer tap at its center
+    auto find_del_btn = []() -> lv_obj_t* {
+        lv_obj_t* scr = lv_screen_active();
+        lv_obj_update_layout(scr);
+        std::vector<lv_obj_t*> stack{scr};
+        while (!stack.empty()) {
+            lv_obj_t* o = stack.back();
+            stack.pop_back();
+            if (lv_obj_has_flag(o, LV_OBJ_FLAG_CLICKABLE) &&
+                lv_obj_get_width(o) == 52 && lv_obj_get_height(o) == 52) {
+                return o;
+            }
+            const uint32_t n = lv_obj_get_child_count(o);
+            for (uint32_t c = 0; c < n; ++c) stack.push_back(lv_obj_get_child(o, c));
+        }
+        return nullptr;
+    };
+
+    auto tap_obj = [&](lv_obj_t* target) {
+        TEST_CHECK(target != nullptr);
+        lv_area_t ca{};
+        lv_obj_get_coords(target, &ca);
+        ptr_state.point.x = (ca.x1 + ca.x2) / 2;
+        ptr_state.point.y = (ca.y1 + ca.y2) / 2;
+        ptr_state.state = LV_INDEV_STATE_PRESSED;
+        lv_indev_read(ptr);
+        app.tick(2600);
+        ptr_state.state = LV_INDEV_STATE_RELEASED;
+        lv_indev_read(ptr);
+        app.tick(2700);
+    };
+
+    tap_obj(find_del_btn());
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::HighlightsApp);
+    TEST_CHECK(app.highlights_count() == 1);
+
+    // Delete remaining orphan/empty-path highlight too
+    tap_obj(find_del_btn());
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::HighlightsApp);
+    TEST_CHECK(app.highlights_count() == 0);
+
+    lv_indev_delete(ptr);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -682,6 +762,7 @@ int main() {
     TEST_CASE("touch_lock_and_plugin_manager", test_touch_lock_and_plugin_manager);
     TEST_CASE("companion_api_tick_and_digests", test_companion_api_tick_and_digests);
     TEST_CASE("transfer_open_wifi_and_saved_networks", test_transfer_open_wifi_and_saved_networks);
+    TEST_CASE("highlights_app_delete_button_touch", test_highlights_app_delete_button_touch);
 
     reset_lvgl_layers();
     lv_deinit();

@@ -72,36 +72,39 @@ void AvocadoApp::render_highlights_app() {
             const size_t end = std::min(all_highlights_.size(), start + kPerPage);
             for (size_t i = start; i < end; ++i) {
                 const auto& gh = all_highlights_[i];
-                lv_obj_t* card = lv_button_create(body);
+                lv_obj_t* card = lv_obj_create(body);
                 lv_obj_set_size(card, kContentW, 146);
                 lv_obj_add_style(card, &st_card_, 0);
+                lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
                 lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
                 lv_obj_set_style_pad_all(card, 16, 0);
 
                 std::string quote = gh.text.empty() ? "(Highlighted passage)" : ("\"" + gh.text + "\"");
                 lv_obj_t* ql = make_ui_text(card, quote.c_str(), f_sm(), gh.text.empty() ? ac_muted() : ac_ink(),
-                                            kContentW - 92, 2, LV_TEXT_ALIGN_LEFT);
+                                            kContentW - 96, 2, LV_TEXT_ALIGN_LEFT);
                 lv_obj_align(ql, LV_ALIGN_TOP_LEFT, 0, 0);
 
                 char meta[128];
                 std::snprintf(meta, sizeof(meta), "%s  ·  Ch %d, p.%d",
                               gh.book_title.c_str(), gh.chapter_idx + 1, gh.page_idx + 1);
                 lv_obj_t* ml = make_ui_text(card, meta, f_xs(), ac_muted(),
-                                            kContentW - 92, 1, LV_TEXT_ALIGN_LEFT);
+                                            kContentW - 96, 1, LV_TEXT_ALIGN_LEFT);
                 lv_obj_align(ml, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 
-                // Delete highlight icon button
+                // Delete highlight icon button (large target + foregrounded so card click never steals it)
                 lv_obj_t* del = lv_button_create(card);
-                lv_obj_set_size(del, 44, 44);
+                lv_obj_set_size(del, 52, 52);
                 lv_obj_align(del, LV_ALIGN_RIGHT_MID, 0, 0);
                 lv_obj_add_style(del, &st_row_, 0);
                 lv_obj_set_style_border_color(del, ac_ink(), 0);
-                lv_obj_set_style_radius(del, 22, 0);
+                lv_obj_set_style_radius(del, 26, 0);
                 lv_obj_set_style_pad_all(del, 0, 0);
-                lv_obj_set_ext_click_area(del, 10);
+                lv_obj_set_ext_click_area(del, 12);
+                lv_obj_clear_flag(del, LV_OBJ_FLAG_SCROLLABLE);
                 lv_obj_clear_flag(del, LV_OBJ_FLAG_GESTURE_BUBBLE);
                 lv_obj_clear_flag(del, LV_OBJ_FLAG_EVENT_BUBBLE);
                 if (font_icon_xs_) lv_obj_center(a_icon(del, icons::ICON_TRASH, font_icon_xs_, ac_ink()));
+                lv_obj_move_foreground(del);
                 lv_obj_set_user_data(del, reinterpret_cast<void*>(i));
                 lv_obj_add_event_cb(del, [](lv_event_t* e) {
                     lv_event_stop_bubbling(e);
@@ -111,9 +114,9 @@ void AvocadoApp::render_highlights_app() {
                     if (idx < a->all_highlights_.size()) {
                         const auto item = a->all_highlights_[idx];
                         const bool removed = a->progress_store_.remove_highlight_match(
-                            item.book_path, item.highlight_idx, item.chapter_idx, item.text);
+                            item.book_path, item.highlight_idx, item.chapter_idx, item.text, item.pos_path);
                         if (removed) {
-                            if (a->book_.is_open() &&
+                            if (a->book_.is_open() && !item.book_path.empty() &&
                                 BookProgressStore::hash_book_filename(a->book_.meta().path) ==
                                     BookProgressStore::hash_book_filename(item.book_path)) {
                                 BookProgress latest;
@@ -138,10 +141,9 @@ void AvocadoApp::render_highlights_app() {
                                 a->clippings_dirty_ms_ = a->last_tick_ms_;
                             }
                             a->sync_rev_.fetch_add(1, std::memory_order_relaxed);
-                            a->all_highlights_.erase(
-                                a->all_highlights_.begin() + static_cast<ptrdiff_t>(idx));
+                            a->refresh_highlights_cache();
                         }
-                        a->show_screen(ScreenId::HighlightsApp);
+                        a->show_screen(ScreenId::HighlightsApp, -1, false);
                     }
                 }, LV_EVENT_CLICKED, this);
 

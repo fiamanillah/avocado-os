@@ -55,6 +55,7 @@ struct BookProgress {
 struct GlobalHighlight {
     std::string book_path;
     std::string book_title;
+    std::string pos_path;
     int chapter_idx = 0;
     int page_idx = 0;
     size_t highlight_idx = 0;
@@ -117,7 +118,8 @@ public:
 
     bool remove_highlight(const std::string& book_path, size_t highlight_idx) const;
     bool remove_highlight_match(const std::string& book_path, size_t fallback_idx,
-                                int chapter_idx, const std::string& text) const;
+                                int chapter_idx, const std::string& text,
+                                const std::string& direct_pos_path = "") const;
     bool remove_record(const std::string& book_path) const;
     bool remove_record_and_sdr(const std::string& book_path) const;
     bool rename_record(const std::string& old_path, const std::string& new_path) const;
@@ -151,6 +153,8 @@ public:
 
 private:
     std::string record_path(const std::string& book_path) const;
+    bool save_to_path(const std::string& dst, const std::string& book_path,
+                      const BookProgress& prog) const;
     std::string settings_dir_;
     mutable std::unordered_map<std::string, SummaryEntry> summary_cache_;
     mutable bool dir_preloaded_ = false;
