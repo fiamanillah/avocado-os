@@ -18,14 +18,15 @@
 ---
 
 ## [v0.8.37] — 2026-12-28
-- **Agent / Author**: Antigravity AI (Quick Controls 4×3, Touch Lock, SD-Card Plugins & GitHub Wi-Fi OTA)
-- **Summary**: Expanded Quick Controls to a 4×3 grid (moving Settings out of the header), added button-hold Touch Lock (`KeyAction::TouchLock`), moved Calculator out of firmware into a GitHub-installable RISC-V ELF SD plugin, and added GitHub Release Wi-Fi OTA.
+- **Agent / Author**: Antigravity AI (Quick Controls 4×3, Touch Lock, SD-Card Plugins, Companion Audit & GitHub Wi-Fi OTA)
+- **Summary**: Expanded Quick Controls to a 4×3 grid (moving Settings out of the header), added button-hold Touch Lock (`KeyAction::TouchLock`), moved Calculator out of firmware into a GitHub-installable RISC-V ELF SD plugin, added GitHub Release Wi-Fi OTA, and integrated `companion/` with full firmware API alignment.
 - **Changes**:
   - Updated `quickbar_overlay.cc`: removed Settings button from beside `Close` and expanded grid to 4×3 (`Touch Lock`, `Auto-Rotate`, `Apps`, `Settings`).
   - Added `KeyAction::TouchLock` (default Long `Boot`), `Hal::set_touch_locked()` (`touch_input_set_hibernate` on ESP32-S31, pointer gate in `main_sim.cc`), status bar lock icon, and auto-unlock on `Sleep` wake.
-  - Stripped built-in Calculator from `flashcards_calc_screen.cc` and `apps_menu_screen.cc`; added `PluginManager` (`avocado/engine/plugins/`), `avocado_plugin_api.h`, `esp_hal_plugin.cc` (`elf_loader`), standalone `plugins/calculator/`, `GET/POST /api/plugins/*` in `companion_api.cc`, and companion installer in `avocado-companion`.
+  - Stripped built-in Calculator from `flashcards_calc_screen.cc` and `apps_menu_screen.cc`; added `PluginManager` (`avocado/engine/plugins/`), `avocado_plugin_api.h`, `esp_hal_plugin.cc` (`elf_loader`), standalone `plugins/calculator/`, `GET/POST /api/plugins/*` in `companion_api.cc`, and `/api/plugins` prefix routing in `web_drop_server.cc`.
   - Added `Check GitHub Wi-Fi Update` in `settings_system.cc` and `.github/workflows/release.yml` for `fiamanillah/avocado-os`.
-- **Files Modified**: `quickbar_overlay.cc`, `key_bindings.{h,cc}`, `avocado_hal.h`, `avocado_plugin_api.h`, `avocado_paths.{h,cc}`, `plugin_manager.{h,cc}`, `esp_hal_display.cc`, `esp_hal_system.cc`, `esp_hal_plugin.cc`, `apply_overlay.py`, `sdkconfig.avocado`, `avocado_sources.cmake`, `Makefile`, `avocado_app.h`, `app_navigation.cc`, `app_fonts_chrome.cc`, `apps_menu_screen.cc`, `flashcards_calc_screen.cc`, `companion_api.cc`, `settings_system.cc`, `main_sim.cc`, `plugins/calculator/*`, `.github/workflows/release.yml`, `tests/ui/test_app_refresh.cc`, `avocado-companion` (`DeviceTransport.kt`, `MainViewModel.kt`, `DeviceScreen.kt`).
+  - Moved `avocado-companion` into `companion/` and resolved 10 companion audit findings: `X-Avocado-Token` pairing header & `401` discovery recognition (`DeviceDiscovery.kt`, `DeviceTransport.kt`, `MainViewModel.kt`, `DeviceScreen.kt`), `face_down_sleep` settings sync (`companion_api.cc` + `DeviceScreen.kt`), USB OTG SAF plugin management (`UsbOtgDeviceTransport`), unbound `OkHttpClient` for GitHub downloads, `POST /api/ota` firmware push, and `android:allowBackup="false"`.
+- **Files Modified**: `quickbar_overlay.cc`, `key_bindings.{h,cc}`, `avocado_hal.h`, `avocado_plugin_api.h`, `avocado_paths.{h,cc}`, `plugin_manager.{h,cc}`, `esp_hal_display.cc`, `esp_hal_system.cc`, `esp_hal_plugin.cc`, `apply_overlay.py`, `sdkconfig.avocado`, `avocado_sources.cmake`, `Makefile`, `avocado_app.h`, `app_navigation.cc`, `app_fonts_chrome.cc`, `apps_menu_screen.cc`, `flashcards_calc_screen.cc`, `web_drop_server.cc`, `companion_api.cc`, `settings_system.cc`, `main_sim.cc`, `plugins/calculator/*`, `.github/workflows/release.yml`, `.gitignore`, `tests/ui/test_app_refresh.cc`, `companion/*`.
 - **Verification**: `make -j$(nproc) test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, `./gradlew testDebugUnitTest`.
 
 ## [v0.8.36] — 2026-12-28

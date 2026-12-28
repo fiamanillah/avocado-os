@@ -7,3 +7,8 @@ simulator/sim_sdcard/
 *.bin
 *.bmp
 .DS_Store
+companion/.gradle/
+companion/.kotlin/
+companion/build/
+companion/app/build/
+companion/local.properties

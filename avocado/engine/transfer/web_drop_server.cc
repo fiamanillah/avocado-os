@@ -433,7 +433,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         (target.rfind("/api/library", 0) == 0 || target.rfind("/api/book/", 0) == 0 ||
          target.rfind("/api/categories", 0) == 0 || target.rfind("/api/clippings", 0) == 0 ||
          target.rfind("/api/sync/", 0) == 0 || target.rfind("/api/stats", 0) == 0 ||
-         target.rfind("/api/settings", 0) == 0)) {
+         target.rfind("/api/settings", 0) == 0 || target.rfind("/api/plugins", 0) == 0)) {
         std::string req_body = body_head;
         if (method == "POST" || method == "PUT") {
             const std::string cl_s = header_value(headers, "content-length");

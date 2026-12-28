@@ -85,6 +85,11 @@ void AvocadoApp::process_incoming_transfers_tick() {
             else if (k == "yearly_book_goal") cfg_.yearly_book_goal = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 1, 365));
             else if (k == "standby_min") cfg_.standby_timeout_sec = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 60) * 60);
             else if (k == "poweroff_min") cfg_.poweroff_timeout_min = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 480));
+            else if (k == "face_down_sleep") {
+                cfg_.face_down_sleep = (v == "1" || v == "true" || v == "on");
+                face_down_since_ms_ = 0;
+                sync_accel_power();
+            }
             else if (k == "owner_name") cfg_.owner_name = v;
             else if (k == "owner_contact") cfg_.owner_contact = v;
             else if (k == "owner_message") cfg_.owner_message = v;
@@ -713,6 +718,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
            << ",\"yearly_book_goal\":" << snap.yearly_book_goal
            << ",\"standby_min\":" << (snap.standby_timeout_sec / 60)
            << ",\"poweroff_min\":" << snap.poweroff_timeout_min
+           << ",\"face_down_sleep\":" << (snap.face_down_sleep ? "true" : "false")
            << ",\"cpu_mode\":" << static_cast<int>(snap.cpu_mode)
            << ",\"kosync_enabled\":" << (snap.kosync_enabled ? "true" : "false")
            << ",\"kosync_url\":\"" << esc(snap.kosync_url) << "\""

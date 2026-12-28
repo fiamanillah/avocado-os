@@ -1,0 +1,1053 @@
+package com.avocado.companion.ui
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.avocado.companion.AvocadoApp
+import com.avocado.companion.data.local.BookEntity
+import com.avocado.companion.data.local.CategoryEntity
+import com.avocado.companion.data.local.ClippingEntity
+import com.avocado.companion.data.local.DailyStatEntity
+import com.avocado.companion.data.sync.BookSyncRepository
+import com.avocado.companion.data.sync.DeviceDiscovery
+import com.avocado.companion.data.sync.DeviceSettingsSnapshot
+import com.avocado.companion.data.sync.DeviceStatus
+import com.avocado.companion.data.sync.DeviceTransport
+import com.avocado.companion.data.sync.KoSyncConfig
+import com.avocado.companion.data.sync.PluginInfoDto
+import com.avocado.companion.data.sync.RemoteFsItem
+import com.avocado.companion.data.sync.TsvSyncCodec
+import com.avocado.companion.data.sync.UsbHardwareProbe
+import com.avocado.companion.data.sync.UsbOtgDeviceTransport
+import com.avocado.companion.data.sync.WifiDeviceTransport
+import com.avocado.companion.data.sync.parseWifiUrlAndToken
+import com.avocado.companion.engine.EpubOptimizationOptions
+import com.avocado.companion.engine.EpubOptimizer
+import com.avocado.companion.engine.MediaImageDecoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+enum class TransportMode { WIFI, USB_OTG }
+enum class BookSort { RECENT, TITLE, PROGRESS, AUTHOR }
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val avocado = app as AvocadoApp
+    private val db = avocado.db
+    private val repo: BookSyncRepository = avocado.repo
+    private val prefs = app.getSharedPreferences("avocado_prefs", Context.MODE_PRIVATE)
+
+    val books: StateFlow<List<BookEntity>> = db.bookDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val categories: StateFlow<List<CategoryEntity>> = db.categoryDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val clippings: StateFlow<List<ClippingEntity>> = db.clippingDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dailyStats: StateFlow<List<DailyStatEntity>> = db.dailyStatDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _wifiUrl = MutableStateFlow(prefs.getString("wifi_url", "http://192.168.4.1:8080") ?: "http://192.168.4.1:8080")
+    val wifiUrl = _wifiUrl.asStateFlow()
+
+    private val _usbTreeUri = MutableStateFlow(prefs.getString("usb_tree_uri", null)?.let { Uri.parse(it) })
+    val usbTreeUri = _usbTreeUri.asStateFlow()
+
+    private val _transportMode = MutableStateFlow(TransportMode.WIFI)
+    val transportMode = _transportMode.asStateFlow()
+
+    private val _lastSyncTs = MutableStateFlow(prefs.getLong("cache_last_sync_ts", 0L))
+    val lastSyncTs = _lastSyncTs.asStateFlow()
+
+    private val _deviceStatus = MutableStateFlow(loadCachedDeviceStatus())
+    val deviceStatus = _deviceStatus.asStateFlow()
+
+    private val _settings = MutableStateFlow<DeviceSettingsSnapshot?>(loadCachedSettings())
+    val settings = _settings.asStateFlow()
+
+    private val _fsItems = MutableStateFlow<List<RemoteFsItem>>(emptyList())
+    val fsItems = _fsItems.asStateFlow()
+
+    private val _screenshots = MutableStateFlow<List<RemoteFsItem>>(loadCachedMediaList("cache_screenshots"))
+    val screenshots = _screenshots.asStateFlow()
+
+    private val _wallpapers = MutableStateFlow<List<RemoteFsItem>>(loadCachedMediaList("cache_wallpapers"))
+    val wallpapers = _wallpapers.asStateFlow()
+
+    private val _metadataProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val metadataProgress = _metadataProgress.asStateFlow()
+
+    private val _savedKoSyncUrls = MutableStateFlow(
+        prefs.getString("kosync_url_history", "https://sync.koreader.rocks")
+            .orEmpty().split("\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    )
+    val savedKoSyncUrls = _savedKoSyncUrls.asStateFlow()
+
+    private val _fsFolders = MutableStateFlow<List<String>>(emptyList())
+    val fsFolders = _fsFolders.asStateFlow()
+
+    private val _hasMoreDeviceBooks = MutableStateFlow(false)
+    val hasMoreDeviceBooks = _hasMoreDeviceBooks.asStateFlow()
+
+    private val _isLoadingMoreBooks = MutableStateFlow(false)
+    val isLoadingMoreBooks = _isLoadingMoreBooks.asStateFlow()
+
+    private var devicePageOffset = 0
+    private val devicePageSize = 20
+
+    private val _busyMessage = MutableStateFlow<String?>(null)
+    val busyMessage = _busyMessage.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage = _toastMessage.asStateFlow()
+
+    private val _autoDetectNote = MutableStateFlow("Tap Auto-Detect to find your Metalio E-Ink 4 Plus")
+    val autoDetectNote = _autoDetectNote.asStateFlow()
+
+    private val _isAutoDetecting = MutableStateFlow(false)
+    val isAutoDetecting = _isAutoDetecting.asStateFlow()
+
+    private val _usbHardware = MutableStateFlow(DeviceDiscovery.probeUsbHardware(app, _usbTreeUri.value))
+    val usbHardware = _usbHardware.asStateFlow()
+
+    private val _koSyncConfig = MutableStateFlow(
+        KoSyncConfig(
+            enabled = prefs.getBoolean("kosync_enabled", false),
+            serverUrl = prefs.getString("kosync_url", "https://sync.koreader.rocks") ?: "https://sync.koreader.rocks",
+            user = prefs.getString("kosync_user", "").orEmpty(),
+            pass = prefs.getString("kosync_pass", "").orEmpty(),
+            matchByFilename = prefs.getBoolean("kosync_match_filename", false)
+        )
+    )
+    val koSyncConfig = _koSyncConfig.asStateFlow()
+
+    private val _koSyncStatus = MutableStateFlow("")
+    val koSyncStatus = _koSyncStatus.asStateFlow()
+
+    private val _wifiToken = MutableStateFlow(prefs.getString("wifi_token", "").orEmpty())
+    val wifiToken = _wifiToken.asStateFlow()
+
+    private val wifiTransport = WifiDeviceTransport(
+        baseUrlProvider = { _wifiUrl.value },
+        tokenProvider = { _wifiToken.value },
+        clientProvider = { DeviceDiscovery.buildWifiClient(getApplication()) }
+    )
+    private val usbTransport = UsbOtgDeviceTransport(app) { _usbTreeUri.value }
+
+    init {
+        autoDetectDevice(silentIfNotFound = true)
+    }
+
+    fun activeTransport(): DeviceTransport =
+        if (_transportMode.value == TransportMode.USB_OTG) usbTransport else wifiTransport
+
+    fun coverUrlForBook(book: BookEntity): Any? {
+        // 1. Always prefer locally cached cover (saved reader-first for instant offline access)
+        if (book.localCoverPath.isNotBlank() && File(book.localCoverPath).let { it.exists() && it.length() > 64 }) {
+            return File(book.localCoverPath)
+        }
+        // 2. Prefer live cover straight from the e-reader over online cover
+        if (_deviceStatus.value.connected && _transportMode.value == TransportMode.WIFI) {
+            val enc = java.net.URLEncoder.encode(book.relPath, "UTF-8")
+            val tok = _wifiToken.value.trim().ifBlank { parseWifiUrlAndToken(_wifiUrl.value).second }
+            val tq = if (tok.isNotBlank()) "&token=${java.net.URLEncoder.encode(tok, "UTF-8")}" else ""
+            return "${parseWifiUrlAndToken(_wifiUrl.value).first}/api/book/cover?path=$enc$tq"
+        }
+        // 3. Fallback to online cover only if neither local cache nor e-reader cover is available
+        if (book.coverUrl.isNotBlank()) return book.coverUrl
+        return null
+    }
+
+    fun previewModelForFs(root: String, fileName: String): Any? {
+        if (_transportMode.value == TransportMode.USB_OTG) {
+            return usbTransport.resolveDocumentUri(root, fileName)
+        }
+        if (_deviceStatus.value.connected) {
+            val rEnc = java.net.URLEncoder.encode(root, "UTF-8")
+            val pEnc = java.net.URLEncoder.encode(fileName, "UTF-8")
+            return "${_wifiUrl.value.trimEnd('/')}/api/fs/download?root=$rEnc&path=$pEnc"
+        }
+        return null
+    }
+
+    fun clearToast() { _toastMessage.value = null }
+
+    fun autoDetectDevice(silentIfNotFound: Boolean = false) {
+        if (_isAutoDetecting.value) return
+        viewModelScope.launch {
+            _isAutoDetecting.value = true
+            _autoDetectNote.value = "Scanning Hotspot, Wi-Fi LAN & USB..."
+            val ctx = getApplication<Application>()
+            val found = DeviceDiscovery.autoDetect(ctx, _wifiUrl.value, _usbTreeUri.value)
+            _usbHardware.value = found.usbHardware
+            _autoDetectNote.value = found.statusNote
+            _isAutoDetecting.value = false
+
+            when {
+                found.wifiUrl != null -> {
+                    _wifiUrl.value = found.wifiUrl
+                    prefs.edit().putString("wifi_url", found.wifiUrl).apply()
+                    _transportMode.value = TransportMode.WIFI
+                    connectAndSync()
+                }
+                found.usbReady -> {
+                    _transportMode.value = TransportMode.USB_OTG
+                    connectAndSync()
+                }
+                !silentIfNotFound -> {
+                    _toastMessage.value = found.statusNote
+                }
+            }
+        }
+    }
+
+    fun refreshUsbHardwareProbe() {
+        _usbHardware.value = DeviceDiscovery.probeUsbHardware(getApplication(), _usbTreeUri.value)
+    }
+
+    fun setTransportMode(mode: TransportMode) {
+        _transportMode.value = mode
+        refreshUsbHardwareProbe()
+        connectAndSync()
+    }
+
+    fun setWifiToken(token: String) {
+        val clean = token.trim()
+        _wifiToken.value = clean
+        prefs.edit().putString("wifi_token", clean).apply()
+    }
+
+    fun setWifiUrl(url: String) {
+        val normalized = url.trim().let {
+            when {
+                it.startsWith("http://") || it.startsWith("https://") -> it
+                it.contains(":") -> "http://$it"
+                else -> "http://$it:8080"
+            }
+        }
+        val (base, tok) = parseWifiUrlAndToken(normalized)
+        _wifiUrl.value = base
+        prefs.edit().putString("wifi_url", base).apply()
+        if (tok.isNotBlank()) setWifiToken(tok)
+        _transportMode.value = TransportMode.WIFI
+        connectAndSync()
+    }
+
+    fun setUsbTreeUri(uri: Uri) {
+        _usbTreeUri.value = uri
+        prefs.edit().putString("usb_tree_uri", uri.toString()).apply()
+        _transportMode.value = TransportMode.USB_OTG
+        refreshUsbHardwareProbe()
+        connectAndSync()
+    }
+
+    fun connectAndSync() {
+        viewModelScope.launch {
+            _busyMessage.value = "Syncing with Metalio E-Ink 4 Plus..."
+            val tr = activeTransport()
+            val res = repo.syncFromTransport(tr, pageSize = devicePageSize)
+            res.onSuccess { st ->
+                _deviceStatus.value = st
+                val now = System.currentTimeMillis()
+                _lastSyncTs.value = now
+                saveCachedDeviceStatus(st, now)
+                devicePageOffset = devicePageSize
+                _hasMoreDeviceBooks.value = (st.booksCount >= devicePageSize)
+                val devSettings = tr.fetchSettings()
+                if (devSettings != null) {
+                    _settings.value = devSettings
+                    saveCachedSettings(devSettings)
+                    adoptDeviceKoSyncDefaultsIfEmpty(devSettings)
+                }
+                loadMediaLists()
+                _autoDetectNote.value = "Connected via ${st.transportLabel}"
+                _toastMessage.value = "Synced & cached locally via ${tr.label}"
+                // Pull remaining pages quietly + cache e-reader covers & metadata locally for offline access
+                viewModelScope.launch {
+                    var offset = devicePageSize
+                    while (true) {
+                        val pageRes = repo.syncLibraryPage(tr, offset = offset, limit = devicePageSize)
+                        val count = pageRes.getOrDefault(0)
+                        offset += count
+                        devicePageOffset = offset
+                        if (count < devicePageSize) {
+                            _hasMoreDeviceBooks.value = false
+                            break
+                        }
+                    }
+                    repo.enrichAllBooks(tr, onlyMissing = true, allowOnlineFallback = true)
+                }
+            }.onFailure { err ->
+                val cached = loadCachedDeviceStatus()
+                _deviceStatus.value = cached.copy(
+                    connected = false,
+                    transportLabel = if (_lastSyncTs.value > 0L) "Offline · Cached Snapshot" else "Disconnected"
+                )
+                _toastMessage.value = err.message ?: "Could not connect to e-reader (showing cached data)"
+            }
+            _busyMessage.value = null
+        }
+    }
+
+    fun loadMoreBooksFromDevice() {
+        if (_isLoadingMoreBooks.value || !_deviceStatus.value.connected || !_hasMoreDeviceBooks.value) return
+        viewModelScope.launch {
+            _isLoadingMoreBooks.value = true
+            val res = repo.syncLibraryPage(activeTransport(), offset = devicePageOffset, limit = devicePageSize)
+            res.onSuccess { count ->
+                devicePageOffset += count
+                if (count < devicePageSize) _hasMoreDeviceBooks.value = false
+            }.onFailure {
+                _hasMoreDeviceBooks.value = false
+            }
+            _isLoadingMoreBooks.value = false
+        }
+    }
+
+    private fun adoptDeviceKoSyncDefaultsIfEmpty(s: DeviceSettingsSnapshot) {
+        val cur = _koSyncConfig.value
+        val nextUrl = if (cur.serverUrl == "https://sync.koreader.rocks" && s.kosyncUrl.isNotBlank()) s.kosyncUrl else cur.serverUrl
+        val nextUser = cur.user.ifBlank { s.kosyncUser }
+        if (nextUrl != cur.serverUrl || nextUser != cur.user) {
+            saveKoSyncConfigInternal(
+                KoSyncConfig(
+                    enabled = cur.enabled || s.kosyncEnabled,
+                    serverUrl = nextUrl,
+                    user = nextUser,
+                    pass = cur.pass,
+                    matchByFilename = cur.matchByFilename || s.kosyncMatchFilename
+                )
+            )
+        }
+    }
+
+    private fun saveKoSyncConfigInternal(cfg: KoSyncConfig) {
+        _koSyncConfig.value = cfg
+        prefs.edit()
+            .putBoolean("kosync_enabled", cfg.enabled)
+            .putString("kosync_url", cfg.serverUrl)
+            .putString("kosync_user", cfg.user)
+            .putString("kosync_pass", cfg.pass)
+            .putBoolean("kosync_match_filename", cfg.matchByFilename)
+            .apply()
+    }
+
+    fun updateAndSyncKoSync(
+        serverUrl: String,
+        user: String,
+        pass: String,
+        enabled: Boolean,
+        matchByFilename: Boolean,
+        pushToDevice: Boolean = true
+    ) {
+        val cleanUrl = serverUrl.trim().let {
+            if (it.isBlank()) "https://sync.koreader.rocks"
+            else if (it.startsWith("http://") || it.startsWith("https://")) it
+            else "http://$it"
+        }
+        val cfg = KoSyncConfig(
+            enabled = enabled,
+            serverUrl = cleanUrl,
+            user = user.trim(),
+            pass = pass,
+            matchByFilename = matchByFilename
+        )
+        saveKoSyncConfigInternal(cfg)
+        val updatedHist = (listOf(cleanUrl) + _savedKoSyncUrls.value).distinct().take(6)
+        _savedKoSyncUrls.value = updatedHist
+        prefs.edit().putString("kosync_url_history", updatedHist.joinToString("\n")).apply()
+        viewModelScope.launch {
+            if (pushToDevice && _deviceStatus.value.connected) {
+                val map = mutableMapOf(
+                    "kosync_enabled" to if (cfg.enabled) "1" else "0",
+                    "kosync_url" to cfg.serverUrl,
+                    "kosync_user" to cfg.user,
+                    "kosync_match_filename" to if (cfg.matchByFilename) "1" else "0"
+                )
+                if (cfg.pass.isNotBlank()) map["kosync_pass"] = cfg.pass
+                activeTransport().saveSettings(map)
+            }
+            _koSyncStatus.value = "Saved KoSync server: ${cfg.serverUrl}"
+            _toastMessage.value = "Saved KoSync server settings"
+        }
+    }
+
+    fun verifyKoSyncServer(serverUrl: String, user: String, pass: String, registerNew: Boolean = false) {
+        viewModelScope.launch {
+            _busyMessage.value = if (registerNew) "Registering KoSync account..." else "Testing KoSync server..."
+            val (ok, msg) = if (registerNew) {
+                repo.registerKoSyncUser(serverUrl, user, pass)
+            } else {
+                repo.verifyKoSyncServer(serverUrl, user, pass)
+            }
+            _busyMessage.value = null
+            _koSyncStatus.value = msg
+            _toastMessage.value = msg
+            if (ok) {
+                updateAndSyncKoSync(
+                    serverUrl = serverUrl,
+                    user = user,
+                    pass = pass,
+                    enabled = true,
+                    matchByFilename = _koSyncConfig.value.matchByFilename,
+                    pushToDevice = true
+                )
+            }
+        }
+    }
+
+    fun crossSyncAll() {
+        viewModelScope.launch {
+            _busyMessage.value = "Cross-syncing Device ↔ App ↔ Server..."
+            val cfg = _koSyncConfig.value
+            val cachedMap = loadCachedKoHashes()
+            val tr = activeTransport()
+            val res = repo.crossSyncAll(
+                transport = tr,
+                koConfig = cfg,
+                cachedKoHashes = cachedMap,
+                onSaveHash = { rel, h -> saveCachedKoHash(rel, h) }
+            )
+            if (res.deviceSynced) {
+                tr.ping()?.let { _deviceStatus.value = it.copy(booksCount = res.booksCount) }
+                tr.fetchSettings()?.let { _settings.value = it }
+            }
+            _busyMessage.value = null
+            val summary = buildString {
+                if (res.deviceSynced) append("Device synced (${res.booksCount} books). ")
+                append(res.serverNote)
+            }
+            _koSyncStatus.value = summary
+            _toastMessage.value = summary
+        }
+    }
+
+    private fun loadCachedKoHashes(): MutableMap<String, String> {
+        val map = mutableMapOf<String, String>()
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith("kh_") && v is String && v.isNotBlank()) {
+                map[k.removePrefix("kh_")] = v
+            }
+        }
+        return map
+    }
+
+    private fun saveCachedKoHash(relPath: String, hash: String) {
+        prefs.edit().putString("kh_$relPath", hash).apply()
+    }
+
+    fun assignCategory(relPath: String, category: String, series: String = "", seriesIndex: Float = 0f) {
+        viewModelScope.launch {
+            repo.assignCategory(relPath, category, series, seriesIndex, activeTransport())
+            _toastMessage.value = "Category '$category' saved & synced"
+        }
+    }
+
+    fun createCategory(name: String) {
+        val clean = name.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            db.categoryDao().upsert(CategoryEntity(name = clean))
+            _toastMessage.value = "Created category '$clean'"
+        }
+    }
+
+    fun renameCategory(oldName: String, newName: String) {
+        viewModelScope.launch {
+            repo.renameCategory(oldName, newName, activeTransport())
+            _toastMessage.value = "Renamed '$oldName' to '$newName'"
+        }
+    }
+
+    fun deleteCategoryWithAction(name: String, moveToCategory: String?, removeSyncRecords: Boolean) {
+        viewModelScope.launch {
+            _busyMessage.value = "Updating category '$name'..."
+            repo.deleteCategoryWithAction(name, moveToCategory, removeSyncRecords, activeTransport())
+            _busyMessage.value = null
+            _toastMessage.value = "Removed '$name' & reorganized books"
+        }
+    }
+
+    fun refreshPluginsCatalog(onResult: (List<PluginInfoDto>, Set<String>, String) -> Unit) {
+        viewModelScope.launch {
+            val installed = activeTransport().fetchPlugins().map { it.id }.toSet()
+            val cat = wifiTransport.fetchGithubCatalog()
+            onResult(cat, installed, if (cat.isEmpty()) "Could not fetch GitHub catalog." else "")
+        }
+    }
+
+    fun installGithubPlugin(p: PluginInfoDto, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val ok = activeTransport().installPluginFromUrl(p.id, p.name, p.version, p.description, p.elf_url)
+            onResult(ok, if (ok) "Installed ${p.name} to /apps/${p.id}" else "Install failed (check Wi-Fi/USB & token)")
+        }
+    }
+
+    fun removeDevicePlugin(id: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            onResult(activeTransport().removePlugin(id))
+        }
+    }
+
+    fun pushFirmwareOta(onStep: (String) -> Unit, onDone: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            if (_transportMode.value != TransportMode.WIFI) {
+                onDone(false, "Switch to Wi-Fi mode to push firmware OTA.")
+                return@launch
+            }
+            val (ok, msg) = wifiTransport.pushGithubOtaToDevice(onStep)
+            onDone(ok, msg)
+        }
+    }
+
+    fun batchAssignCategory(relPaths: List<String>, category: String) {
+        if (relPaths.isEmpty()) return
+        viewModelScope.launch {
+            _busyMessage.value = "Assigning ${relPaths.size} books to '$category'..."
+            for (rel in relPaths) {
+                repo.assignCategory(rel, category, transport = null)
+            }
+            if (_deviceStatus.value.connected) {
+                repo.pushAllCategories(activeTransport())
+            }
+            _busyMessage.value = null
+            _toastMessage.value = "Moved ${relPaths.size} books to '$category'"
+        }
+    }
+
+    fun setCategoryBooks(categoryName: String, memberRelPaths: Set<String>) {
+        viewModelScope.launch {
+            _busyMessage.value = "Updating books in '$categoryName'..."
+            repo.setCategoryBooks(categoryName, memberRelPaths, activeTransport())
+            _busyMessage.value = null
+            _toastMessage.value = "Updated '$categoryName' (${memberRelPaths.size} books) & synced"
+        }
+    }
+
+    fun saveBookMetadata(
+        relPath: String,
+        title: String,
+        author: String,
+        category: String,
+        series: String,
+        seriesIndex: Float,
+        publisher: String,
+        publishYear: String,
+        isbn: String,
+        language: String,
+        pageCount: Int,
+        genresCsv: String,
+        description: String
+    ) {
+        viewModelScope.launch {
+            _busyMessage.value = "Saving metadata to app & e-reader..."
+            val updated = repo.saveManualBookMetadata(
+                relPath = relPath,
+                title = title,
+                author = author,
+                category = category,
+                series = series,
+                seriesIndex = seriesIndex,
+                publisher = publisher,
+                publishYear = publishYear,
+                isbn = isbn,
+                language = language,
+                pageCount = pageCount,
+                genresCsv = genresCsv,
+                description = description,
+                transport = activeTransport()
+            )
+            _busyMessage.value = null
+            _toastMessage.value = if (updated != null) {
+                "Metadata saved & synced for ${updated.title}"
+            } else "Failed to save metadata"
+        }
+    }
+
+    fun deleteCategory(name: String) {
+        deleteCategoryWithAction(name, "Uncategorized", false)
+    }
+
+    fun syncCategoriesNow() {
+        viewModelScope.launch {
+            _busyMessage.value = "Pushing categories to device..."
+            val ok = repo.pushAllCategories(activeTransport())
+            _busyMessage.value = null
+            _toastMessage.value = if (ok) "Categories synced to Metalio Library" else "Connect device to sync categories"
+        }
+    }
+
+    fun enrichMetadata(relPath: String, preferReaderRefresh: Boolean = true) {
+        viewModelScope.launch {
+            _busyMessage.value = "Syncing E-Reader metadata & cover (online fallback for gaps)..."
+            val updated = repo.enrichMetadata(
+                relPath = relPath,
+                transport = activeTransport(),
+                allowOnlineFallback = true,
+                preferReaderCoverRefresh = preferReaderRefresh
+            )
+            _busyMessage.value = null
+            _toastMessage.value = if (updated != null && (updated.localCoverPath.isNotBlank() || updated.description.isNotBlank() || updated.isbn.isNotBlank() || updated.pageCount > 0)) {
+                "Reader-first metadata & cover cached for ${updated.title}"
+            } else {
+                "No additional metadata found"
+            }
+        }
+    }
+
+    fun fetchAllBooksMetadata(onlyMissing: Boolean = false) {
+        if (_metadataProgress.value != null) return
+        viewModelScope.launch {
+            val tr = activeTransport()
+            _metadataProgress.value = 0 to 1
+            val updatedCount = repo.enrichAllBooks(tr, onlyMissing = onlyMissing, allowOnlineFallback = true) { done, total ->
+                _metadataProgress.value = done to total
+            }
+            _metadataProgress.value = null
+            _toastMessage.value = "Cached reader-first metadata & covers ($updatedCount books)"
+        }
+    }
+
+    fun deleteClipping(clip: ClippingEntity) {
+        viewModelScope.launch {
+            val ok = repo.deleteClipping(clip.id, clip.bookRelPath, clip.highlightIdx, activeTransport())
+            _toastMessage.value = if (ok) "Clipping deleted" else "Deleted locally (connect device to sync)"
+        }
+    }
+
+    fun deleteBookSync(book: BookEntity, koUrl: String = "", koUser: String = "", koPass: String = "") {
+        viewModelScope.launch {
+            _busyMessage.value = "Removing book sync..."
+            val cfg = _koSyncConfig.value
+            val cachedHash = prefs.getString("kh_${book.relPath}", "").orEmpty()
+            val koDocHash = cachedHash.ifBlank { TsvSyncCodec.md5Hex(book.fileName) }
+            val ok = repo.deleteBookSync(
+                bookRelPath = book.relPath,
+                transport = activeTransport(),
+                kosyncUrl = koUrl.ifBlank { cfg.serverUrl },
+                kosyncUser = koUser.ifBlank { cfg.user },
+                kosyncPass = koPass.ifBlank { cfg.pass },
+                docHash = koDocHash
+            )
+            _busyMessage.value = null
+            _toastMessage.value = if (ok) "Book sync removed from server & device" else "Cleared local sync"
+        }
+    }
+
+    fun sendBookWithOptimization(
+        uri: Uri,
+        category: String,
+        optimizeEpub: Boolean,
+        stripFonts: Boolean,
+        grayscale: Boolean
+    ) {
+        viewModelScope.launch {
+            _busyMessage.value = if (optimizeEpub) "Optimizing EPUB locally for E-Ink..." else "Preparing book..."
+            val ctx = getApplication<Application>()
+            val fileName = queryDisplayName(ctx, uri) ?: "book_${System.currentTimeMillis()}.epub"
+            val tmpIn = File(ctx.cacheDir, "in_$fileName")
+            val tmpOut = File(ctx.cacheDir, "opt_$fileName")
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                        tmpIn.outputStream().use { out -> inp.copyTo(out) }
+                    } ?: error("Unable to read selected file")
+                }
+
+                val isEpub = fileName.endsWith(".epub", ignoreCase = true)
+                var finalFile = tmpIn
+                var title = fileName.substringBeforeLast('.')
+                var author = "Unknown Author"
+                var series = ""
+                var genres = ""
+
+                if (isEpub && optimizeEpub) {
+                    val res = EpubOptimizer.optimizeEpub(
+                        tmpIn, tmpOut,
+                        EpubOptimizationOptions(
+                            downscaleImagesForEink = true,
+                            grayscaleImages = grayscale,
+                            stripEmbeddedFonts = stripFonts,
+                            overrideSeries = category.takeIf { it != "Uncategorized" }
+                        )
+                    )
+                    finalFile = res.outputFile
+                    title = res.probedTitle
+                    author = res.probedAuthor
+                    series = res.probedSeries
+                    genres = res.probedGenres
+                }
+
+                val partialMd5 = withContext(Dispatchers.IO) { TsvSyncCodec.koreaderPartialMd5(finalFile) }
+                val subdir = if (category == "Uncategorized" || category.isBlank()) "" else category.replace('/', '_')
+                val relPath = if (subdir.isBlank()) fileName else "$subdir/$fileName"
+                if (partialMd5.isNotBlank()) saveCachedKoHash(relPath, partialMd5)
+
+                _busyMessage.value = "Sending $fileName to e-reader..."
+                val tr = activeTransport()
+                val (ok, msg) = tr.uploadFile("books", subdir, fileName, finalFile)
+                if (ok) {
+                    val hash = TsvSyncCodec.fnv1a64FilenameHex(fileName)
+                    db.bookDao().upsert(
+                        BookEntity(
+                            relPath = relPath,
+                            fileName = fileName,
+                            title = title,
+                            author = author,
+                            category = category.ifBlank { "Uncategorized" },
+                            series = series,
+                            genresCsv = genres,
+                            sizeBytes = finalFile.length(),
+                            bookHash = hash,
+                            onDevice = true,
+                            updatedTs = System.currentTimeMillis() / 1000L
+                        )
+                    )
+                    if (category.isNotBlank()) {
+                        db.categoryDao().upsert(CategoryEntity(name = category))
+                    }
+                    tr.pushCategories(db.bookDao().getAll())
+                    tr.precacheAll()
+                }
+                _toastMessage.value = if (ok) "Sent & optimized: $msg" else "Send failed: $msg"
+            }.onFailure {
+                _toastMessage.value = "Error: ${it.message}"
+            }
+            tmpIn.delete()
+            tmpOut.delete()
+            _busyMessage.value = null
+        }
+    }
+
+    fun sendOptimizedWallpaper(uri: Uri, activateNow: Boolean) {
+        viewModelScope.launch {
+            _busyMessage.value = "Optimizing sleep screen (684×1216 E-Ink)..."
+            val ctx = getApplication<Application>()
+            val rawName = (queryDisplayName(ctx, uri) ?: "sleep_${System.currentTimeMillis()}.jpg")
+                .substringBeforeLast('.') + ".jpg"
+            val tmpFile = File(ctx.cacheDir, rawName)
+            runCatching {
+                val bytes = withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Cannot read image")
+                }
+                val optBytes = EpubOptimizer.optimizeWallpaperForEink(bytes, isPng = false)
+                withContext(Dispatchers.IO) { tmpFile.writeBytes(optBytes) }
+                val tr = activeTransport()
+                val (ok, msg) = tr.uploadFile("wallpapers", "", rawName, tmpFile)
+                if (ok && activateNow) {
+                    tr.saveSettings(mapOf("selected_wallpaper" to rawName, "sleep_style" to "1"))
+                }
+                _settings.value = tr.fetchSettings()
+                _toastMessage.value = if (ok) "Sleep screen uploaded: $rawName" else "Upload failed: $msg"
+            }.onFailure {
+                _toastMessage.value = "Wallpaper error: ${it.message}"
+            }
+            tmpFile.delete()
+            _busyMessage.value = null
+        }
+    }
+
+    fun uploadGenericAsset(uri: Uri, dest: String) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val name = queryDisplayName(ctx, uri) ?: "asset_${System.currentTimeMillis()}"
+            _busyMessage.value = "Uploading $name to /$dest/..."
+            val tmpFile = File(ctx.cacheDir, name)
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                        tmpFile.outputStream().use { out -> inp.copyTo(out) }
+                    } ?: error("Cannot open file")
+                }
+                val tr = activeTransport()
+                val (ok, msg) = tr.uploadFile(dest, "", name, tmpFile)
+                _settings.value = tr.fetchSettings()
+                _toastMessage.value = if (ok) "Uploaded $name" else "Failed: $msg"
+            }.onFailure {
+                _toastMessage.value = "Upload error: ${it.message}"
+            }
+            tmpFile.delete()
+            _busyMessage.value = null
+        }
+    }
+
+    fun applyDeviceSettings(pairs: Map<String, String>) {
+        viewModelScope.launch {
+            val tr = activeTransport()
+            val ok = tr.saveSettings(pairs)
+            if (ok) _settings.value = tr.fetchSettings()
+            _toastMessage.value = if (ok) "Settings applied to Metalio E-Ink 4 Plus" else "Settings require Wi-Fi connection"
+        }
+    }
+
+    fun loadFs(root: String, dir: String) {
+        viewModelScope.launch {
+            val (items, folders) = activeTransport().listFs(root, dir)
+            _fsItems.value = items.sortedWith(compareByDescending<RemoteFsItem> { it.isDir }.thenBy { it.name.lowercase() })
+            _fsFolders.value = folders
+        }
+    }
+
+    fun loadScreenshots() {
+        viewModelScope.launch {
+            val (items, _) = activeTransport().listFs("screenshots", "")
+            val sorted = items.filter { !it.isDir }.sortedByDescending { it.name.lowercase() }
+            if (sorted.isNotEmpty() || _deviceStatus.value.connected) {
+                _screenshots.value = sorted
+                saveCachedMediaList("cache_screenshots", sorted)
+            }
+        }
+    }
+
+    fun loadWallpapers() {
+        viewModelScope.launch {
+            val (items, _) = activeTransport().listFs("wallpapers", "")
+            val sorted = items.filter { !it.isDir }.sortedBy { it.name.lowercase() }
+            if (sorted.isNotEmpty() || _deviceStatus.value.connected) {
+                _wallpapers.value = sorted
+                saveCachedMediaList("cache_wallpapers", sorted)
+            }
+        }
+    }
+
+    fun clearLocalMediaCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            File(ctx.filesDir, "media_cache").deleteRecursively()
+            File(ctx.filesDir, "book_covers").deleteRecursively()
+            val all = db.bookDao().getAll()
+            if (all.isNotEmpty()) {
+                db.bookDao().upsertAll(all.map { it.copy(localCoverPath = "") })
+            }
+            _toastMessage.value = "Cleared local cover & media cache"
+        }
+    }
+
+    private fun saveCachedDeviceStatus(st: DeviceStatus, ts: Long) {
+        prefs.edit()
+            .putLong("cache_last_sync_ts", ts)
+            .putInt("cache_battery", st.battery)
+            .putInt("cache_books_count", st.booksCount)
+            .putInt("cache_today_min", st.todayMin)
+            .putInt("cache_streak", st.streak)
+            .putString("cache_mode", st.mode)
+            .apply()
+    }
+
+    private fun loadCachedDeviceStatus(): DeviceStatus {
+        val ts = prefs.getLong("cache_last_sync_ts", 0L)
+        if (ts == 0L) return DeviceStatus()
+        return DeviceStatus(
+            connected = false,
+            transportLabel = "Offline · Cached Snapshot",
+            mode = prefs.getString("cache_mode", "").orEmpty(),
+            battery = prefs.getInt("cache_battery", -1),
+            booksCount = prefs.getInt("cache_books_count", 0),
+            todayMin = prefs.getInt("cache_today_min", 0),
+            streak = prefs.getInt("cache_streak", 0)
+        )
+    }
+
+    private fun saveCachedSettings(s: DeviceSettingsSnapshot) {
+        runCatching {
+            val o = JSONObject().apply {
+                put("sleep_style", s.sleepStyle)
+                put("selected_wallpaper", s.selectedWallpaper)
+                put("lock_show_clock", s.lockShowClock)
+                put("lock_show_progress", s.lockShowProgress)
+                put("lock_show_owner", s.lockShowOwner)
+                put("lock_show_battery", s.lockShowBattery)
+                put("owner_name", s.ownerName)
+                put("owner_contact", s.ownerContact)
+                put("owner_message", s.ownerMessage)
+                put("reading_font", s.readingFont)
+                put("ui_font", s.uiFont)
+                put("daily_goal_min", s.dailyGoalMin)
+                put("yearly_book_goal", s.yearlyBookGoal)
+                put("standby_min", s.standbyMin)
+                put("poweroff_min", s.poweroffMin)
+                put("cpu_mode", s.cpuMode)
+                put("kosync_enabled", s.kosyncEnabled)
+                put("kosync_url", s.kosyncUrl)
+                put("kosync_user", s.kosyncUser)
+                put("kosync_match_filename", s.kosyncMatchFilename)
+                put("available_fonts", JSONArray(s.availableFonts))
+                put("available_wallpapers", JSONArray(s.availableWallpapers))
+                put("available_dicts", JSONArray(s.availableDicts))
+            }
+            prefs.edit().putString("cache_settings_json", o.toString()).apply()
+        }
+    }
+
+    private fun loadCachedSettings(): DeviceSettingsSnapshot? {
+        val raw = prefs.getString("cache_settings_json", null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            fun arr(key: String): List<String> {
+                val a = o.optJSONArray(key) ?: return emptyList()
+                return (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) }
+            }
+            DeviceSettingsSnapshot(
+                sleepStyle = o.optInt("sleep_style", 0),
+                selectedWallpaper = o.optString("selected_wallpaper", ""),
+                lockShowClock = o.optBoolean("lock_show_clock", true),
+                lockShowProgress = o.optBoolean("lock_show_progress", true),
+                lockShowOwner = o.optBoolean("lock_show_owner", false),
+                lockShowBattery = o.optBoolean("lock_show_battery", true),
+                ownerName = o.optString("owner_name", ""),
+                ownerContact = o.optString("owner_contact", ""),
+                ownerMessage = o.optString("owner_message", ""),
+                readingFont = o.optString("reading_font", "UnifiedReader-AllInOne.ttf"),
+                uiFont = o.optString("ui_font", "NotoSans-Regular.ttf"),
+                dailyGoalMin = o.optInt("daily_goal_min", 30),
+                yearlyBookGoal = o.optInt("yearly_book_goal", 24),
+                standbyMin = o.optInt("standby_min", 5),
+                poweroffMin = o.optInt("poweroff_min", 60),
+                cpuMode = o.optInt("cpu_mode", 0),
+                kosyncEnabled = o.optBoolean("kosync_enabled", false),
+                kosyncUrl = o.optString("kosync_url", "https://sync.koreader.rocks"),
+                kosyncUser = o.optString("kosync_user", ""),
+                kosyncMatchFilename = o.optBoolean("kosync_match_filename", false),
+                availableFonts = arr("available_fonts"),
+                availableWallpapers = arr("available_wallpapers"),
+                availableDicts = arr("available_dicts")
+            )
+        }.getOrNull()
+    }
+
+    private fun saveCachedMediaList(key: String, list: List<RemoteFsItem>) {
+        runCatching {
+            val a = JSONArray()
+            list.forEach { item ->
+                a.put(JSONObject().apply {
+                    put("name", item.name)
+                    put("isDir", item.isDir)
+                    put("kb", item.kb)
+                })
+            }
+            prefs.edit().putString(key, a.toString()).apply()
+        }
+    }
+
+    private fun loadCachedMediaList(key: String): List<RemoteFsItem> {
+        val raw = prefs.getString(key, null) ?: return emptyList()
+        return runCatching {
+            val a = JSONArray(raw)
+            (0 until a.length()).map { i ->
+                val o = a.getJSONObject(i)
+                RemoteFsItem(
+                    name = o.optString("name", ""),
+                    isDir = o.optBoolean("isDir", false),
+                    kb = o.optLong("kb", 0L)
+                )
+            }.filter { it.name.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun loadMediaLists() {
+        loadWallpapers()
+        loadScreenshots()
+    }
+
+    suspend fun loadMediaPreviewBitmap(root: String, fileName: String, forceRefresh: Boolean = false): ImageBitmap? {
+        val ctx = getApplication<Application>()
+        return MediaImageDecoder.loadOrDecode(ctx, "${root}_$fileName", forceRefresh) {
+            activeTransport().downloadFsBytes(root, fileName)
+        }
+    }
+
+    fun saveImageToPhoneGallery(root: String, fileName: String, onSavedUri: ((Uri) -> Unit)? = null) {
+        viewModelScope.launch {
+            _busyMessage.value = "Saving $fileName to Phone Gallery..."
+            val ctx = getApplication<Application>()
+            val bytes = activeTransport().downloadFsBytes(root, fileName)
+            if (bytes == null || bytes.isEmpty()) {
+                _busyMessage.value = null
+                _toastMessage.value = "Failed to download $fileName"
+                return@launch
+            }
+            val savedUri = withContext(Dispatchers.IO) {
+                runCatching {
+                    val lower = fileName.lowercase()
+                    val mime = when {
+                        lower.endsWith(".png") -> "image/png"
+                        lower.endsWith(".bmp") -> "image/bmp"
+                        else -> "image/jpeg"
+                    }
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime)
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/AvocadoCompanion")
+                    }
+                    val uri = ctx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: return@runCatching null
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    uri
+                }.getOrNull()
+            }
+            _busyMessage.value = null
+            if (savedUri != null) {
+                _toastMessage.value = "Saved to Pictures/AvocadoCompanion/$fileName"
+                onSavedUri?.invoke(savedUri)
+            } else {
+                _toastMessage.value = "Failed saving image to MediaStore"
+            }
+        }
+    }
+
+    fun deleteMediaFile(root: String, fileName: String) {
+        viewModelScope.launch {
+            val tr = activeTransport()
+            if (tr.deleteFs(root, fileName)) {
+                MediaImageDecoder.evict(getApplication(), "${root}_$fileName")
+                if (root == "screenshots") loadScreenshots()
+                if (root == "wallpapers") loadWallpapers()
+                _settings.value = tr.fetchSettings()
+                _toastMessage.value = "Deleted $fileName"
+            } else {
+                _toastMessage.value = "Failed to delete $fileName"
+            }
+        }
+    }
+
+    fun mkdirFs(root: String, dir: String, reloadDir: String) {
+        viewModelScope.launch {
+            if (activeTransport().mkdir(root, dir)) {
+                loadFs(root, reloadDir)
+                _toastMessage.value = "Created folder"
+            }
+        }
+    }
+
+    fun deleteFs(root: String, path: String, reloadDir: String) {
+        viewModelScope.launch {
+            if (activeTransport().deleteFs(root, path)) {
+                loadFs(root, reloadDir)
+                _toastMessage.value = "Deleted $path"
+            } else {
+                _toastMessage.value = "Delete failed (folder may not be empty)"
+            }
+        }
+    }
+
+    fun exportClippingsText(list: List<ClippingEntity>): String = TsvSyncCodec.formatMyClippingsTxt(list)
+
+    private fun queryDisplayName(ctx: Context, uri: Uri): String? =
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+}

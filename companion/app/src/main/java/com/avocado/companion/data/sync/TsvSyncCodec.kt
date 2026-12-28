@@ -1,0 +1,193 @@
+package com.avocado.companion.data.sync
+
+import com.avocado.companion.data.local.BookEntity
+import com.avocado.companion.data.local.ClippingEntity
+import com.avocado.companion.data.local.DailyStatEntity
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+
+data class CategoryRow(
+    val relPath: String,
+    val category: String,
+    val series: String = "",
+    val seriesIndex: Float = 0f,
+    val genres: String = ""
+)
+
+data class ParsedPosRecord(
+    val bookPath: String = "",
+    val bookTitle: String = "",
+    val progressPct: Int = 0,
+    val finished: Boolean = false,
+    val readingSeconds: Long = 0L,
+    val updatedTs: Long = 0L,
+    val bookmarkCount: Int = 0,
+    val highlights: List<ParsedHighlight> = emptyList()
+)
+
+data class ParsedHighlight(
+    val chapterIdx: Int,
+    val pageIdx: Int,
+    val text: String,
+    val createdTs: Long = 0L
+)
+
+object TsvSyncCodec {
+
+    private fun sanitizeTsv(s: String): String =
+        s.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
+
+    fun parseCategoriesTsv(text: String): List<CategoryRow> {
+        val out = mutableListOf<CategoryRow>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trimEnd('\r')
+            if (line.isBlank() || line.startsWith("#")) continue
+            val cols = line.split('\t')
+            if (cols.size < 2 || cols[0].isBlank()) continue
+            out += CategoryRow(
+                relPath = cols[0].trim(),
+                category = cols[1].trim().ifEmpty { "Uncategorized" },
+                series = cols.getOrNull(2)?.trim().orEmpty(),
+                seriesIndex = cols.getOrNull(3)?.toFloatOrNull() ?: 0f,
+                genres = cols.getOrNull(4)?.trim().orEmpty()
+            )
+        }
+        return out
+    }
+
+    fun serializeCategoriesTsv(books: List<BookEntity>): String = buildString {
+        append("# avocado categories v1\n")
+        for (b in books) {
+            append(sanitizeTsv(b.relPath)).append('\t')
+                .append(sanitizeTsv(b.category.ifBlank { "Uncategorized" })).append('\t')
+                .append(sanitizeTsv(b.series)).append('\t')
+                .append(b.seriesIndex).append('\t')
+                .append(sanitizeTsv(b.genresCsv)).append('\n')
+        }
+    }
+
+    fun parseReadingStatsTsv(text: String): List<DailyStatEntity> {
+        val out = mutableListOf<DailyStatEntity>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trimEnd('\r')
+            if (line.isBlank() || line.startsWith("#") || line.startsWith("DONE\t")) continue
+            val cols = line.split('\t')
+            if (cols.size < 3 || cols[0].length != 10) continue
+            out += DailyStatEntity(
+                dateKey = cols[0],
+                minutes = cols[1].toIntOrNull() ?: 0,
+                pages = cols[2].toIntOrNull() ?: 0,
+                booksFinished = cols.getOrNull(3)?.toIntOrNull() ?: 0
+            )
+        }
+        return out
+    }
+
+    fun parsePosFile(text: String): ParsedPosRecord {
+        var path = ""
+        var title = ""
+        var pct = 0
+        var fin = false
+        var secs = 0L
+        var ts = 0L
+        var bmk = 0
+        val hls = mutableListOf<ParsedHighlight>()
+        for (raw in text.lineSequence()) {
+            val line = raw.trimEnd('\r')
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val k = line.substring(0, eq)
+            val v = line.substring(eq + 1)
+            when (k) {
+                "path" -> path = v
+                "title" -> title = v
+                "progress" -> pct = v.toIntOrNull() ?: 0
+                "finished" -> fin = (v.toIntOrNull() ?: 0) != 0
+                "seconds" -> secs = v.toLongOrNull() ?: 0L
+                "updated_ts" -> ts = v.toLongOrNull() ?: 0L
+                "bookmark" -> bmk++
+                "highlight_c" -> {
+                    val parts = v.split('|', limit = 7)
+                    if (parts.size == 7) {
+                        hls += ParsedHighlight(
+                            chapterIdx = parts[0].toIntOrNull() ?: 0,
+                            pageIdx = parts[1].toIntOrNull() ?: 0,
+                            createdTs = parts[5].toLongOrNull() ?: 0L,
+                            text = parts[6]
+                        )
+                    }
+                }
+                "highlight_w" -> {
+                    val parts = v.split('|', limit = 6)
+                    if (parts.size == 6) {
+                        hls += ParsedHighlight(
+                            chapterIdx = parts[0].toIntOrNull() ?: 0,
+                            pageIdx = parts[1].toIntOrNull() ?: 0,
+                            text = parts[5]
+                        )
+                    }
+                }
+                "highlight" -> {
+                    val parts = v.split('|', limit = 4)
+                    if (parts.size == 4) {
+                        hls += ParsedHighlight(
+                            chapterIdx = parts[0].toIntOrNull() ?: 0,
+                            pageIdx = parts[1].toIntOrNull() ?: 0,
+                            text = parts[3]
+                        )
+                    }
+                }
+            }
+        }
+        return ParsedPosRecord(path, title, pct, fin || pct >= 100, secs, ts, bmk, hls)
+    }
+
+    fun formatMyClippingsTxt(clippings: List<ClippingEntity>): String = buildString {
+        if (clippings.isEmpty()) {
+            append("# No highlights or clippings yet.\r\n")
+            return@buildString
+        }
+        for (c in clippings) {
+            append(c.bookTitle.ifBlank { "Book" }).append("\r\n")
+            append("- Your Highlight on Chapter ").append(c.chapterIdx + 1)
+                .append(" | Page ").append(c.pageIdx + 1).append("\r\n\r\n")
+            append(c.text).append("\r\n==========\r\n")
+        }
+    }
+
+    /** Exact FNV-1a 64-bit filename hash matching Avocado C++ BookProgressStore::hash_book_filename. */
+    fun fnv1a64FilenameHex(fileName: String): String {
+        var h = -0x340d631b7bdddcdbL // 14695981039346656037ULL unsigned
+        val bytes = fileName.toByteArray(Charsets.UTF_8)
+        for (b in bytes) {
+            h = h xor (b.toLong() and 0xFFL)
+            h *= 1099511628211L
+        }
+        return "%016x".format(h)
+    }
+
+    /** Exact KOReader partialMD5 algorithm matching KoSyncClient::document_partial_md5. */
+    fun koreaderPartialMd5(file: File): String {
+        if (!file.exists()) return ""
+        val md = MessageDigest.getInstance("MD5")
+        val buf = ByteArray(1024)
+        RandomAccessFile(file, "r").use { raf ->
+            val len = raf.length()
+            for (i in -1..10) {
+                val off = if (i < 0) 0L else (1024L shl (2 * i))
+                if (off >= len) break
+                raf.seek(off)
+                val got = raf.read(buf)
+                if (got <= 0) break
+                md.update(buf, 0, got)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun md5Hex(input: String): String {
+        val md = MessageDigest.getInstance("MD5")
+        return md.digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+}
