@@ -419,9 +419,21 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     }
 
     if (!is_authorized(headers, target)) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now_ms < auth_lockout_until_ms_.load(std::memory_order_relaxed)) {
+            send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
+            return;
+        }
+        const int fails = auth_fail_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (fails >= 5) {
+            auth_lockout_until_ms_.store(now_ms + 2000, std::memory_order_relaxed);
+            auth_fail_streak_.store(0, std::memory_order_relaxed);
+        }
         send_response(fd, 401, "Unauthorized", "text/plain", "Pairing token required");
         return;
     }
+    auth_fail_streak_.store(0, std::memory_order_relaxed);
 
     const std::string te_hdr = lower_ascii(header_value(headers, "transfer-encoding"));
     if (te_hdr.find("chunked") != std::string::npos) {
@@ -554,7 +566,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         fs::path base = resolve_root_dir(root);
         fs::path cur = rel.empty() ? base : (base / rel);
         std::vector<std::string> all_folders;
-        if (fs::exists(base, ec) && fs::is_directory(base, ec)) {
+        const bool want_folders = rel.empty() || query_param(target, "folders") == "1";
+        if (want_folders && fs::exists(base, ec) && fs::is_directory(base, ec)) {
             std::error_code rit_ec;
             auto rit = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, rit_ec);
             for (; !rit_ec && rit != fs::recursive_directory_iterator() && all_folders.size() < 64; rit.increment(rit_ec)) {

@@ -60,7 +60,8 @@ void AvocadoApp::set_power_mode(CpuPowerMode mode) {
             if (transfer_mode_ == 1 || transfer_mode_ == 2) transfer_mode_ = 0;
         }
         if (hal_.wifi_enabled()) {
-            hal_.set_wifi_enabled(false);
+            if (hal_.epd_busy()) pending_wifi_off_ = true;
+            else hal_.set_wifi_enabled(false);
         }
         if (hal_.ble_pager_enabled()) {
             hal_.set_ble_pager_enabled(false);
@@ -566,6 +567,10 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
 
+    if (pending_wifi_off_ && !hal_.epd_busy()) {
+        pending_wifi_off_ = false;
+        hal_.set_wifi_enabled(false);
+    }
     audio_player_.tick(now_ms);
     const bool now_playing = audio_player_.state().playing;
     const int now_track = audio_player_.is_open() ? audio_player_.state().track_idx : -1;

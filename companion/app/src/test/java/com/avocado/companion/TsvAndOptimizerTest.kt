@@ -167,4 +167,13 @@ class TsvAndOptimizerTest {
         assertEquals("Desert planet Arrakis.", merged.description)
         assertTrue(shouldWriteBack)
     }
+
+    @Test
+    fun subfolderFnv1aHashMatchesFirmware() {
+        val hSub = TsvSyncCodec.fnv1a64FilenameHex("Fantasy/Mistborn.epub")
+        val hBase = TsvSyncCodec.fnv1a64FilenameHex("Mistborn.epub")
+        assertEquals(16, hSub.length)
+        assertTrue(hSub != hBase)
+        assertEquals("2f4720c7471022b4", hSub)
+    }
 }

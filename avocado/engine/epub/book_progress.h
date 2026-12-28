@@ -101,7 +101,8 @@ public:
     // Fast cached summary for Home/Library sorting without re-opening every .pos file on SD.
     bool get_summary(const std::string& book_path, uint8_t& out_pct, uint64_t& out_ts,
                      uint16_t* out_bookmarks = nullptr, bool* out_started = nullptr,
-                     bool* out_finished = nullptr) const;
+                     bool* out_finished = nullptr, uint32_t* out_reading_seconds = nullptr,
+                     uint16_t* out_highlights = nullptr) const;
     void cache_summary(const std::string& book_path, uint8_t pct, uint64_t ts) const;
     // Scan settings/books/ once into RAM so Library open/paging does zero FatFS fopen() for unread books.
     void preload_dir() const;
@@ -133,6 +134,8 @@ private:
         uint8_t pct = 0;
         uint64_t ts = 0;
         uint16_t bookmark_count = 0;
+        uint32_t reading_seconds = 0;
+        uint16_t highlight_count = 0;
         bool started = false;
         bool finished = false;
         bool exists = false;

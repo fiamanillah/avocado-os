@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
@@ -114,11 +115,16 @@ fun parseWifiUrlAndToken(raw: String): Pair<String, String> {
     return base to tok
 }
 
+class PairingTokenRequiredException : java.io.IOException("Pairing token required")
+
 interface DeviceTransport {
     val label: String
     suspend fun ping(): DeviceStatus?
+    suspend fun pingResult(): Result<DeviceStatus> =
+        ping()?.let { Result.success(it) } ?: Result.failure(java.io.IOException("Device not reachable via $label"))
     suspend fun fetchLibrary(offset: Int = 0, limit: Int = 20): List<BookEntity>
     suspend fun fetchClippings(): List<ClippingEntity>
+    suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = Result.success(fetchClippings())
     suspend fun fetchStats(): List<DailyStatEntity>
     suspend fun pushCategories(books: List<BookEntity>): Boolean
     suspend fun deleteClipping(bookRelPath: String, highlightIdx: Int): Boolean
@@ -136,7 +142,16 @@ interface DeviceTransport {
     suspend fun pushBookProgress(bookRelPath: String, pct: Int, ch: Int, pg: Int, ts: Long): Boolean = false
     suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? = null
     suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean = false
+    suspend fun pushBookMetadataBatch(items: List<Pair<String, DeviceBookMeta>>): Boolean {
+        var allOk = true
+        for ((rel, meta) in items) {
+            if (!pushBookMetadata(rel, meta)) allOk = false
+        }
+        return allOk
+    }
     suspend fun fetchBookCoverBytes(relPath: String): ByteArray? = null
+    suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
+        fetchBookMetadata(relPath) to fetchBookCoverBytes(relPath)
     suspend fun fetchPlugins(): List<PluginInfoDto> = emptyList()
     suspend fun installPluginFromUrl(id: String, name: String, version: String, desc: String, elfUrl: String): Boolean = false
     suspend fun removePlugin(id: String): Boolean = false
@@ -165,19 +180,28 @@ class WifiDeviceTransport(
     }
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    override suspend fun ping(): DeviceStatus? = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/status") ?: return@withContext null
-        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
-        DeviceStatus(
-            connected = true,
-            transportLabel = "Wi-Fi · ${baseUrl()}",
-            mode = obj["mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-            battery = obj["battery"]?.jsonPrimitive?.intOrNull ?: -1,
-            booksCount = obj["books"]?.jsonPrimitive?.intOrNull ?: 0,
-            todayMin = obj["today_min"]?.jsonPrimitive?.intOrNull ?: 0,
-            streak = obj["streak"]?.jsonPrimitive?.intOrNull ?: 0
-        )
+    override suspend fun pingResult(): Result<DeviceStatus> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = reqBuilder("${baseUrl()}/api/status").get().build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw PairingTokenRequiredException()
+                if (!resp.isSuccessful) error("HTTP ${resp.code} from ${baseUrl()}")
+                val body = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(body).jsonObject
+                DeviceStatus(
+                    connected = true,
+                    transportLabel = "Wi-Fi · ${baseUrl()}",
+                    mode = obj["mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    battery = obj["battery"]?.jsonPrimitive?.intOrNull ?: -1,
+                    booksCount = obj["books"]?.jsonPrimitive?.intOrNull ?: 0,
+                    todayMin = obj["today_min"]?.jsonPrimitive?.intOrNull ?: 0,
+                    streak = obj["streak"]?.jsonPrimitive?.intOrNull ?: 0
+                )
+            }
+        }
     }
+
+    override suspend fun ping(): DeviceStatus? = pingResult().getOrNull()
 
     override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> = withContext(Dispatchers.IO) {
         val url = if (limit > 0) "${baseUrl()}/api/library?offset=$offset&limit=$limit" else "${baseUrl()}/api/library"
@@ -208,26 +232,31 @@ class WifiDeviceTransport(
         }
     }
 
-    override suspend fun fetchClippings(): List<ClippingEntity> = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/clippings") ?: return@withContext emptyList()
-        val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return@withContext emptyList()
-        arr.mapNotNull { el ->
-            val o = el.jsonObject
-            val txt = o["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            ClippingEntity(
-                bookRelPath = o["rel_path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                bookTitle = o["book_title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                highlightIdx = o["highlight_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                text = txt,
-                note = o["note"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                createdTs = o["created_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                source = "device"
-            )
+    override suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = withContext(Dispatchers.IO) {
+        val body = get("${baseUrl()}/api/clippings")
+            ?: return@withContext Result.failure(java.io.IOException("Failed to fetch clippings"))
+        runCatching {
+            val arr = json.parseToJsonElement(body).jsonArray
+            arr.mapNotNull { el ->
+                val o = el.jsonObject
+                val txt = o["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                ClippingEntity(
+                    bookRelPath = o["rel_path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    bookTitle = o["book_title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                    pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                    highlightIdx = o["highlight_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                    text = txt,
+                    note = o["note"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    createdTs = o["created_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    source = "device"
+                )
+            }
         }
     }
+
+    override suspend fun fetchClippings(): List<ClippingEntity> = fetchClippingsResult().getOrDefault(emptyList())
 
     override suspend fun fetchStats(): List<DailyStatEntity> = withContext(Dispatchers.IO) {
         val body = get("${baseUrl()}/api/stats") ?: return@withContext emptyList()
@@ -567,11 +596,31 @@ class UsbOtgDeviceTransport(
 
     private fun writeText(dir: DocumentFile, fileName: String, text: String): Boolean {
         return runCatching {
+            val tmpName = "$fileName.tmp"
+            dir.findFile(tmpName)?.delete()
+            val tmp = dir.createFile("application/octet-stream", tmpName) ?: return false
+            val out = context.contentResolver.openOutputStream(tmp.uri) ?: run {
+                tmp.delete()
+                return false
+            }
+            out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
             dir.findFile(fileName)?.delete()
-            val f = dir.createFile("application/octet-stream", fileName) ?: return false
-            context.contentResolver.openOutputStream(f.uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            if (!tmp.renameTo(fileName)) {
+                val f = dir.createFile("application/octet-stream", fileName) ?: return false
+                val out2 = context.contentResolver.openOutputStream(f.uri) ?: return false
+                out2.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                tmp.delete()
+            }
             true
         }.getOrDefault(false)
+    }
+
+    private fun posHashForRel(relPath: String, posMap: Map<String, ParsedPosRecord>? = null): String {
+        val norm = relPath.replace('\\', '/').trimStart('/')
+        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+        if (posMap == null || posMap.containsKey(relHash)) return relHash
+        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
+        return if (posMap.containsKey(baseHash)) baseHash else relHash
     }
 
     override suspend fun ping(): DeviceStatus? = withContext(Dispatchers.IO) {
@@ -626,7 +675,7 @@ class UsbOtgDeviceTransport(
             .let { list -> if (limit > 0) list.drop(offset.coerceAtLeast(0)).take(limit) else list }
 
         sliced.map { (child, nm, rel) ->
-            val hash = TsvSyncCodec.fnv1a64FilenameHex(nm)
+            val hash = posHashForRel(rel, posMap)
             val pos = posMap[hash]
             val cr = catRows[rel]
             BookEntity(
@@ -691,8 +740,10 @@ class UsbOtgDeviceTransport(
     override suspend fun deleteClipping(bookRelPath: String, highlightIdx: Int): Boolean =
         withContext(Dispatchers.IO) {
             val r = rootDoc() ?: return@withContext false
-            val fname = bookRelPath.substringAfterLast('/')
-            val hash = TsvSyncCodec.fnv1a64FilenameHex(fname)
+            val norm = bookRelPath.replace('\\', '/').trimStart('/')
+            val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+            val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
+            val hash = if (findPath(r, "metalio/e-ink/settings/books/$relHash.pos") != null) relHash else baseHash
             val posDoc = findPath(r, "metalio/e-ink/settings/books/$hash.pos") ?: return@withContext false
             val raw = readText(posDoc) ?: return@withContext false
             var seen = 0
@@ -706,10 +757,12 @@ class UsbOtgDeviceTransport(
 
     override suspend fun deleteBookSync(bookRelPath: String): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
-        val fname = bookRelPath.substringAfterLast('/')
-        val hash = TsvSyncCodec.fnv1a64FilenameHex(fname)
+        val norm = bookRelPath.replace('\\', '/').trimStart('/')
+        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
         var ok = false
-        if (findPath(r, "metalio/e-ink/settings/books/$hash.pos")?.delete() == true) ok = true
+        if (findPath(r, "metalio/e-ink/settings/books/$relHash.pos")?.delete() == true) ok = true
+        if (baseHash != relHash && findPath(r, "metalio/e-ink/settings/books/$baseHash.pos")?.delete() == true) ok = true
         val sdrDir = bookRelPath.substringBeforeLast('.') + ".sdr"
         if (findPath(r, "books/$sdrDir")?.delete() == true) ok = true
         ok
@@ -725,11 +778,23 @@ class UsbOtgDeviceTransport(
         val targetPath = if (subdir.isBlank()) dest else "$dest/$subdir"
         val dir = ensureDir(r, targetPath) ?: return@withContext false to "Cannot create $targetPath"
         runCatching {
-            dir.findFile(fileName)?.delete()
-            val doc = dir.createFile("application/octet-stream", fileName)
+            val tmpName = "$fileName.tmp"
+            dir.findFile(tmpName)?.delete()
+            val tmpDoc = dir.createFile("application/octet-stream", tmpName)
                 ?: return@withContext false to "Failed creating file"
-            context.contentResolver.openOutputStream(doc.uri)?.use { out ->
-                file.inputStream().use { it.copyTo(out) }
+            val out = context.contentResolver.openOutputStream(tmpDoc.uri) ?: run {
+                tmpDoc.delete()
+                return@withContext false to "Failed opening USB output stream"
+            }
+            out.use { o -> file.inputStream().use { it.copyTo(o) } }
+            dir.findFile(fileName)?.delete()
+            if (!tmpDoc.renameTo(fileName)) {
+                val doc = dir.createFile("application/octet-stream", fileName)
+                    ?: return@withContext false to "Failed finalizing file"
+                val out2 = context.contentResolver.openOutputStream(doc.uri)
+                    ?: return@withContext false to "Failed opening final USB stream"
+                out2.use { o -> file.inputStream().use { it.copyTo(o) } }
+                tmpDoc.delete()
             }
             true to "Copied to /$targetPath/$fileName via USB"
         }.getOrElse { false to (it.message ?: "USB copy failed") }
@@ -787,9 +852,25 @@ class UsbOtgDeviceTransport(
 
     override suspend fun moveFs(root: String, src: String, dst: String): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
-        val doc = findPath(r, "$root/$src") ?: return@withContext false
-        val newName = dst.substringAfterLast('/')
-        doc.renameTo(newName)
+        val srcNorm = src.replace('\\', '/').trim('/')
+        val dstNorm = dst.replace('\\', '/').trim('/')
+        val doc = findPath(r, "$root/$srcNorm") ?: return@withContext false
+        val srcDir = srcNorm.substringBeforeLast('/', "")
+        val dstDir = dstNorm.substringBeforeLast('/', "")
+        val newName = dstNorm.substringAfterLast('/')
+        if (srcDir == dstDir) return@withContext doc.renameTo(newName)
+        if (!doc.isFile) return@withContext false
+        val targetDir = ensureDir(r, if (dstDir.isEmpty()) root else "$root/$dstDir") ?: return@withContext false
+        targetDir.findFile(newName)?.delete()
+        val dstDoc = targetDir.createFile("application/octet-stream", newName) ?: return@withContext false
+        val ok = runCatching {
+            val inp = context.contentResolver.openInputStream(doc.uri) ?: return@runCatching false
+            val out = context.contentResolver.openOutputStream(dstDoc.uri) ?: run { inp.close(); return@runCatching false }
+            inp.use { i -> out.use { o -> i.copyTo(o) } }
+            true
+        }.getOrDefault(false)
+        if (ok) doc.delete() else dstDoc.delete()
+        ok
     }
 
     override suspend fun deleteFs(root: String, path: String): Boolean = withContext(Dispatchers.IO) {
@@ -837,18 +918,20 @@ class UsbOtgDeviceTransport(
                 if (resp.isSuccessful) resp.body?.bytes() else null
             }
         }.getOrNull() ?: return@withContext false
-        if (elfBytes.size < 64) return@withContext false
+        if (elfBytes.size < 64 ||
+            elfBytes[0] != 0x7f.toByte() || elfBytes[1] != 'E'.code.toByte() ||
+            elfBytes[2] != 'L'.code.toByte() || elfBytes[3] != 'F'.code.toByte()
+        ) return@withContext false
         val pdir = ensureDir(r, "apps/$safeId") ?: return@withContext false
-        pdir.findFile("manifest.json")?.delete()
-        pdir.findFile("app.elf")?.delete()
-        val mf = pdir.createFile("application/json", "manifest.json") ?: return@withContext false
-        val ef = pdir.createFile("application/octet-stream", "app.elf") ?: return@withContext false
-        val mj = """{"id":"$safeId","name":"${name.replace("\"", "")}","version":"$version","description":"${desc.replace("\"", "")}","entry":"app.elf"}"""
-        runCatching {
-            context.contentResolver.openOutputStream(mf.uri)?.use { it.write(mj.toByteArray()) }
-            context.contentResolver.openOutputStream(ef.uri)?.use { it.write(elfBytes) }
+        val mj = """{"id":${JsonPrimitive(safeId)},"name":${JsonPrimitive(name)},"version":${JsonPrimitive(version)},"description":${JsonPrimitive(desc)},"entry":"app.elf"}"""
+        val okElf = runCatching {
+            pdir.findFile("app.elf")?.delete()
+            val ef = pdir.createFile("application/octet-stream", "app.elf") ?: return@runCatching false
+            val out = context.contentResolver.openOutputStream(ef.uri) ?: return@runCatching false
+            out.use { it.write(elfBytes) }
             true
         }.getOrDefault(false)
+        okElf && writeText(pdir, "manifest.json", mj)
     }
 
     override suspend fun removePlugin(id: String): Boolean = withContext(Dispatchers.IO) {
@@ -893,9 +976,12 @@ class UsbOtgDeviceTransport(
         ts: Long
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
-        val fname = bookRelPath.substringAfterLast('/')
-        val hash = TsvSyncCodec.fnv1a64FilenameHex(fname)
+        val norm = bookRelPath.replace('\\', '/').trimStart('/')
+        val fname = norm.substringAfterLast('/')
+        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(fname)
         val booksDir = ensureDir(r, "metalio/e-ink/settings/books") ?: return@withContext false
+        val hash = if (booksDir.findFile("$relHash.pos") != null || booksDir.findFile("$baseHash.pos") == null) relHash else baseHash
         val posDoc = booksDir.findFile("$hash.pos")
         val lines = readText(posDoc)?.lines()?.toMutableList() ?: mutableListOf(
             "path=/sdcard/books/$bookRelPath",
@@ -913,31 +999,53 @@ class UsbOtgDeviceTransport(
         writeText(booksDir, "$hash.pos", lines.filter { it.isNotBlank() }.joinToString("\n") + "\n")
     }
 
-    override suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? =
+    private fun countEntryBytes(zis: java.util.zip.ZipInputStream): Long {
+        val buf = ByteArray(4096)
+        var total = 0L
+        while (true) {
+            val n = zis.read(buf)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
+    override suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
         withContext(Dispatchers.IO) {
-            val r = rootDoc() ?: return@withContext null
-            val doc = findPath(r, "books/$relPath") ?: return@withContext null
+            val r = rootDoc() ?: return@withContext null to null
+            val doc = findPath(r, "books/$relPath") ?: return@withContext null to null
             if (!relPath.endsWith(".epub", ignoreCase = true)) {
                 val estPages = ((doc.length() + 1399L) / 1400L).toInt().coerceAtLeast(1)
-                return@withContext DeviceBookMeta(title = relPath.substringAfterLast('/').substringBeforeLast('.'), estimatedPages = estPages)
+                return@withContext DeviceBookMeta(title = relPath.substringAfterLast('/').substringBeforeLast('.'), estimatedPages = estPages) to null
             }
             runCatching {
                 var opfPath = ""
                 var opfXml = ""
                 var totalHtmlBytes = 0L
+                val images = mutableMapOf<String, ByteArray>()
+                var coverHint = ""
                 context.contentResolver.openInputStream(doc.uri)?.use { inp ->
                     java.util.zip.ZipInputStream(inp).use { zis ->
                         var e = zis.nextEntry
                         while (e != null) {
                             val nm = e.name.lowercase()
-                            if (e.name == "META-INF/container.xml") {
-                                val xml = zis.readBytes().toString(Charsets.UTF_8)
-                                opfPath = Regex("""full-path=["']([^"']+)["']""").find(xml)?.groupValues?.getOrNull(1).orEmpty()
-                            } else if ((opfPath.isNotEmpty() && e.name == opfPath) || (opfPath.isEmpty() && nm.endsWith(".opf"))) {
-                                opfXml = zis.readBytes().toString(Charsets.UTF_8)
-                            } else if (nm.endsWith(".html") || nm.endsWith(".xhtml") || nm.endsWith(".htm")) {
-                                val sz = e.size
-                                totalHtmlBytes += if (sz > 0) sz else zis.readBytes().size.toLong()
+                            when {
+                                e.name == "META-INF/container.xml" -> {
+                                    val xml = zis.readBytes().toString(Charsets.UTF_8)
+                                    opfPath = Regex("""full-path=["']([^"']+)["']""").find(xml)?.groupValues?.getOrNull(1).orEmpty()
+                                }
+                                (opfPath.isNotEmpty() && e.name == opfPath) || (opfPath.isEmpty() && nm.endsWith(".opf")) -> {
+                                    opfXml = zis.readBytes().toString(Charsets.UTF_8)
+                                    coverHint = Regex("""<meta[^>]*name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                        .find(opfXml)?.groupValues?.getOrNull(1).orEmpty()
+                                }
+                                nm.endsWith(".html") || nm.endsWith(".xhtml") || nm.endsWith(".htm") -> {
+                                    val sz = e.size
+                                    totalHtmlBytes += if (sz > 0) sz else countEntryBytes(zis)
+                                }
+                                nm.endsWith(".jpg") || nm.endsWith(".jpeg") || nm.endsWith(".png") -> {
+                                    if (e.size <= 1_500_000) images[e.name] = zis.readBytes()
+                                }
                             }
                             e = zis.nextEntry
                         }
@@ -951,7 +1059,7 @@ class UsbOtgDeviceTransport(
                     .findAll(opfXml).mapNotNull { it.groupValues[1].replace(Regex("<[^>]+>"), "").trim().takeIf(String::isNotBlank) }
                     .distinct().take(5).joinToString(", ")
                 val rawId = tag("dc:identifier").removePrefix("urn:isbn:").removePrefix("isbn:")
-                DeviceBookMeta(
+                val meta = DeviceBookMeta(
                     title = tag("dc:title"),
                     author = tag("dc:creator"),
                     language = tag("dc:language"),
@@ -962,25 +1070,44 @@ class UsbOtgDeviceTransport(
                     estimatedPages = ((totalHtmlBytes + 1399L) / 1400L).toInt().coerceAtLeast(1),
                     description = tag("dc:description").take(1400)
                 )
-            }.getOrNull()
+                val cover = images.entries.firstOrNull { (k, _) ->
+                    val kl = k.lowercase()
+                    (coverHint.isNotBlank() && kl.contains(coverHint.lowercase())) || kl.contains("cover")
+                }?.value ?: images.values.maxByOrNull { it.size }
+                meta to cover
+            }.getOrDefault(null to null)
         }
 
-    override suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean =
+    override suspend fun fetchBookMetadata(relPath: String): DeviceBookMeta? =
+        fetchBookMetadataAndCover(relPath).first
+
+    override suspend fun pushBookMetadataBatch(items: List<Pair<String, DeviceBookMeta>>): Boolean =
         withContext(Dispatchers.IO) {
+            if (items.isEmpty()) return@withContext true
             val r = rootDoc() ?: return@withContext false
             val settingsDir = ensureDir(r, "metalio/e-ink/settings") ?: return@withContext false
             fun clean(s: String) = s.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
-            val existingLines = readText(settingsDir.findFile("book_meta.tsv"))?.lines().orEmpty()
-                .filter { it.isNotBlank() && !it.startsWith("#") && !it.startsWith("$relPath\t") }
-            val newRow = listOf(
-                clean(relPath), clean(meta.title), clean(meta.author), clean(meta.language),
-                clean(meta.publisher), clean(meta.publishYear), clean(meta.isbn), clean(meta.genresCsv),
-                clean(meta.series), meta.seriesIndex.toString(), meta.estimatedPages.toString(),
-                clean(meta.description).take(1400)
-            ).joinToString("\t")
+            val byRel = linkedMapOf<String, String>()
+            readText(settingsDir.findFile("book_meta.tsv"))?.lines().orEmpty()
+                .filter { it.isNotBlank() && !it.startsWith("#") }
+                .forEach { line ->
+                    val key = line.substringBefore('\t')
+                    if (key.isNotBlank()) byRel[key] = line
+                }
+            for ((relPath, meta) in items) {
+                byRel[clean(relPath)] = listOf(
+                    clean(relPath), clean(meta.title), clean(meta.author), clean(meta.language),
+                    clean(meta.publisher), clean(meta.publishYear), clean(meta.isbn), clean(meta.genresCsv),
+                    clean(meta.series), meta.seriesIndex.toString(), meta.estimatedPages.toString(),
+                    clean(meta.description).take(1400)
+                ).joinToString("\t")
+            }
             val header = "# rel_path\ttitle\tauthor\tlanguage\tpublisher\tpublish_year\tisbn\tgenres\tseries\tseries_index\tpage_count\tdescription"
-            writeText(settingsDir, "book_meta.tsv", (listOf(header) + existingLines + newRow).joinToString("\n") + "\n")
+            writeText(settingsDir, "book_meta.tsv", (listOf(header) + byRel.values).joinToString("\n") + "\n")
         }
+
+    override suspend fun pushBookMetadata(relPath: String, meta: DeviceBookMeta): Boolean =
+        pushBookMetadataBatch(listOf(relPath to meta))
 
     override suspend fun fetchBookCoverBytes(relPath: String): ByteArray? = withContext(Dispatchers.IO) {
         if (!relPath.endsWith(".epub", ignoreCase = true)) return@withContext null

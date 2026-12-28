@@ -18,6 +18,7 @@ import com.avocado.companion.data.sync.DeviceSettingsSnapshot
 import com.avocado.companion.data.sync.DeviceStatus
 import com.avocado.companion.data.sync.DeviceTransport
 import com.avocado.companion.data.sync.KoSyncConfig
+import com.avocado.companion.data.sync.PairingTokenRequiredException
 import com.avocado.companion.data.sync.PluginInfoDto
 import com.avocado.companion.data.sync.RemoteFsItem
 import com.avocado.companion.data.sync.TsvSyncCodec
@@ -121,7 +122,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _isAutoDetecting = MutableStateFlow(false)
     val isAutoDetecting = _isAutoDetecting.asStateFlow()
 
-    private val _usbHardware = MutableStateFlow(DeviceDiscovery.probeUsbHardware(app, _usbTreeUri.value))
+    private val _usbHardware = MutableStateFlow(UsbHardwareProbe())
     val usbHardware = _usbHardware.asStateFlow()
 
     private val _koSyncConfig = MutableStateFlow(
@@ -148,7 +149,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val usbTransport = UsbOtgDeviceTransport(app) { _usbTreeUri.value }
 
+    private var backgroundPagingJob: kotlinx.coroutines.Job? = null
+
     init {
+        (app as? com.avocado.companion.AvocadoApp)?.wifiTokenProvider = { _wifiToken.value }
+        viewModelScope.launch(Dispatchers.IO) {
+            _usbHardware.value = DeviceDiscovery.probeUsbHardware(app, _usbTreeUri.value)
+        }
         autoDetectDevice(silentIfNotFound = true)
     }
 
@@ -177,9 +184,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return usbTransport.resolveDocumentUri(root, fileName)
         }
         if (_deviceStatus.value.connected) {
+            val (base, urlTok) = parseWifiUrlAndToken(_wifiUrl.value)
+            val tok = _wifiToken.value.trim().ifBlank { urlTok }
             val rEnc = java.net.URLEncoder.encode(root, "UTF-8")
             val pEnc = java.net.URLEncoder.encode(fileName, "UTF-8")
-            return "${_wifiUrl.value.trimEnd('/')}/api/fs/download?root=$rEnc&path=$pEnc"
+            val tq = if (tok.isNotBlank()) "&token=${java.net.URLEncoder.encode(tok, "UTF-8")}" else ""
+            return "$base/api/fs/download?root=$rEnc&path=$pEnc$tq"
         }
         return null
     }
@@ -276,18 +286,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 loadMediaLists()
                 _autoDetectNote.value = "Connected via ${st.transportLabel}"
                 _toastMessage.value = "Synced & cached locally via ${tr.label}"
-                // Pull remaining pages quietly + cache e-reader covers & metadata locally for offline access
-                viewModelScope.launch {
-                    var offset = devicePageSize
+                // Pull remaining pages quietly + prune removed books + cache covers & metadata locally
+                backgroundPagingJob?.cancel()
+                backgroundPagingJob = viewModelScope.launch {
+                    val collected = mutableListOf<String>()
+                    var okAll = true
+                    var offset = 0
                     while (true) {
-                        val pageRes = repo.syncLibraryPage(tr, offset = offset, limit = devicePageSize)
-                        val count = pageRes.getOrDefault(0)
-                        offset += count
+                        val pageRes = repo.syncLibraryPagePaths(tr, offset = offset, limit = devicePageSize)
+                        val paths = pageRes.getOrNull()
+                        if (paths == null) {
+                            okAll = false
+                            break
+                        }
+                        collected += paths
+                        offset += paths.size
                         devicePageOffset = offset
-                        if (count < devicePageSize) {
+                        if (paths.size < devicePageSize) {
                             _hasMoreDeviceBooks.value = false
                             break
                         }
+                    }
+                    if (okAll && collected.isNotEmpty()) {
+                        repo.pruneMissingDeviceBooks(collected)
                     }
                     repo.enrichAllBooks(tr, onlyMissing = true, allowOnlineFallback = true)
                 }
@@ -297,7 +318,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     connected = false,
                     transportLabel = if (_lastSyncTs.value > 0L) "Offline · Cached Snapshot" else "Disconnected"
                 )
-                _toastMessage.value = err.message ?: "Could not connect to e-reader (showing cached data)"
+                val msg = if (err is PairingTokenRequiredException) {
+                    _autoDetectNote.value = "Pairing token required — enter the 6-digit PIN shown on the e-reader"
+                    "Pairing token required — enter the 6-digit PIN from your e-reader"
+                } else {
+                    err.message ?: "Could not connect to e-reader (showing cached data)"
+                }
+                _toastMessage.value = msg
             }
             _busyMessage.value = null
         }
@@ -357,7 +384,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cleanUrl = serverUrl.trim().let {
             if (it.isBlank()) "https://sync.koreader.rocks"
             else if (it.startsWith("http://") || it.startsWith("https://")) it
-            else "http://$it"
+            else if (it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("127.") || it.startsWith("localhost")) "http://$it"
+            else "https://$it"
         }
         val cfg = KoSyncConfig(
             enabled = enabled,
@@ -518,12 +546,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (relPaths.isEmpty()) return
         viewModelScope.launch {
             _busyMessage.value = "Assigning ${relPaths.size} books to '$category'..."
-            for (rel in relPaths) {
-                repo.assignCategory(rel, category, transport = null)
-            }
-            if (_deviceStatus.value.connected) {
-                repo.pushAllCategories(activeTransport())
-            }
+            repo.batchAssignCategory(
+                relPaths = relPaths,
+                category = category,
+                transport = if (_deviceStatus.value.connected) activeTransport() else null
+            )
             _busyMessage.value = null
             _toastMessage.value = "Moved ${relPaths.size} books to '$category'"
         }
@@ -1048,6 +1075,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun queryDisplayName(ctx: Context, uri: Uri): String? =
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
+            if (!c.moveToFirst()) return@use null
+            val raw = c.getString(0)?.trim().orEmpty()
+            val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
+            leaf.replace(Regex("[^a-zA-Z0-9._ -]"), "_").takeIf { it.isNotBlank() && it != "." && it != ".." }
         }
 }

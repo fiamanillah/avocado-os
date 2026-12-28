@@ -18,18 +18,48 @@ class AvocadoApp : Application(), ImageLoaderFactory {
     val db by lazy { AppDatabase.get(this) }
     val repo by lazy { BookSyncRepository(db, coverCacheDir = filesDir.resolve("book_covers")) }
 
+    @Volatile
+    var wifiTokenProvider: () -> String = { "" }
+
+    @Volatile
+    private var cachedNetHandle: Long = -1L
+
+    @Volatile
+    private var cachedDeviceClient: OkHttpClient? = null
+
+    private fun currentDeviceClient(): OkHttpClient {
+        val net = DeviceDiscovery.findWifiNetwork(this)
+        val handle = net?.networkHandle ?: 0L
+        val existing = cachedDeviceClient
+        if (existing != null && handle == cachedNetHandle) return existing
+        val built = DeviceDiscovery.buildWifiClient(this, readSec = 20).newBuilder()
+            .dispatcher(Dispatcher().apply { maxRequests = 2; maxRequestsPerHost = 1 })
+            .addInterceptor { chain ->
+                val tok = wifiTokenProvider().trim()
+                val req = if (tok.isNotBlank() && chain.request().header("X-Avocado-Token") == null) {
+                    chain.request().newBuilder().header("X-Avocado-Token", tok).build()
+                } else {
+                    chain.request()
+                }
+                chain.proceed(req)
+            }
+            .build()
+        cachedNetHandle = handle
+        cachedDeviceClient = built
+        return built
+    }
+
     override fun newImageLoader(): ImageLoader {
         val internetClient = OkHttpClient.Builder()
             .dispatcher(Dispatcher().apply { maxRequests = 8; maxRequestsPerHost = 4 })
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
-        val deviceClient by lazy { DeviceDiscovery.buildWifiClient(this, readSec = 20) }
 
         val smartFactory = Call.Factory { req: Request ->
             val host = req.url.host
             val isPrivate = host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")
-            val client = if (isPrivate) deviceClient else internetClient
+            val client = if (isPrivate) currentDeviceClient() else internetClient
             client.newCall(req)
         }
         return ImageLoader.Builder(this)

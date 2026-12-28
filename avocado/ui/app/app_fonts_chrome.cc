@@ -138,6 +138,7 @@ void AvocadoApp::detach_all_ui_for_font_swap() {
         reader_prog_bar_ = nullptr;
         reader_bmk_icon_ = nullptr;
         reset_reader_zone_widgets();
+        if (screen_ == ScreenId::Calculator) hal_.close_plugin();
         lv_obj_clean(root_);
         cover_cache_.clear_pins();
     }

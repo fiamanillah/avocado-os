@@ -875,6 +875,7 @@ private:
     std::vector<std::pair<std::string, std::string>> incoming_cfg_;
     bool incoming_precache_all_ = false;
     bool incoming_dict_reload_ = false;
+    bool pending_wifi_off_ = false;
     std::string web_status_json_;
     std::deque<PrecacheJob> precache_jobs_;
 

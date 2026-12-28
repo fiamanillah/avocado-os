@@ -143,7 +143,7 @@ std::string WebDropServer::sanitize_filename(const std::string& raw) const {
     std::string name = fs::path(raw).filename().string();
     std::string clean;
     for (unsigned char uc : name) {
-        if (uc == '/' || uc == '\\' || uc < 0x20 || uc == 0x7F) continue;
+        if (uc == '/' || uc == '\\' || uc == '"' || uc == ';' || uc < 0x20 || uc == 0x7F) continue;
         clean.push_back(static_cast<char>(uc));
     }
     if (clean.empty() || clean == "." || clean == "..") return "";

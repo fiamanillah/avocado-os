@@ -200,23 +200,4 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     return true;
 }
 
-const esp_elfsym kPluginSyms[] = {
-    ESP_ELFSYM_EXPORT(__eqdf2),
-    ESP_ELFSYM_EXPORT(__gtdf2),
-    ESP_ELFSYM_EXPORT(__ltdf2),
-    ESP_ELFSYM_EXPORT(__nedf2),
-    ESP_ELFSYM_EXPORT(__gedf2),
-    ESP_ELFSYM_EXPORT(__floatsidf),
-    ESP_ELFSYM_EXPORT(__adddf3),
-    ESP_ELFSYM_EXPORT(__subdf3),
-    ESP_ELFSYM_EXPORT(__muldf3),
-    ESP_ELFSYM_EXPORT(__divdf3),
-    ESP_ELFSYM_EXPORT(__udivdi3),
-    ESP_ELFSYM_EXPORT(__umoddi3),
-    ESP_ELFSYM_EXPORT(__fixunsdfdi),
-    ESP_ELFSYM_END
-};
-
-std::once_flag s_plugin_syms_once;
-
 }  // namespace avocado

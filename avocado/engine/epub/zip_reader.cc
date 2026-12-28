@@ -164,8 +164,12 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
     if (it == entries_.end()) return false;
 
     const ZipEntry& e = it->second;
-    // Sanity guard against corrupt/absurd entries (>32 MB single chapter)
+    // Sanity guard against corrupt/absurd entries
+#ifdef AVOCADO_TARGET_ESP32S31
+    constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
+#else
     constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
+#endif
     if (e.uncomp_size > kMaxEntryBytes || e.comp_size > kMaxEntryBytes) return false;
 
     const uint64_t lhdr_off = static_cast<uint64_t>(e.local_hdr_offset);

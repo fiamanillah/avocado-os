@@ -114,7 +114,7 @@ fun LibraryScreen(
     }
 
     val cachedCoversCount = remember(books) {
-        books.count { it.localCoverPath.isNotBlank() && File(it.localCoverPath).exists() }
+        books.count { it.localCoverPath.isNotBlank() }
     }
 
     val filtered = remember(books, selectedCategory, search, sort) {

@@ -30,6 +30,9 @@ interface BookDao {
     @Query("UPDATE books SET category = :category, series = :series, seriesIndex = :seriesIndex WHERE relPath = :relPath")
     suspend fun updateCategory(relPath: String, category: String, series: String, seriesIndex: Float)
 
+    @Query("UPDATE books SET category = :category WHERE relPath IN (:relPaths)")
+    suspend fun updateCategoryBatch(relPaths: List<String>, category: String)
+
     @Query("UPDATE books SET progressPct = 0, readingSeconds = 0, finished = 0, bookmarkCount = 0, highlightCount = 0, syncedToServer = 0 WHERE relPath = :relPath")
     suspend fun clearSyncState(relPath: String)
 
@@ -71,6 +74,9 @@ interface ClippingDao {
 
     @Query("DELETE FROM clippings WHERE bookRelPath = :relPath")
     suspend fun deleteForBook(relPath: String)
+
+    @Query("DELETE FROM clippings WHERE bookRelPath IN (:relPaths)")
+    suspend fun deleteForBooks(relPaths: List<String>)
 
     @Query("DELETE FROM clippings WHERE id = :id")
     suspend fun deleteById(id: Long)

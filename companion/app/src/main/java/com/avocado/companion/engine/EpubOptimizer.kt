@@ -166,8 +166,10 @@ object EpubOptimizer {
                 writeStoredMimetype(zos, "application/epub+zip".toByteArray(Charsets.US_ASCII))
             }
         }
-        if (outputFile.exists()) outputFile.delete()
-        tmpOut.renameTo(outputFile)
+        if (!tmpOut.renameTo(outputFile)) {
+            tmpOut.copyTo(outputFile, overwrite = true)
+            tmpOut.delete()
+        }
 
         EpubOptimizationResult(
             outputFile = outputFile,

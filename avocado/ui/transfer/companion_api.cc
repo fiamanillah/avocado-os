@@ -209,10 +209,15 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
     auto esc = [](const std::string& s) { return WebDropServer::json_escape(s); };
     auto resolve_book_full = [&](const std::string& rel_or_full) -> std::string {
         if (rel_or_full.empty()) return "";
-        if (rel_or_full.rfind(paths_.books_dir(), 0) == 0) return rel_or_full;
-        std::string clean = WebDropServer::sanitize_rel_subpath(rel_or_full);
+        std::string raw = rel_or_full;
+        const std::string bdir = paths_.books_dir();
+        if (raw.rfind(bdir, 0) == 0) {
+            raw = raw.substr(bdir.size());
+            if (!raw.empty() && raw[0] == '/') raw.erase(0, 1);
+        }
+        std::string clean = WebDropServer::sanitize_rel_subpath(raw);
         if (clean.empty()) return "";
-        return paths_.books_dir() + "/" + clean;
+        return bdir + "/" + clean;
     };
 
     if (method == "GET" && target.rfind("/api/library", 0) == 0) {
@@ -244,15 +249,10 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             uint16_t bmk = 0;
             bool started = false;
             bool finished = false;
-            progress_store_.get_summary(f.full_path, pct, ts, &bmk, &started, &finished);
             uint32_t rsec = 0;
             uint16_t hcnt = 0;
-            BookProgress bp;
-            if (progress_store_.load(f.full_path, bp)) {
-                rsec = bp.reading_seconds;
-                hcnt = static_cast<uint16_t>(bp.highlights.size());
-                finished = finished || bp.finished || bp.progress_pct >= 100;
-            }
+            progress_store_.get_summary(f.full_path, pct, ts, &bmk, &started, &finished, &rsec, &hcnt);
+            finished = finished || pct >= 100;
             if (!first) ss << ",";
             first = false;
             ss << "{\"rel_path\":\"" << esc(f.rel_path) << "\""
@@ -392,9 +392,11 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             return true;
         }
 
+        auto sidecar_map = load_sidecar();
+        auto sit = sidecar_map.find(rel);
         BookMeta m = BookDocument::probe_meta(fp);
-        int est_pages = 0;
-        {
+        int est_pages = (sit != sidecar_map.end() && sit->second.page_count > 0) ? sit->second.page_count : 0;
+        if (est_pages <= 0) {
             BookDocument doc;
             if (doc.open(fp, paths_.cache_dir())) {
                 uint64_t tot_bytes = 0;
@@ -409,21 +411,19 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
                 if (m.description.empty() && !doc.meta().description.empty()) m.description = doc.meta().description;
             }
         }
-        auto sidecar_map = load_sidecar();
-        auto sit = sidecar_map.find(rel);
         if (sit != sidecar_map.end()) {
             const auto& sm = sit->second;
-            if (!sm.title.empty() && m.title.empty()) m.title = sm.title;
-            if (!sm.author.empty() && (m.author.empty() || m.author == "Unknown Author")) m.author = sm.author;
-            if (!sm.language.empty() && m.language.empty()) m.language = sm.language;
-            if (!sm.publisher.empty() && m.publisher.empty()) m.publisher = sm.publisher;
-            if (!sm.publish_year.empty() && m.publish_year.empty()) m.publish_year = sm.publish_year;
-            if (!sm.isbn.empty() && m.isbn.empty()) m.isbn = sm.isbn;
-            if (!sm.genres.empty() && m.genres.empty()) m.genres = sm.genres;
-            if (!sm.series.empty() && m.series.empty()) m.series = sm.series;
-            if (sm.series_index > 0.0f && m.series_index <= 0.0f) m.series_index = sm.series_index;
+            if (!sm.title.empty()) m.title = sm.title;
+            if (!sm.author.empty()) m.author = sm.author;
+            if (!sm.language.empty()) m.language = sm.language;
+            if (!sm.publisher.empty()) m.publisher = sm.publisher;
+            if (!sm.publish_year.empty()) m.publish_year = sm.publish_year;
+            if (!sm.isbn.empty()) m.isbn = sm.isbn;
+            if (!sm.genres.empty()) m.genres = sm.genres;
+            if (!sm.series.empty()) m.series = sm.series;
+            if (sm.series_index > 0.0f) m.series_index = sm.series_index;
             if (sm.page_count > 0) est_pages = sm.page_count;
-            if (!sm.description.empty() && m.description.empty()) m.description = sm.description;
+            if (!sm.description.empty()) m.description = sm.description;
         }
         std::ostringstream ss;
         ss << "{\"rel_path\":\"" << esc(rel) << "\""

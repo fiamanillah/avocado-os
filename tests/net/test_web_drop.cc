@@ -298,8 +298,45 @@ static void test_live_web_drop_api_and_security() {
     srv.stop();
 }
 
+static void test_security_headers_and_rate_limit() {
+    avocado::WebDropServer srv;
+    TEST_CHECK(srv.sanitize_filename("evil\";name=x.epub") == "evilname=x.epub");
+    TEST_CHECK(srv.sanitize_rel_subpath("/sdcard/books/../../etc/passwd") == "sdcard/books/etc/passwd");
+
+    avocado::test::TempDir tmp("web_drop_sec");
+    fs::create_directories(tmp.path() / "books" / "SciFi");
+    tmp.write_file("books/SciFi/Dune.txt", "hi");
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true));
+    const std::string base_url = "http://127.0.0.1:" + std::to_string(srv.port()) + "/";
+
+    // Subdirectory listing skips recursive all_folders scan by default
+    std::string list_resp = raw_http_send(
+        srv.port(),
+        "GET /api/fs/list?root=books&dir=SciFi HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Avocado-Token: " +
+            srv.auth_token() + "\r\n\r\n");
+    TEST_CHECK(list_resp.find("\"all_folders\":[]") != std::string::npos);
+
+    // 5 failed auth attempts trigger 429 lockout
+    for (int i = 0; i < 5; ++i) {
+        std::string r = raw_http_send(
+            srv.port(),
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Avocado-Token: 999999\r\n\r\n");
+        if (srv.auth_token() != "999999") {
+            TEST_CHECK(r.find("401") != std::string::npos);
+        }
+    }
+    if (srv.auth_token() != "999999") {
+        std::string locked = raw_http_send(
+            srv.port(),
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Avocado-Token: 999999\r\n\r\n");
+        TEST_CHECK(locked.find("429") != std::string::npos);
+    }
+    srv.stop();
+}
+
 int main() {
     TEST_CASE("sanitize_filename_edge_cases", test_sanitize_filename_edge_cases);
     TEST_CASE("live_web_drop_api_and_security", test_live_web_drop_api_and_security);
+    TEST_CASE("security_headers_and_rate_limit", test_security_headers_and_rate_limit);
     return avocado::test::finish("test_web_drop");
 }

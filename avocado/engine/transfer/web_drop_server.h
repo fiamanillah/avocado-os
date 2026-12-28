@@ -85,6 +85,8 @@ private:
     std::string sd_root_;
     std::string auth_token_;
     bool require_auth_ = true;
+    mutable std::atomic<int> auth_fail_streak_{0};
+    mutable std::atomic<int64_t> auth_lockout_until_ms_{0};
     uint16_t port_ = 8080;
     int listen_fd_ = -1;
     std::atomic<int> active_client_fd_{-1};

@@ -1,5 +1,6 @@
 package com.avocado.companion.data.sync
 
+import androidx.room.withTransaction
 import com.avocado.companion.data.local.AppDatabase
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.CategoryEntity
@@ -65,11 +66,12 @@ class BookSyncRepository(
     suspend fun syncFromTransport(transport: DeviceTransport, pageSize: Int = 20): Result<DeviceStatus> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val status = transport.ping() ?: error("Device not reachable via ${transport.label}")
+                val status = transport.pingResult().getOrThrow()
                 val pageCount = syncLibraryPage(transport, offset = 0, limit = pageSize).getOrDefault(0)
 
-                val clips = transport.fetchClippings()
-                mergeClippingsFromDevice(clips)
+                transport.fetchClippingsResult().onSuccess { clips ->
+                    mergeClippingsFromDevice(clips)
+                }
 
                 val stats = transport.fetchStats()
                 if (stats.isNotEmpty()) statDao.upsertAll(stats)
@@ -77,6 +79,44 @@ class BookSyncRepository(
                 status.copy(booksCount = maxOf(status.booksCount, pageCount))
             }
         }
+
+    suspend fun syncLibraryPagePaths(transport: DeviceTransport, offset: Int, limit: Int): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val remoteBooks = transport.fetchLibrary(offset = offset, limit = limit)
+                val existing = bookDao.getAll().associateBy { it.relPath }
+                val merged = remoteBooks.map { rb ->
+                    val old = existing[rb.relPath]
+                    if (old == null) rb else rb.copy(
+                        description = old.description,
+                        isbn = old.isbn,
+                        publisher = old.publisher,
+                        publishYear = old.publishYear,
+                        pageCount = old.pageCount,
+                        coverUrl = old.coverUrl,
+                        localCoverPath = old.localCoverPath,
+                        metadataFetchedAt = old.metadataFetchedAt,
+                        syncedToServer = old.syncedToServer,
+                        progressPct = maxOf(rb.progressPct, if (old.updatedTs > rb.updatedTs) old.progressPct else rb.progressPct),
+                        updatedTs = maxOf(rb.updatedTs, old.updatedTs),
+                        genresCsv = rb.genresCsv.ifBlank { old.genresCsv },
+                        category = if (old.category != "Uncategorized" && rb.category == "Uncategorized") old.category else rb.category
+                    )
+                }
+                if (merged.isNotEmpty()) {
+                    bookDao.upsertAll(merged)
+                    val cats = merged.map { it.category }.distinct().mapIndexed { i, nm ->
+                        CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
+                    }
+                    categoryDao.upsertAll(cats)
+                }
+                remoteBooks.map { it.relPath }
+            }
+        }
+
+    suspend fun pruneMissingDeviceBooks(keepRelPaths: List<String>) = withContext(Dispatchers.IO) {
+        if (keepRelPaths.isNotEmpty()) bookDao.deleteMissingDeviceBooks(keepRelPaths)
+    }
 
     suspend fun syncLibraryPage(transport: DeviceTransport, offset: Int, limit: Int): Result<Int> =
         withContext(Dispatchers.IO) {
@@ -119,9 +159,11 @@ class BookSyncRepository(
             val k = "${c.bookRelPath}|${c.chapterIdx}|${c.pageIdx}|${c.text.trim()}"
             byKey[k] = c
         }
-        clippingDao.deleteAll()
-        if (byKey.isNotEmpty()) {
-            clippingDao.insertAll(byKey.values.toList())
+        db.withTransaction {
+            clippingDao.deleteAll()
+            if (byKey.isNotEmpty()) {
+                clippingDao.insertAll(byKey.values.toList())
+            }
         }
     }
 
@@ -179,10 +221,11 @@ class BookSyncRepository(
         onSaveHash: (String, String) -> Unit
     ): CrossSyncResult = withContext(Dispatchers.IO) {
         var deviceOk = false
-        val deviceReachable = transport != null && transport.ping() != null
-        if (deviceReachable) {
-            val res = syncFromTransport(transport!!)
+        var deviceReachable = false
+        if (transport != null) {
+            val res = syncFromTransport(transport)
             deviceOk = res.isSuccess
+            deviceReachable = deviceOk
             if (deviceOk) {
                 transport.pushCategories(bookDao.getAll())
             }
@@ -335,6 +378,17 @@ class BookSyncRepository(
         }
     }
 
+    suspend fun batchAssignCategory(relPaths: List<String>, category: String, transport: DeviceTransport? = null) =
+        withContext(Dispatchers.IO) {
+            if (relPaths.isEmpty()) return@withContext
+            val clean = category.trim().ifBlank { "Uncategorized" }
+            categoryDao.upsert(CategoryEntity(name = clean))
+            bookDao.updateCategoryBatch(relPaths, clean)
+            if (transport != null && transport.ping() != null) {
+                transport.pushCategories(bookDao.getAll())
+            }
+        }
+
     suspend fun pushAllCategories(transport: DeviceTransport): Boolean = withContext(Dispatchers.IO) {
         transport.pushCategories(bookDao.getAll())
     }
@@ -389,9 +443,9 @@ class BookSyncRepository(
                 ) else it.copy(category = destCat)
             })
             if (removeSyncRecords) {
-                for (b in affected) {
-                    clippingDao.deleteForBook(b.relPath)
-                    if (transport != null && transport.ping() != null) {
+                clippingDao.deleteForBooks(affected.map { it.relPath })
+                if (transport != null && transport.ping() != null) {
+                    for (b in affected) {
                         transport.deleteBookSync(b.relPath)
                     }
                 }
@@ -535,20 +589,41 @@ class BookSyncRepository(
         relPath: String,
         transport: DeviceTransport? = null,
         allowOnlineFallback: Boolean = true,
-        preferReaderCoverRefresh: Boolean = false
+        preferReaderCoverRefresh: Boolean = false,
+        existingBook: BookEntity? = null,
+        deferDevicePush: MutableList<Pair<String, DeviceBookMeta>>? = null
     ): BookEntity? = withContext(Dispatchers.IO) {
-        val book = bookDao.getByRelPath(relPath) ?: return@withContext null
+        val book = existingBook ?: bookDao.getByRelPath(relPath) ?: return@withContext null
 
-        // Step 1: E-Reader metadata & cover FIRST
-        val dev = if (transport != null) {
-            runCatching { transport.fetchBookMetadata(book.relPath) }.getOrNull()
-        } else null
-        var localCover = cacheCoverFile(
-            relPath = book.relPath,
-            existingPath = book.localCoverPath,
-            transport = transport,
-            preferReaderRefresh = preferReaderCoverRefresh
-        )
+        // Step 1: E-Reader metadata & cover FIRST (single ZIP pass when USB OTG)
+        var dev: DeviceBookMeta? = null
+        var localCover = book.localCoverPath
+        if (transport != null) {
+            val needCover = preferReaderCoverRefresh || localCover.isBlank() || !File(localCover).let { it.exists() && it.length() > 64 }
+            if (needCover) {
+                val (m, cBytes) = runCatching { transport.fetchBookMetadataAndCover(book.relPath) }.getOrDefault(null to null)
+                dev = m
+                if (cBytes != null && cBytes.size > 64 && coverCacheDir != null) {
+                    if (!coverCacheDir.exists()) coverCacheDir.mkdirs()
+                    val key = TsvSyncCodec.md5Hex(book.relPath)
+                    val outFile = File(coverCacheDir, "$key.img")
+                    val tmp = File(coverCacheDir, "$key.img.tmp")
+                    tmp.writeBytes(cBytes)
+                    if (!tmp.renameTo(outFile)) { tmp.copyTo(outFile, overwrite = true); tmp.delete() }
+                    localCover = outFile.absolutePath
+                }
+            } else {
+                dev = runCatching { transport.fetchBookMetadata(book.relPath) }.getOrNull()
+            }
+        }
+        if (localCover.isBlank() || !File(localCover).let { it.exists() && it.length() > 64 }) {
+            localCover = cacheCoverFile(
+                relPath = book.relPath,
+                existingPath = book.localCoverPath,
+                transport = null,
+                preferReaderRefresh = preferReaderCoverRefresh
+            )
+        }
 
         fun pick(vararg vals: String?): String =
             vals.firstOrNull { !it.isNullOrBlank() }.orEmpty()
@@ -601,23 +676,23 @@ class BookSyncRepository(
 
         // Step 4: If online filled fields missing on the e-reader, sync them back to the e-reader
         if (merged.second && transport != null) {
-            runCatching {
-                transport.pushBookMetadata(
-                    book.relPath,
-                    DeviceBookMeta(
-                        title = updated.title,
-                        author = updated.author,
-                        language = updated.language,
-                        publisher = updated.publisher,
-                        publishYear = updated.publishYear,
-                        isbn = updated.isbn,
-                        genresCsv = updated.genresCsv,
-                        series = updated.series,
-                        seriesIndex = updated.seriesIndex,
-                        estimatedPages = updated.pageCount,
-                        description = updated.description
-                    )
-                )
+            val dMeta = DeviceBookMeta(
+                title = updated.title,
+                author = updated.author,
+                language = updated.language,
+                publisher = updated.publisher,
+                publishYear = updated.publishYear,
+                isbn = updated.isbn,
+                genresCsv = updated.genresCsv,
+                series = updated.series,
+                seriesIndex = updated.seriesIndex,
+                estimatedPages = updated.pageCount,
+                description = updated.description
+            )
+            if (deferDevicePush != null) {
+                deferDevicePush += (book.relPath to dMeta)
+            } else {
+                runCatching { transport.pushBookMetadata(book.relPath, dMeta) }
             }
         }
         updated
@@ -713,17 +788,23 @@ class BookSyncRepository(
         if (total == 0) return@withContext 0
         val activeTr = if (transport != null && transport.ping() != null) transport else null
         var enrichedCount = 0
+        val pendingPushes = mutableListOf<Pair<String, DeviceBookMeta>>()
         targets.forEachIndexed { idx, b ->
             onProgress(idx + 1, total)
             val res = enrichMetadata(
                 relPath = b.relPath,
                 transport = activeTr,
                 allowOnlineFallback = allowOnlineFallback,
-                preferReaderCoverRefresh = !onlyMissing
+                preferReaderCoverRefresh = !onlyMissing,
+                existingBook = b,
+                deferDevicePush = pendingPushes
             )
             if (res != null && (res.localCoverPath.isNotBlank() || res.description.isNotBlank() || res.isbn.isNotBlank() || res.pageCount > 0)) {
                 enrichedCount++
             }
+        }
+        if (activeTr != null && pendingPushes.isNotEmpty()) {
+            runCatching { activeTr.pushBookMetadataBatch(pendingPushes) }
         }
         enrichedCount
     }

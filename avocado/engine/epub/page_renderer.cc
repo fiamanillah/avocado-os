@@ -422,12 +422,26 @@ void PageRenderer::mark_pagination_complete() {
 
 int PageRenderer::find_page_for_para(const std::vector<RenderedPage>& pages, int para_idx) {
     if (pages.empty() || para_idx < 0) return 0;
-    for (int pi = 0; pi < static_cast<int>(pages.size()); ++pi) {
-        for (const auto& ln : pages[static_cast<size_t>(pi)].lines) {
-            if (ln.para_idx == para_idx) return pi;
+    int lo = 0;
+    int hi = static_cast<int>(pages.size()) - 1;
+    int ans = 0;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        int m = mid;
+        while (m <= hi && pages[static_cast<size_t>(m)].lines.empty()) ++m;
+        if (m > hi) {
+            hi = mid - 1;
+            continue;
+        }
+        const auto& lines = pages[static_cast<size_t>(m)].lines;
+        if (lines.back().para_idx < para_idx) {
+            lo = m + 1;
+        } else {
+            if (lines.front().para_idx <= para_idx) ans = m;
+            hi = mid - 1;
         }
     }
-    return 0;
+    return ans;
 }
 
 void PageRenderer::paginate(const std::vector<Paragraph>& paragraphs,
