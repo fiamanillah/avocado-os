@@ -214,8 +214,10 @@ public:
         } else {
             // First boot only: bring up BT rail + UART1 so PanelVcomInit can read AT+RDATA=470.
             // Note: never send AT+MODE=4 on this board (dead UART until rail reset).
-            epd_board_adapter_bt_rail_set(true);
-            vTaskDelay(pdMS_TO_TICKS(80));
+            if (!epd_board_adapter_bt_rail_is_on()) {
+                epd_board_adapter_bt_rail_set(true);
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
             epd_board_adapter_audio_route_set(false);
             BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, SharedBtUartObserver,
                                  "METALIO-E-INK4-PLUS"},

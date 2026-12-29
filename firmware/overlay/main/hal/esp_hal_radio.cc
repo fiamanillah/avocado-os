@@ -130,9 +130,11 @@ void EspHal::ensure_bt_audio_init() {
                 PanelCalibrationStorageOnUartData(data);
                 if (s_instance_) s_instance_->on_bt_uart_rx(data);
             };
-            // Power on P14 (BT_PA_PWR) on-demand before initializing UART1/BluetoothAudio
-            epd_board_adapter_bt_rail_set(true);
-            vTaskDelay(pdMS_TO_TICKS(80));
+            // Ensure P14 (VOUT) is energized before initializing UART1/BluetoothAudio
+            if (!epd_board_adapter_bt_rail_is_on()) {
+                epd_board_adapter_bt_rail_set(true);
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
             // Always route FSUSB42 AUDIO_SEL to BT/I2S (never cellular)
             epd_board_adapter_audio_route_set(false);
             BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, uart_observer,

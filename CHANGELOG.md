@@ -17,6 +17,15 @@
 
 ---
 
+## [v0.8.46] — 2026-12-29
+- **Agent / Author**: Antigravity AI
+- **Summary**: Fixed ESP32-S31 boot loop (`PMIC stage=sy_probe err=0x105`) caused by keeping `P14` (`CFG_PIN_BT_PA_PWR` / `VOUT`) off at boot.
+- **Root Cause**: `P14` feeds the switched `VOUT` power rail supplying the e-paper PMIC (`SY7636A` / `TPS65185`) as well as the BT/audio peripheral. Clearing `CFG_PIN_BT_PA_PWR` in `epd_board_adapter.c` at boot left the PMIC unpowered during `detect_panel_pmic()`, triggering 3 failed I2C probes (`ESP_ERR_NOT_FOUND`) and rebooting.
+- **Changes**:
+  - Kept `CFG_PIN_BT_PA_PWR` enabled in `epd_board_adapter.c` at boot (`CFG_PIN_TP_RST | CFG_PIN_BT_PA_PWR`) while retaining dynamic `P14` cut/restore during standby light sleep in `avocado_s31_standby_sleep_once()`.
+  - Guarded `epd_board_adapter_bt_rail_set(true)` calls with `epd_board_adapter_bt_rail_is_on()` to avoid unnecessary 80 ms delays when `P14` is already energized.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `firmware/tools/apply_overlay.py`, `firmware/overlay/main/boards/metalio-e-ink4-plus/metalio_e_ink4_plus_board.cc`, `firmware/overlay/main/hal/esp_hal_radio.cc`
+
 ## [v0.8.45] — 2026-12-29
 - **Agent / Author**: Antigravity AI
 - **Summary**: Fixed overnight battery drain (deep sleep & peripheral power gating), cut ESP32-S31 firmware footprint, closed sync/OTA security gaps, and separated low-pressure Android companion sync.

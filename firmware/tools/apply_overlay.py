@@ -1856,16 +1856,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "}",
                 1,
             )
-            txt = txt.replace(
-                "[CFG_PORT_INT] = {.desired = CFG_PIN_TP_RST | CFG_PIN_BT_PA_PWR},",
-                "[CFG_PORT_INT] = {.desired = CFG_PIN_TP_RST},",
-                1,
-            )
-            txt = txt.replace(
-                "s_outputs[CFG_PORT_INT].desired = CFG_PIN_TP_RST | CFG_PIN_BT_PA_PWR;",
-                "s_outputs[CFG_PORT_INT].desired = CFG_PIN_TP_RST;",
-                1,
-            )
+            # Keep P14 (CFG_PIN_BT_PA_PWR = VOUT) ON at boot: it feeds the EPD PMIC (SY7636A/TPS65185) I2C rail.
+            # Standby light sleep cuts & restores P14 dynamically via avocado_s31_standby_sleep_once().
             epd_c.write_text(txt, encoding="utf-8")
 
     # Lock BT UART1 to the 40 MHz XTAL clock (exact 115200 baud, immune to BBPLL/XTAL_X2/DFS quirks on ESP32-S31)
