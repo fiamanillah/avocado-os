@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.49";
+    std::string running_version = "0.8.50";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;

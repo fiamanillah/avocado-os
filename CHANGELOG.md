@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.50] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed `esp_elf_relocate failed` when launching Calculator and other C plugins by exporting `__ledf2` and remaining RISC-V double-precision/int64/libc runtime helpers in `kPluginSyms`.
+- **Root Cause**: `plugins/calculator/app.elf` calls soft-float double comparison `__ledf2` (`<=` in `decimal.h`/`calculator.c`), which generated an `R_RISCV_JUMP_SLOT` relocation against `SHN_UNDEF` `__ledf2`; `kPluginSyms` in `esp_hal_plugin.cc` exported `__eqdf2`/`__gtdf2`/`__ltdf2`/`__nedf2`/`__gedf2` but omitted `__ledf2`.
+- **Changes**:
+  - Exported `__ledf2`, `__unorddf2`, `__floatunsidf`, `__fixdfsi`, `__fixunsdfsi`, `__fixdfdi`, `__extendsfdf2`, `__truncdfsf2`, `__divdi3`, `__moddi3`, `memcpy`, `memset`, `memmove`, `strlen` in `firmware/overlay/main/hal/esp_hal_plugin.cc`.
+  - Added pure-Python `.dynsym` `SHN_UNDEF` vs `kPluginSyms` check to `tests/firmware/test_apply_overlay.py`.
+- **Files Modified**: `firmware/overlay/main/hal/esp_hal_plugin.cc`, `tests/firmware/test_apply_overlay.py`, `VERSION`, `avocado/hal/avocado_hal.h`, `CHANGELOG.md`
+- **Verification**: `make test`, `python3 tests/firmware/test_apply_overlay.py`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.50`.
+
 ## [v0.8.49] — 2026-12-29
 - **Agent / Author**: Antigravity AI
 - **Title**: Shrink firmware Flash & resources footprint, remove App Drawer subtitles, and add unified App Drawer pagination

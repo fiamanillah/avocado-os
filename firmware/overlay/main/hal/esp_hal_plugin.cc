@@ -6,16 +6,26 @@ extern "C" {
 int __eqdf2(double, double);
 int __gtdf2(double, double);
 int __ltdf2(double, double);
+int __ledf2(double, double);
 int __nedf2(double, double);
 int __gedf2(double, double);
+int __unorddf2(double, double);
 double __floatsidf(int);
+double __floatunsidf(unsigned int);
+int __fixdfsi(double);
+unsigned int __fixunsdfsi(double);
+int64_t __fixdfdi(double);
+uint64_t __fixunsdfdi(double);
+double __extendsfdf2(float);
+float __truncdfsf2(double);
 double __adddf3(double, double);
 double __subdf3(double, double);
 double __muldf3(double, double);
 double __divdf3(double, double);
+int64_t __divdi3(int64_t, int64_t);
+int64_t __moddi3(int64_t, int64_t);
 uint64_t __udivdi3(uint64_t, uint64_t);
 uint64_t __umoddi3(uint64_t, uint64_t);
-uint64_t __fixunsdfdi(double);
 }
 
 #include "avocado/core/avocado_util.h"
@@ -181,16 +191,30 @@ const esp_elfsym kPluginSyms[] = {
     ESP_ELFSYM_EXPORT(__eqdf2),
     ESP_ELFSYM_EXPORT(__gtdf2),
     ESP_ELFSYM_EXPORT(__ltdf2),
+    ESP_ELFSYM_EXPORT(__ledf2),
     ESP_ELFSYM_EXPORT(__nedf2),
     ESP_ELFSYM_EXPORT(__gedf2),
+    ESP_ELFSYM_EXPORT(__unorddf2),
     ESP_ELFSYM_EXPORT(__floatsidf),
+    ESP_ELFSYM_EXPORT(__floatunsidf),
+    ESP_ELFSYM_EXPORT(__fixdfsi),
+    ESP_ELFSYM_EXPORT(__fixunsdfsi),
+    ESP_ELFSYM_EXPORT(__fixdfdi),
+    ESP_ELFSYM_EXPORT(__fixunsdfdi),
+    ESP_ELFSYM_EXPORT(__extendsfdf2),
+    ESP_ELFSYM_EXPORT(__truncdfsf2),
     ESP_ELFSYM_EXPORT(__adddf3),
     ESP_ELFSYM_EXPORT(__subdf3),
     ESP_ELFSYM_EXPORT(__muldf3),
     ESP_ELFSYM_EXPORT(__divdf3),
+    ESP_ELFSYM_EXPORT(__divdi3),
+    ESP_ELFSYM_EXPORT(__moddi3),
     ESP_ELFSYM_EXPORT(__udivdi3),
     ESP_ELFSYM_EXPORT(__umoddi3),
-    ESP_ELFSYM_EXPORT(__fixunsdfdi),
+    ESP_ELFSYM_EXPORT(memcpy),
+    ESP_ELFSYM_EXPORT(memset),
+    ESP_ELFSYM_EXPORT(memmove),
+    ESP_ELFSYM_EXPORT(strlen),
     ESP_ELFSYM_END
 };
 
