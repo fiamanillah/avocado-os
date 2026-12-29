@@ -378,6 +378,7 @@ void AvocadoApp::render_plugin_host() {
             lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
 
             std::string err;
+            hal_.set_plugin_fonts(f_xs(), f_sm(), f_md(), f_lg());
             if (!hal_.launch_plugin(found->elf_path, body, kContentW, kDisplayHeight - kBodyTop - 16, &err)) {
                 lv_obj_t* card = lv_obj_create(body);
                 lv_obj_set_size(card, kContentW, LV_SIZE_CONTENT);

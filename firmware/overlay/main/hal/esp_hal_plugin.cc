@@ -84,37 +84,21 @@ static void p_exit_app(void* host) {
     if (host) static_cast<EspHal*>(host)->request_plugin_exit();
 }
 
+const lv_font_t* s_plugin_fonts[4]{};
+
 static const lv_font_t* plugin_font(int size) {
-    const lv_font_t* def =
+    const int idx = (size == AVOCADO_FONT_XS) ? 0
+                    : (size == AVOCADO_FONT_SM) ? 1
+                    : (size == AVOCADO_FONT_MD) ? 2
+                    : (size == AVOCADO_FONT_LG) ? 3
+                                                : 1;
+    if (s_plugin_fonts[idx]) return s_plugin_fonts[idx];
+    if (s_plugin_fonts[1]) return s_plugin_fonts[1];
 #if defined(LV_FONT_MONTSERRAT_20) && LV_FONT_MONTSERRAT_20
-        &lv_font_montserrat_20;
+    return &lv_font_montserrat_20;
 #else
-        lv_font_get_default();
+    return lv_font_get_default();
 #endif
-    if (size == AVOCADO_FONT_XS) {
-#if defined(LV_FONT_MONTSERRAT_16) && LV_FONT_MONTSERRAT_16
-        return &lv_font_montserrat_16;
-#else
-        return def;
-#endif
-    }
-    if (size == AVOCADO_FONT_MD) {
-#if defined(LV_FONT_MONTSERRAT_24) && LV_FONT_MONTSERRAT_24
-        return &lv_font_montserrat_24;
-#else
-        return def;
-#endif
-    }
-    if (size == AVOCADO_FONT_LG) {
-#if defined(LV_FONT_MONTSERRAT_28) && LV_FONT_MONTSERRAT_28
-        return &lv_font_montserrat_28;
-#elif defined(LV_FONT_MONTSERRAT_24) && LV_FONT_MONTSERRAT_24
-        return &lv_font_montserrat_24;
-#else
-        return def;
-#endif
-    }
-    return def;
 }
 
 static void* p_label(void* parent, int x, int y, int w, int h, const char* text) {
@@ -221,6 +205,14 @@ const esp_elfsym kPluginSyms[] = {
 std::once_flag s_plugin_syms_once;
 
 }  // namespace
+
+void EspHal::set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg) {
+    std::lock_guard<std::mutex> lk(s_plugin_mu);
+    s_plugin_fonts[0] = static_cast<const lv_font_t*>(xs);
+    s_plugin_fonts[1] = static_cast<const lv_font_t*>(sm);
+    s_plugin_fonts[2] = static_cast<const lv_font_t*>(md);
+    s_plugin_fonts[3] = static_cast<const lv_font_t*>(lg);
+}
 
 void EspHal::close_plugin() {
     std::lock_guard<std::mutex> lk(s_plugin_mu);

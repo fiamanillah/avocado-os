@@ -161,6 +161,7 @@ public:
     void reboot() override;
 
     // SD-card RISC-V ELF plugins
+    void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg) override;
     bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                        std::string* err_out = nullptr) override;
     void close_plugin() override;

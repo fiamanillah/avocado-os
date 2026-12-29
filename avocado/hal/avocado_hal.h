@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.52";
+    std::string running_version = "0.8.53";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -325,6 +325,9 @@ struct Hal {
     virtual void reboot() {}
 
     // SD-card RISC-V ELF plugins (ESP32-S31 esp_elf loader)
+    virtual void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg) {
+        (void)xs; (void)sm; (void)md; (void)lg;
+    }
     virtual bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                                std::string* err_out = nullptr) {
         (void)elf_path; (void)lv_root; (void)w; (void)h;

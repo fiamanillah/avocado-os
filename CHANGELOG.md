@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.53] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed missing math symbols/icons (`±`, `÷`, `×`, `−`, `·`) in Calculator and SD plugins by binding Avocado's FreeType UI fonts (`f_xs`–`f_lg`) into `esp_hal_plugin.cc`.
+- **Root Cause**: `plugin_font()` in `firmware/overlay/main/hal/esp_hal_plugin.cc` hardcoded ASCII-only `lv_font_montserrat_20`, which lacks Unicode `U+00B1`, `U+00B7`, `U+00D7`, `U+00F7`, and `U+2212`.
+- **Changes**:
+  - Added `Hal::set_plugin_fonts(xs, sm, md, lg)` in `avocado_hal.h` and `EspHal::set_plugin_fonts` in `esp_hal_plugin.cc`.
+  - Passed `f_xs()`, `f_sm()`, `f_md()`, `f_lg()` before `launch_plugin()` in `flashcards_calc_screen.cc` and cleared pointers before freeing UI fonts in `app_fonts_chrome.cc`.
+- **Files Modified**: `avocado/hal/avocado_hal.h`, `firmware/overlay/main/avocado_esp_hal.h`, `firmware/overlay/main/hal/esp_hal_plugin.cc`, `avocado/ui/apps/flashcards_calc_screen.cc`, `avocado/ui/app/app_fonts_chrome.cc`, `VERSION`, `CHANGELOG.md`
+- **Verification**: `test_apply_overlay.py`, `make test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.53`.
+
 ## [v0.8.52] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Fixed use-after-free crash in `open_plugin_app()` triggered when launching Calculator from the Plugin Store or App Drawer.
