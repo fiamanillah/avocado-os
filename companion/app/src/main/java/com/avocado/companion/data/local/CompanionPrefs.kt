@@ -120,6 +120,14 @@ class CompanionPrefs(context: Context) {
         get() = prefs.getString("cache_clip_sig", "") ?: ""
         set(v) = prefs.edit().putString("cache_clip_sig", v).apply()
 
+    var lastStatsSig: String
+        get() = prefs.getString("cache_stats_sig", "") ?: ""
+        set(v) = prefs.edit().putString("cache_stats_sig", v).apply()
+
+    var lastPushedCategoriesSig: String
+        get() = prefs.getString("cache_pushed_cats_sig", "") ?: ""
+        set(v) = prefs.edit().putString("cache_pushed_cats_sig", v).apply()
+
     var lightSyncOnly: Boolean
         get() = prefs.getBoolean("sync_light_only", true)
         set(v) = prefs.edit().putBoolean("sync_light_only", v).apply()

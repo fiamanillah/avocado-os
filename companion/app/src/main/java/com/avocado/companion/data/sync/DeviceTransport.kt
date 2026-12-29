@@ -17,7 +17,32 @@ data class DeviceStatus(
     val bootId: Long = 0L,
     val booksSig: String = "",
     val stateSig: String = "",
-    val clipSig: String = ""
+    val clipSig: String = "",
+    val statsSig: String = ""
+)
+
+data class SyncStateBookRow(
+    val relPath: String,
+    val bookHash: String,
+    val progressPct: Int,
+    val chapterIdx: Int,
+    val pageIdx: Int,
+    val finished: Boolean,
+    val readingSeconds: Long,
+    val updatedTs: Long,
+    val highlightCount: Int,
+    val bookmarkCount: Int,
+    val hlSig: String
+)
+
+data class DeviceSyncStateSnapshot(
+    val syncRev: Int = 0,
+    val bootId: Long = 0L,
+    val booksSig: String = "",
+    val stateSig: String = "",
+    val clipSig: String = "",
+    val statsSig: String = "",
+    val books: List<SyncStateBookRow> = emptyList()
 )
 
 data class ManifestBookRow(
@@ -140,11 +165,14 @@ interface DeviceTransport {
     suspend fun ping(): DeviceStatus?
     suspend fun pingResult(): Result<DeviceStatus> =
         ping()?.let { Result.success(it) } ?: Result.failure(java.io.IOException("Device not reachable via $label"))
+    suspend fun fetchSyncState(): DeviceSyncStateSnapshot? = null
     suspend fun fetchSyncManifest(): List<ManifestBookRow>? = null
     suspend fun fetchLibrary(offset: Int = 0, limit: Int = 20): List<BookEntity>
     suspend fun fetchLibraryResult(offset: Int = 0, limit: Int = 20): Result<List<BookEntity>> =
         runCatching { fetchLibrary(offset, limit) }
     suspend fun fetchClippings(): List<ClippingEntity>
+    suspend fun fetchClippingsForBook(relPath: String): List<ClippingEntity> =
+        fetchClippings().filter { it.bookRelPath == relPath }
     suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = Result.success(fetchClippings())
     suspend fun fetchStats(): List<DailyStatEntity>
     suspend fun pushCategories(books: List<BookEntity>): Boolean

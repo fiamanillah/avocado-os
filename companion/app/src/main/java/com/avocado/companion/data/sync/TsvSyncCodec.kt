@@ -87,10 +87,23 @@ object TsvSyncCodec {
         }
         val localByPath = HashMap<String, BookEntity>(localBooks.size * 2 + 1)
         val localByHash = HashMap<String, BookEntity>(localBooks.size * 2 + 1)
+        val localBySizeName = HashMap<String, BookEntity>(localBooks.size * 2 + 1)
+        val dupSizeName = HashSet<String>()
         for (b in localBooks) {
             localByPath[b.relPath] = b
-            if (b.bookHash.isNotBlank() && b.relPath !in remotePaths) {
-                localByHash[b.bookHash] = b
+            if (b.relPath !in remotePaths) {
+                if (b.bookHash.isNotBlank()) localByHash[b.bookHash] = b
+                if (b.sizeBytes > 0L) {
+                    val snKey = "${b.sizeBytes}|${b.fileName.lowercase()}"
+                    if (!dupSizeName.contains(snKey)) {
+                        if (localBySizeName.containsKey(snKey)) {
+                            localBySizeName.remove(snKey)
+                            dupSizeName.add(snKey)
+                        } else {
+                            localBySizeName[snKey] = b
+                        }
+                    }
+                }
             }
         }
         val newEntries = mutableListOf<ManifestBookRow>()
@@ -101,8 +114,10 @@ object TsvSyncCodec {
         for (row in manifest) {
             val cat = row.category.ifBlank { "Uncategorized" }
             cats += cat
+            val snKey = if (row.sizeBytes > 0L) "${row.sizeBytes}|${row.relPath.substringAfterLast('/').lowercase()}" else ""
             val old = localByPath[row.relPath]
                 ?: row.bookHash.takeIf { it.isNotBlank() }?.let { localByHash.remove(it) }
+                ?: snKey.takeIf { it.isNotBlank() }?.let { localBySizeName.remove(it) }
             if (old == null) {
                 newEntries += row
                 continue
@@ -218,75 +233,7 @@ object TsvSyncCodec {
         return out
     }
 
-    fun parsePosFile(text: String): ParsedPosRecord {
-        var path = ""
-        var title = ""
-        var chapter = 0
-        var page = 0
-        var pct = 0
-        var fin = false
-        var secs = 0L
-        var ts = 0L
-        var bmk = 0
-        val hls = mutableListOf<ParsedHighlight>()
-        for (raw in text.lineSequence()) {
-            val line = raw.trimEnd('\r')
-            val eq = line.indexOf('=')
-            if (eq <= 0) continue
-            val k = line.substring(0, eq)
-            val v = line.substring(eq + 1)
-            when (k) {
-                "path" -> path = v
-                "title" -> title = v
-                "chapter" -> chapter = v.toIntOrNull() ?: 0
-                "page" -> page = v.toIntOrNull() ?: 0
-                "progress" -> pct = v.toIntOrNull() ?: 0
-                "finished" -> fin = (v.toIntOrNull() ?: 0) != 0
-                "seconds" -> secs = v.toLongOrNull() ?: 0L
-                "updated_ts" -> ts = v.toLongOrNull() ?: 0L
-                "bookmark" -> bmk++
-                "highlight_c" -> {
-                    val parts = v.split('|', limit = 7)
-                    if (parts.size == 7) {
-                        hls += ParsedHighlight(
-                            chapterIdx = parts[0].toIntOrNull() ?: 0,
-                            pageIdx = parts[1].toIntOrNull() ?: 0,
-                            createdTs = parts[5].toLongOrNull() ?: 0L,
-                            text = parts[6]
-                        )
-                    }
-                }
-                "highlight_w" -> {
-                    val parts = v.split('|', limit = 6)
-                    if (parts.size == 6) {
-                        hls += ParsedHighlight(
-                            chapterIdx = parts[0].toIntOrNull() ?: 0,
-                            pageIdx = parts[1].toIntOrNull() ?: 0,
-                            text = parts[5]
-                        )
-                    }
-                }
-                "highlight" -> {
-                    val parts = v.split('|', limit = 4)
-                    if (parts.size == 4) {
-                        hls += ParsedHighlight(
-                            chapterIdx = parts[0].toIntOrNull() ?: 0,
-                            pageIdx = parts[1].toIntOrNull() ?: 0,
-                            text = parts[3]
-                        )
-                    }
-                }
-                "highlight_note" -> {
-                    val parts = v.split('|', limit = 2)
-                    val hi = parts.getOrNull(0)?.toIntOrNull()
-                    if (hi != null && hi in hls.indices && parts.size == 2) {
-                        hls[hi] = hls[hi].copy(note = parts[1])
-                    }
-                }
-            }
-        }
-        return ParsedPosRecord(path, title, chapter, page, pct, fin || pct >= 100, secs, ts, bmk, hls)
-    }
+    fun parsePosFile(text: String): ParsedPosRecord = PosCodec.parsePosFile(text)
 
     /**
      * Deletes a matching highlight from a `.pos` file and shifts any subsequent
@@ -297,72 +244,7 @@ object TsvSyncCodec {
         highlightIdx: Int,
         chapterIdx: Int,
         text: String
-    ): Pair<Boolean, String> {
-        val targetText = text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
-        val lines = rawPos.lineSequence().filter { it.isNotBlank() }.toList()
-        val hlLineIndices = mutableListOf<Int>()
-        val hlEntries = mutableListOf<Pair<Int, String>>()
-        for ((li, line) in lines.withIndex()) {
-            val payload = when {
-                line.startsWith("highlight_c=") -> line.removePrefix("highlight_c=").split('|', limit = 7)
-                line.startsWith("highlight_w=") -> line.removePrefix("highlight_w=").split('|', limit = 6)
-                line.startsWith("highlight=") -> line.removePrefix("highlight=").split('|', limit = 4)
-                else -> continue
-            }
-            hlLineIndices += li
-            val ch = payload.firstOrNull()?.toIntOrNull() ?: -1
-            val expectedParts = when {
-                line.startsWith("highlight_c=") -> 7
-                line.startsWith("highlight_w=") -> 6
-                else -> 4
-            }
-            val tail = if (payload.size == expectedParts) payload.last().trim() else line.substringAfterLast('|', "").trim()
-            hlEntries += (ch to tail)
-        }
-        var matchedOrdinal = -1
-        if (targetText.isNotEmpty()) {
-            for ((ord, entry) in hlEntries.withIndex()) {
-                val (ch, tail) = entry
-                if (tail == targetText && (chapterIdx < 0 || ch == chapterIdx)) {
-                    matchedOrdinal = ord
-                    break
-                }
-            }
-            if (matchedOrdinal < 0 && targetText.length >= 48) {
-                val pref = targetText.take(48)
-                for ((ord, entry) in hlEntries.withIndex()) {
-                    val (ch, tail) = entry
-                    if ((chapterIdx < 0 || ch == chapterIdx) &&
-                        tail.length >= 48 &&
-                        (tail.startsWith(pref) || targetText.startsWith(tail.take(48)))) {
-                        matchedOrdinal = ord
-                        break
-                    }
-                }
-            }
-            if (matchedOrdinal < 0) return false to rawPos
-        } else if (highlightIdx in hlLineIndices.indices) {
-            matchedOrdinal = highlightIdx
-        }
-        if (matchedOrdinal < 0) return false to rawPos
-        val dropLineIdx = hlLineIndices[matchedOrdinal]
-        val outLines = ArrayList<String>(lines.size)
-        for ((li, line) in lines.withIndex()) {
-            if (li == dropLineIdx) continue
-            if (line.startsWith("highlight_note=")) {
-                val v = line.removePrefix("highlight_note=")
-                val ni = v.substringBefore('|').toIntOrNull()
-                val noteBody = v.substringAfter('|', "")
-                if (ni == matchedOrdinal) continue
-                if (ni != null && ni > matchedOrdinal) {
-                    outLines += "highlight_note=${ni - 1}|$noteBody"
-                    continue
-                }
-            }
-            outLines += line
-        }
-        return true to (outLines.joinToString("\n") + "\n")
-    }
+    ): Pair<Boolean, String> = PosCodec.removeHighlightFromPos(rawPos, highlightIdx, chapterIdx, text)
 
     fun formatMyClippingsTxt(clippings: List<ClippingEntity>): String = buildString {
         if (clippings.isEmpty()) {

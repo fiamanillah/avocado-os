@@ -93,6 +93,18 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     TEST_CHECK(imp_after.highlights.empty());
 
     TEST_CHECK(ps.remove_record_and_sdr(fake_book) && !fs::exists(sdr_p));
+
+    // Legacy duplicate .pos regression (#10): direct_pos_path wins first & save() cleans matching legacy .pos
+    const std::string sub_book = (tmp.path() / "books/SciFi/Dune.epub").string();
+    tmp.write_file("books/SciFi/Dune.epub", "epub");
+    const std::string legacy_key = avocado::BookProgressStore::hash_book_filename("Dune.epub");
+    const std::string legacy_pos = (tmp.path() / "settings/books" / (legacy_key + ".pos")).string();
+    tmp.write_file("settings/books/" + legacy_key + ".pos",
+                   "version=1\npath=" + sub_book + "\ntitle=Dune\nhighlight=0|1|0|Fear is the mind killer.\n");
+    TEST_CHECK(ps.remove_highlight_match(sub_book, 0, 0, "Fear is the mind killer.", legacy_pos));
+    TEST_CHECK(!fs::exists(legacy_pos));
+    avocado::BookProgress migrated;
+    TEST_CHECK(ps.load(sub_book, migrated) && migrated.highlights.empty());
 }
 
 static void test_vocabulary_store_dedup_and_sm2_srs() {

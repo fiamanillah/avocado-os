@@ -576,7 +576,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             sd_park_retry_ms_ = 0;
             sleep_sd_parked_ = true;
         }
-        uint32_t chunk_ms = 300000u;
+        uint32_t chunk_ms = 3600000u;  // 1h max standby slice (zero needless 5-min wakeups all night)
         if (cfg_.scheduled_sync_enabled) {
             const auto t = hal_.get_time();
             int cur_s = t.hour * 3600 + t.minute * 60 + t.second;
@@ -743,7 +743,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
          (guard_cur_ms - sleep_toggle_guard_ms_) >= 2500u);
     if (cfg_.face_down_sleep && screen_ != ScreenId::Boot && screen_ != ScreenId::Sleep &&
         !is_usb_msc_active() && !hal_.epd_busy() && face_down_grace_ok &&
-        (now_ms - last_face_down_poll_ms_) >= 400u) {
+        (now_ms - last_face_down_poll_ms_) >= 750u) {
         last_face_down_poll_ms_ = now_ms;
         if (hal_.poll_face_down()) {
             if (face_down_since_ms_ == 0) {

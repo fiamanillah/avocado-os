@@ -285,7 +285,7 @@ private:
     }
     void detach_all_ui_for_font_swap();
     void refresh_library_cache(bool sync_index = true);
-    void refresh_library_cache_unlocked(bool sync_index = true);
+    bool refresh_library_cache_unlocked(bool sync_index = true);
     void release_all_sd_handles();
     void configure_page_renderer();
     void init_global_chrome();
@@ -316,6 +316,7 @@ private:
     void book_detail_delete();
     void select_next_active_book(const std::string& exclude_path = "");
     void close_book_if_matches(const std::string& path);
+    void sync_active_book_snapshot();
     void recorder_open_rename(size_t idx);
     void render_reader();
     void render_dictionary_app();
@@ -516,6 +517,7 @@ private:
     void stop_transfer_services();
     void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer, int return_detail = -1);
     void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
+    std::string build_web_status_json();
     void refresh_sync_digests_locked();
     void gdrive_enter_folder(const std::string& name, const std::string& id);
     void gdrive_refresh_current();
@@ -752,6 +754,7 @@ private:
     std::atomic<uint32_t> my_clippings_dirty_ms_{0};
     bool wifi_scan_attempted_ = false;
     std::atomic<bool> incoming_fs_changed_{false};
+    std::atomic<bool> incoming_progress_changed_{false};
     std::string ota_github_status_;
     std::string ota_github_tag_;
     std::string ota_github_bin_url_;
@@ -893,6 +896,8 @@ private:
                               const std::string& body, int& out_code,
                               std::string& out_ctype, std::string& out_body);
     std::mutex companion_mu_;
+    std::string active_book_path_snapshot_;
+    std::vector<uint32_t> active_book_chapter_sizes_;
     mutable std::mutex cfg_snap_mu_;
     DeviceConfig companion_cfg_snapshot_;
     bool companion_forget_pending_ = false;
@@ -907,6 +912,7 @@ private:
     std::atomic<uint64_t> sync_books_sig_{0};
     std::atomic<uint64_t> sync_state_sig_{0};
     std::atomic<uint64_t> sync_clip_sig_{0};
+    std::atomic<uint64_t> sync_stats_sig_{0};
     uint32_t boot_session_id_ = 1;
     uint32_t last_http_burst_ms_ = 0;
     bool library_retry_render_ = false;

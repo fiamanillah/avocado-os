@@ -16,8 +16,9 @@ import java.util.concurrent.TimeUnit
 
 class AvocadoApp : Application(), ImageLoaderFactory {
     val db by lazy { AppDatabase.get(this) }
+    val prefs by lazy { com.avocado.companion.data.local.CompanionPrefs(this) }
     val coverCacheDir: java.io.File by lazy { filesDir.resolve("book_covers").apply { mkdirs() } }
-    val repo by lazy { BookSyncRepository(db, coverCacheDir = coverCacheDir) }
+    val repo by lazy { BookSyncRepository(db, coverCacheDir = coverCacheDir, prefs = prefs) }
 
     @Volatile
     var wifiTokenProvider: () -> String = { "" }

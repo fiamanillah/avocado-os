@@ -56,6 +56,7 @@ QueueHandle_t g_key_queue = nullptr;
 std::atomic<bool> g_boot_ready{false};
 std::atomic<bool> g_top_swipe_pending{false};
 std::atomic<bool> g_ble_pager_inited{false};
+std::atomic<bool> g_ble_pager_active{false};
 avocado::AvocadoApp* g_app = nullptr;
 
 void post_key(avocado::HardwareKey key, avocado::KeyPressType press) {
@@ -256,8 +257,18 @@ bool AvocadoIsBlePagerInited() {
     return g_ble_pager_inited.load(std::memory_order_acquire);
 }
 
+void AvocadoSetBlePagerActive(bool active) {
+    g_ble_pager_active.store(active, std::memory_order_release);
+}
+
+bool AvocadoIsBlePagerActive() {
+    return g_ble_pager_inited.load(std::memory_order_acquire) &&
+           g_ble_pager_active.load(std::memory_order_acquire);
+}
+
 bool AvocadoTriggerBleScan() {
     AvocadoEnsureBlePagerInit();
+    AvocadoSetBlePagerActive(true);
     return BlePageTurnerScan(on_ble_pager_cmd, false);
 }
 
@@ -293,7 +304,7 @@ void AvocadoOnDisplayTick() {
     }
 
     AvocadoFlushFactoryVcomCache();
-    if (g_ble_pager_inited.load(std::memory_order_relaxed)) {
+    if (AvocadoIsBlePagerActive()) {
         BlePageTurnerPoll();
     }
     if (g_top_swipe_pending.exchange(false, std::memory_order_acq_rel)) {

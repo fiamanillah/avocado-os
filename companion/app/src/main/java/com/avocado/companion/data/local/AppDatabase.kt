@@ -35,8 +35,18 @@ interface BookDao {
     @Query("UPDATE books SET category = :category WHERE relPath IN (:relPaths)")
     suspend fun updateCategoryBatch(relPaths: List<String>, category: String)
 
-    @Query("UPDATE books SET progressPct = 0, readingSeconds = 0, finished = 0, bookmarkCount = 0, highlightCount = 0, syncedToServer = 0 WHERE relPath = :relPath")
+    @Query("UPDATE books SET progressPct = 0, chapterIdx = 0, pageIdx = 0, readingSeconds = 0, finished = 0, updatedTs = 0, bookmarkCount = 0, highlightCount = 0, syncedToServer = 0, pendingProgressSync = 0 WHERE relPath = :relPath")
     suspend fun clearSyncState(relPath: String)
+
+    @Query("UPDATE books SET localCoverPath = :coverPath WHERE relPath = :relPath")
+    suspend fun updateLocalCoverPath(relPath: String, coverPath: String)
+
+    @androidx.room.Transaction
+    suspend fun updateLocalCoverPathsBatch(pairs: List<Pair<String, String>>) {
+        for ((rel, path) in pairs) {
+            updateLocalCoverPath(rel, path)
+        }
+    }
 
     @Query("DELETE FROM books WHERE relPath = :relPath")
     suspend fun deleteByRelPath(relPath: String)
@@ -82,6 +92,9 @@ interface CategoryDao {
 
     @Query("DELETE FROM categories WHERE name = :name")
     suspend fun delete(name: String)
+
+    @Query("DELETE FROM categories WHERE name NOT IN (:activeNames) AND name != 'Uncategorized'")
+    suspend fun deleteOrphaned(activeNames: List<String>)
 }
 
 @Dao

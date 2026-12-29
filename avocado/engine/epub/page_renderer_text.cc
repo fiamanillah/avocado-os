@@ -1,3 +1,4 @@
+#include "avocado/core/avocado_utf8.h"
 #include "avocado/engine/epub/page_renderer_internal.h"
 #include "avocado/engine/epub/cover_cache.h"
 
@@ -76,36 +77,19 @@ bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& 
 }
 
 uint32_t next_utf8(const std::string& s, size_t& i) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c < 0x80) {
-        ++i;
-        return c;
-    }
-    uint32_t cp = 0;
-    int extra = 0;
-    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
-    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
-    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
-    else { ++i; return 0xFFFD; }
-    ++i;
-    for (int k = 0; k < extra && i < s.size(); ++k) {
-        cp = (cp << 6) | (static_cast<unsigned char>(s[i++]) & 0x3F);
-    }
-    return cp;
+    return avocado::utf8::decode_next(s, i);
 }
 
 bool is_unicode_arabic(uint32_t cp) {
-    return (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
-           (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) ||
-           (cp >= 0xFE70 && cp <= 0xFEFF);
+    return avocado::utf8::is_arabic_cp(cp);
 }
 
 bool is_bengali_letter(uint32_t cp) {
-    return cp >= 0x0980 && cp <= 0x09FF;
+    return avocado::utf8::is_bengali_cp(cp);
 }
 
 bool is_preshaped_script(uint32_t cp) {
-    return (cp >= 0x1200 && cp <= 0x167F);
+    return avocado::utf8::is_preshaped_script_cp(cp);
 }
 
 uint32_t first_meaningful_cp(const std::string& word) {

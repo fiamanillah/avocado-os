@@ -6,10 +6,13 @@ import com.avocado.companion.data.remote.PublicBookMetadata
 import com.avocado.companion.data.sync.BookSyncRepository
 import com.avocado.companion.data.sync.DeviceBookMeta
 import com.avocado.companion.data.sync.DeviceStatus
+import com.avocado.companion.data.sync.ManifestBookRow
 import com.avocado.companion.data.sync.PluginInfoDto
+import com.avocado.companion.data.sync.PosCodec
 import com.avocado.companion.data.sync.TsvSyncCodec
 import com.avocado.companion.data.sync.parseWifiUrlAndToken
 import kotlinx.serialization.json.Json
+import com.avocado.companion.engine.EpubOpfHelper
 import com.avocado.companion.engine.EpubOptimizationOptions
 import com.avocado.companion.engine.EpubOptimizer
 import com.avocado.companion.engine.EpubReaderEngine
@@ -509,5 +512,72 @@ class TsvAndOptimizerTest {
         // Empty fallback library list while device status claims booksCount > 0 MUST abort prune
         assertTrue(BookSyncRepository.isUnsafeEmptyFallback(remoteCount = 0, statusBooksCount = 12))
         assertTrue(!BookSyncRepository.isUnsafeEmptyFallback(remoteCount = 0, statusBooksCount = 0))
+    }
+
+    @Test
+    fun diffManifestMatchesMovedBooksAndEnforcesHttps() {
+        val local = listOf(
+            BookEntity(
+                relPath = "Dune.epub",
+                fileName = "Dune.epub",
+                title = "Dune",
+                author = "Frank Herbert",
+                sizeBytes = 123456L,
+                bookHash = "",
+                progressPct = 42,
+                onDevice = true
+            )
+        )
+        val manifest = listOf(
+            ManifestBookRow(
+                relPath = "SciFi/Dune.epub",
+                bookHash = TsvSyncCodec.fnv1a64FilenameHex("SciFi/Dune.epub"),
+                sizeBytes = 123456L,
+                mtimeSec = 1000L,
+                progressPct = 42,
+                chapterIdx = 3,
+                pageIdx = 2,
+                finished = false,
+                readingSeconds = 600L,
+                updatedTs = 1700000000L,
+                highlightCount = 1,
+                bookmarkCount = 0,
+                category = "Sci-Fi"
+            )
+        )
+        val diff = TsvSyncCodec.diffManifestBooks(local, manifest)
+        assertEquals(0, diff.newRemoteEntries.size)
+        assertEquals(1, diff.updatedEntities.size)
+        assertEquals("SciFi/Dune.epub", diff.updatedEntities[0].relPath)
+        assertEquals(42, diff.updatedEntities[0].progressPct)
+        assertEquals(listOf("Dune.epub"), diff.removedRelPaths)
+
+        // Public HTTP upgrades to HTTPS; local LAN HTTP stays intact
+        assertEquals("https://sync.koreader.rocks", PosCodec.requireHttpsUnlessLan("http://sync.koreader.rocks/"))
+        assertEquals("http://192.168.4.1:8080", PosCodec.requireHttpsUnlessLan("http://192.168.4.1:8080"))
+        assertEquals("http://10.0.0.5:8080", PosCodec.requireHttpsUnlessLan("http://10.0.0.5:8080"))
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            PosCodec.sha256Hex("abc".toByteArray())
+        )
+
+        // Strict OPF subject + series parsing
+        val opf = """
+            <metadata>
+              <dc:title>Foundation</dc:title>
+              <dc:creator>Isaac Asimov</dc:creator>
+              <dc:subjectivity>ignored</dc:subjectivity>
+              <dc:subject>Sci-Fi</dc:subject>
+              <dc:subject lang="en">Space Opera</dc:subject>
+              <meta name="calibre:series" content="Foundation Series"/>
+              <meta name="calibre:series_index" content="2.0"/>
+            </metadata>
+        """.trimIndent()
+        val parsed = EpubOpfHelper.parseOpfMetadata(opf, "Fallback")
+        assertEquals("Foundation", parsed.title)
+        assertEquals("Isaac Asimov", parsed.author)
+        assertEquals("Sci-Fi, Space Opera", parsed.genresCsv)
+        assertEquals("Foundation Series", parsed.series)
+        assertEquals(2.0f, parsed.seriesIndex)
     }
 }

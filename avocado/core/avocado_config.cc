@@ -24,16 +24,61 @@ bool extract_int(const std::string& json, const char* key, int& out) {
     return json_extract_int(json, key, out);
 }
 
+std::string serialize_paired_devices(const DeviceConfig& c) {
+    std::string out;
+    for (size_t i = 0; i < c.paired_devices.size(); ++i) {
+        if (i > 0) out.push_back(';');
+        out += c.paired_devices[i].id + "|" + c.paired_devices[i].name + "|" + c.paired_devices[i].token;
+    }
+    return out;
+}
+
+void parse_paired_devices(const std::string& paired_ser, DeviceConfig& c) {
+    c.paired_devices.clear();
+    size_t pos = 0;
+    while (!paired_ser.empty() && pos < paired_ser.size()) {
+        auto semi = paired_ser.find(';', pos);
+        std::string entry = (semi == std::string::npos) ? paired_ser.substr(pos) : paired_ser.substr(pos, semi - pos);
+        auto b1 = entry.find('|');
+        auto b2 = (b1 == std::string::npos) ? std::string::npos : entry.find('|', b1 + 1);
+        if (b1 != std::string::npos && b2 != std::string::npos) {
+            c.add_paired_device(entry.substr(0, b1), entry.substr(b1 + 1, b2 - b1 - 1), entry.substr(b2 + 1));
+        }
+        if (semi == std::string::npos) break;
+        pos = semi + 1;
+    }
+}
+
 }  // namespace
+
+#ifdef AVOCADO_TARGET_ESP32S31
+bool nvs_get_secret(const char* key, std::string& out);
+bool nvs_set_secret(const char* key, const std::string& val);
+#endif
 
 bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) {
     std::error_code ec;
     fs::create_directories(settings_dir, ec);
     std::string dst = settings_dir + "/sys_config.json";
     std::string tmp = dst + ".tmp";
+#ifdef AVOCADO_TARGET_ESP32S31
+    (void)nvs_set_secret("wifi_pass", c.wifi_pass);
+    (void)nvs_set_secret("kosync_pass", c.kosync_pass);
+    (void)nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token);
+    (void)nvs_set_secret("paired_dev", serialize_paired_devices(c));
+    const std::string json_wifi_pass;
+    const std::string json_kosync_pass;
+    const std::string json_gdrive_rtok;
+    const std::string json_paired;
+#else
+    const std::string& json_wifi_pass = c.wifi_pass;
+    const std::string& json_kosync_pass = c.kosync_pass;
+    const std::string& json_gdrive_rtok = c.gdrive_refresh_token;
+    const std::string json_paired = serialize_paired_devices(c);
+#endif
     std::ostringstream f;
     f << "{\n"
-          << "  \"version\": 3,\n"
+          << "  \"version\": 4,\n"
           << "  \"fl_enabled\": " << (c.frontlight.enabled ? "true" : "false") << ",\n"
           << "  \"fl_brightness\": " << static_cast<int>(c.frontlight.brightness) << ",\n"
           << "  \"fl_warmth\": " << static_cast<int>(c.frontlight.warmth) << ",\n"
@@ -106,7 +151,7 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
           << "  \"haptic_strength\": " << static_cast<int>(c.haptic_strength) << ",\n"
           << "  \"shake_to_turn\": " << (c.shake_to_turn ? "true" : "false") << ",\n"
           << "  \"wifi_ssid\": \"" << json_escape(c.wifi_ssid) << "\",\n"
-          << "  \"wifi_pass\": \"" << json_escape(c.wifi_pass) << "\",\n"
+          << "  \"wifi_pass\": \"" << json_escape(json_wifi_pass) << "\",\n"
           << "  \"wifi_auto_off_sleep\": " << (c.wifi_auto_off_sleep ? "true" : "false") << ",\n"
           << "  \"bt_audio_paired_addr\": \"" << json_escape(c.bt_audio_paired_addr) << "\",\n"
           << "  \"bt_audio_paired_name\": \"" << json_escape(c.bt_audio_paired_name) << "\",\n"
@@ -118,24 +163,19 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
           << "  \"kosync_enabled\": " << (c.kosync_enabled ? "true" : "false") << ",\n"
           << "  \"kosync_url\": \"" << json_escape(c.kosync_url) << "\",\n"
           << "  \"kosync_user\": \"" << json_escape(c.kosync_user) << "\",\n"
-          << "  \"kosync_pass\": \"" << json_escape(c.kosync_pass) << "\",\n"
+          << "  \"kosync_pass\": \"" << json_escape(json_kosync_pass) << "\",\n"
           << "  \"kosync_match_filename\": " << (c.kosync_match_filename ? "true" : "false") << ",\n";
         std::string gdf_ser;
         for (size_t i = 0; i < c.gdrive_folders.size(); ++i) {
             if (i > 0) gdf_ser.push_back(';');
             gdf_ser += c.gdrive_folders[i].name + "|" + c.gdrive_folders[i].id;
         }
-        std::string paired_ser;
-        for (size_t i = 0; i < c.paired_devices.size(); ++i) {
-            if (i > 0) paired_ser.push_back(';');
-            paired_ser += c.paired_devices[i].id + "|" + c.paired_devices[i].name + "|" + c.paired_devices[i].token;
-        }
         f << "  \"gdrive_folder_id\": \"" << json_escape(c.gdrive_folder_id) << "\",\n"
           << "  \"gdrive_folders\": \"" << json_escape(gdf_ser) << "\",\n"
           << "  \"gdrive_api_key\": \"" << json_escape(c.gdrive_api_key) << "\",\n"
           << "  \"gdrive_client_id\": \"" << json_escape(c.gdrive_client_id) << "\",\n"
-          << "  \"gdrive_refresh_token\": \"" << json_escape(c.gdrive_refresh_token) << "\",\n"
-          << "  \"paired_devices\": \"" << json_escape(paired_ser) << "\",\n"
+          << "  \"gdrive_refresh_token\": \"" << json_escape(json_gdrive_rtok) << "\",\n"
+          << "  \"paired_devices\": \"" << json_escape(json_paired) << "\",\n"
           << "  \"selected_wallpaper\": \"" << json_escape(c.selected_wallpaper) << "\",\n"
           << "  \"standby_timeout_sec\": " << c.standby_timeout_sec << ",\n"
           << "  \"poweroff_timeout_min\": " << c.poweroff_timeout_min << ",\n"
@@ -324,20 +364,31 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     extract_str(j, "gdrive_refresh_token", c.gdrive_refresh_token);
     std::string paired_ser;
     if (extract_str(j, "paired_devices", paired_ser)) {
-        c.paired_devices.clear();
-        size_t pos = 0;
-        while (!paired_ser.empty() && pos < paired_ser.size()) {
-            auto semi = paired_ser.find(';', pos);
-            std::string entry = (semi == std::string::npos) ? paired_ser.substr(pos) : paired_ser.substr(pos, semi - pos);
-            auto b1 = entry.find('|');
-            auto b2 = (b1 == std::string::npos) ? std::string::npos : entry.find('|', b1 + 1);
-            if (b1 != std::string::npos && b2 != std::string::npos) {
-                c.add_paired_device(entry.substr(0, b1), entry.substr(b1 + 1, b2 - b1 - 1), entry.substr(b2 + 1));
-            }
-            if (semi == std::string::npos) break;
-            pos = semi + 1;
+        parse_paired_devices(paired_ser, c);
+    }
+    bool migrated_secrets = false;
+#ifdef AVOCADO_TARGET_ESP32S31
+    if (!c.wifi_pass.empty()) { (void)nvs_set_secret("wifi_pass", c.wifi_pass); migrated_secrets = true; }
+    else { (void)nvs_get_secret("wifi_pass", c.wifi_pass); }
+    if (!c.kosync_pass.empty()) { (void)nvs_set_secret("kosync_pass", c.kosync_pass); migrated_secrets = true; }
+    else { (void)nvs_get_secret("kosync_pass", c.kosync_pass); }
+    if (!c.gdrive_refresh_token.empty()) {
+        (void)nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token);
+        migrated_secrets = true;
+    } else {
+        (void)nvs_get_secret("gdrive_rtok", c.gdrive_refresh_token);
+    }
+    if (!c.paired_devices.empty()) {
+        (void)nvs_set_secret("paired_dev", serialize_paired_devices(c));
+        migrated_secrets = true;
+    } else {
+        std::string nvs_paired;
+        if (nvs_get_secret("paired_dev", nvs_paired) && !nvs_paired.empty()) {
+            parse_paired_devices(nvs_paired, c);
         }
     }
+    if (c.wifi_pass.size() > 63) c.wifi_pass.resize(63);
+#endif
     extract_str(j, "selected_wallpaper", c.selected_wallpaper);
     if (extract_int(j, "standby_timeout_sec", v)) {
         c.standby_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 3600));
@@ -356,7 +407,7 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     if (extract_int(j, "daily_goal_min", v)) c.daily_goal_min = static_cast<uint16_t>(std::clamp(v, 5, 240));
     if (extract_int(j, "yearly_book_goal", v)) c.yearly_book_goal = static_cast<uint16_t>(std::clamp(v, 1, 365));
     extract_str(j, "current_book_path", c.current_book_path);
-    if (cfg_ver < 3) {
+    if (cfg_ver < 4 || migrated_secrets) {
         save_device_config(settings_dir, c);
     }
     return true;

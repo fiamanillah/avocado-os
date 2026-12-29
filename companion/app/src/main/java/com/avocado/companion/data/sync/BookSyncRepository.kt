@@ -28,7 +28,8 @@ class BookSyncRepository(
     private val db: AppDatabase,
     private val coverCacheDir: File? = null,
     private val metadataClient: MetadataClient = MetadataClient(),
-    private val koSyncClient: KoSyncClient = KoSyncClient()
+    private val koSyncClient: KoSyncClient = KoSyncClient(),
+    private val prefs: com.avocado.companion.data.local.CompanionPrefs? = null
 ) {
     private val bookDao = db.bookDao()
     private val categoryDao = db.categoryDao()
@@ -126,7 +127,7 @@ class BookSyncRepository(
                 ts = b.updatedTs,
                 readingSeconds = b.readingSeconds,
                 finished = b.finished,
-                force = true,
+                force = false,
                 chapterFrac = cfrac
             )
             if (ok) {
@@ -186,10 +187,12 @@ class BookSyncRepository(
     }
 
     private suspend fun pushCategoriesIfChanged(transport: DeviceTransport, books: List<BookEntity>) {
-        val sig = TsvSyncCodec.serializeCategoriesTsv(books)
-        if (sig == lastPushedCategoriesSig) return
+        val sig = PosCodec.sha256Hex(TsvSyncCodec.serializeCategoriesTsv(books).toByteArray(Charsets.UTF_8))
+        val prev = prefs?.lastPushedCategoriesSig?.ifBlank { lastPushedCategoriesSig } ?: lastPushedCategoriesSig
+        if (sig == prev) return
         if (transport.pushCategories(books)) {
             lastPushedCategoriesSig = sig
+            prefs?.lastPushedCategoriesSig = sig
         }
     }
 
@@ -245,7 +248,8 @@ class BookSyncRepository(
         val booksCount: Int,
         val pulledFullLibrary: Boolean,
         val clippingsSynced: Boolean,
-        val pushedLocalChanges: Boolean = false
+        val pushedLocalChanges: Boolean = false,
+        val statsSynced: Boolean = false
     )
 
     suspend fun cacheBookCoverOnly(
@@ -304,6 +308,7 @@ class BookSyncRepository(
         lastBooksSig: String = "",
         lastStateSig: String = "",
         lastClipSig: String = "",
+        lastStatsSig: String = "",
         onStage: (String) -> Unit = {}
     ): Result<PrioritySyncDeltaOutcome> = withContext(Dispatchers.IO) {
         runCatching {
@@ -314,6 +319,7 @@ class BookSyncRepository(
             val pushedLocal = uploaded > 0 || pushedProg > 0 || mutatedClips
             val localBooks = bookDao.getAll()
             val deviceCount = localBooks.count { it.onDevice }
+            val statsAligned = (status.statsSig.isNotBlank() && status.statsSig == lastStatsSig)
             val alignedDigests = isDigestAligned(
                 status = status,
                 deviceBookCount = deviceCount,
@@ -322,7 +328,7 @@ class BookSyncRepository(
                 lastStateSig = lastStateSig,
                 lastClipSig = lastClipSig,
                 pushedLocal = pushedLocal
-            )
+            ) && statsAligned
 
             if (alignedDigests) {
                 return@runCatching PrioritySyncDeltaOutcome(
@@ -330,114 +336,201 @@ class BookSyncRepository(
                     booksCount = maxOf(status.booksCount, localBooks.size),
                     pulledFullLibrary = true,
                     clippingsSynced = false,
-                    pushedLocalChanges = false
+                    pushedLocalChanges = false,
+                    statsSynced = false
                 )
             }
 
-            onStage("Comparing library index…")
-            val manifest = if (prefetchedRemote == null) transport.fetchSyncManifest() else null
             var booksTotal = status.booksCount
             val fullLib = true
+            var stateHandled = false
+            var dirtyClipBooks: List<String>? = null
+            val booksAligned = status.booksSig.isNotBlank() &&
+                status.booksSig == lastBooksSig &&
+                status.booksCount == deviceCount &&
+                deviceCount > 0 &&
+                prefetchedRemote == null
 
-            if (manifest != null) {
-                val diff = TsvSyncCodec.diffManifestBooks(localBooks, manifest)
-                val newEntities = mutableListOf<BookEntity>()
-                if (diff.newRemoteEntries.isNotEmpty()) {
-                    if (diff.newRemoteEntries.size <= 3) {
-                        for (row in diff.newRemoteEntries) {
-                            currentCoroutineContext().ensureActive()
-                            kotlinx.coroutines.delay(100)
-                            val dm = transport.fetchBookMetadataResult(row.relPath).getOrThrow()
-                            newEntities += BookEntity(
-                                relPath = row.relPath,
-                                fileName = row.relPath.substringAfterLast('/'),
-                                title = dm?.title?.ifBlank { row.relPath.substringAfterLast('/').substringBeforeLast('.') }
-                                    ?: row.relPath.substringAfterLast('/').substringBeforeLast('.'),
-                                author = dm?.author?.ifBlank { "Unknown Author" } ?: "Unknown Author",
-                                category = row.category,
-                                series = dm?.series.orEmpty(),
-                                seriesIndex = dm?.seriesIndex ?: 0f,
-                                genresCsv = dm?.genresCsv.orEmpty(),
-                                language = dm?.language.orEmpty(),
-                                publisher = dm?.publisher.orEmpty(),
-                                publishYear = dm?.publishYear.orEmpty(),
-                                isbn = dm?.isbn.orEmpty(),
-                                pageCount = dm?.estimatedPages ?: 0,
-                                description = dm?.description.orEmpty(),
-                                progressPct = row.progressPct,
-                                chapterIdx = row.chapterIdx,
-                                pageIdx = row.pageIdx,
-                                readingSeconds = row.readingSeconds,
-                                finished = row.finished,
-                                updatedTs = row.updatedTs,
-                                bookmarkCount = row.bookmarkCount,
-                                highlightCount = row.highlightCount,
-                                sizeBytes = row.sizeBytes,
-                                bookHash = row.bookHash,
-                                onDevice = true
+            if (booksAligned) {
+                val syncState = transport.fetchSyncState()
+                if (syncState != null && syncState.books.size == deviceCount) {
+                    stateHandled = true
+                    onStage("Syncing lightweight reading state…")
+                    val localByRel = localBooks.associateBy { it.relPath }
+                    val updatedRows = mutableListOf<BookEntity>()
+                    val dirtyClips = mutableListOf<String>()
+                    for (sr in syncState.books) {
+                        val old = localByRel[sr.relPath] ?: continue
+                        val keepLocalProg = old.pendingProgressSync && old.updatedTs >= sr.updatedTs
+                        val useRemote = !keepLocalProg && (
+                            sr.updatedTs > old.updatedTs ||
+                                (!old.pendingProgressSync && (sr.progressPct != old.progressPct || sr.chapterIdx != old.chapterIdx))
+                            )
+                        val nextPct = if (useRemote) sr.progressPct else old.progressPct
+                        val nextCh = if (useRemote) sr.chapterIdx else old.chapterIdx
+                        val nextPg = if (useRemote) sr.pageIdx else old.pageIdx
+                        val nextSec = maxOf(sr.readingSeconds, old.readingSeconds)
+                        val nextFin = sr.finished || old.finished || nextPct >= 100
+                        val nextTs = maxOf(sr.updatedTs, old.updatedTs)
+                        if (nextPct != old.progressPct || nextCh != old.chapterIdx || nextPg != old.pageIdx ||
+                            nextSec != old.readingSeconds || nextFin != old.finished || nextTs != old.updatedTs ||
+                            sr.highlightCount != old.highlightCount || sr.bookmarkCount != old.bookmarkCount) {
+                            updatedRows += old.copy(
+                                pendingProgressSync = keepLocalProg,
+                                progressPct = nextPct,
+                                chapterIdx = nextCh,
+                                pageIdx = nextPg,
+                                readingSeconds = nextSec,
+                                finished = nextFin,
+                                updatedTs = nextTs,
+                                highlightCount = sr.highlightCount,
+                                bookmarkCount = sr.bookmarkCount
                             )
                         }
-                    } else {
-                        val remoteAll = transport.fetchLibraryResult(offset = 0, limit = 0).getOrThrow()
-                        val newSet = diff.newRemoteEntries.mapTo(HashSet()) { it.relPath }
-                        newEntities += remoteAll.filter { it.relPath in newSet }
-                        if (newEntities.isEmpty()) {
-                            error("Device returned empty metadata for ${diff.newRemoteEntries.size} new books")
+                        if (sr.highlightCount != old.highlightCount ||
+                            (status.clipSig != lastClipSig && sr.updatedTs > old.updatedTs)) {
+                            dirtyClips += sr.relPath
                         }
                     }
-                }
-                val toUpsert = diff.updatedEntities + newEntities
-                val existingCatNames = if (diff.categoriesChanged.isNotEmpty()) {
-                    categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
-                } else mutableSetOf()
-                val newCats = diff.categoriesChanged
-                    .filter { existingCatNames.add(it.lowercase()) }
-                    .map { CategoryEntity(name = it) }
-                db.withTransaction {
-                    if (toUpsert.isNotEmpty()) bookDao.upsertAll(toUpsert)
-                    if (diff.removedRelPaths.isNotEmpty()) {
-                        for (chunk in diff.removedRelPaths.chunked(500)) {
-                            bookDao.deleteByRelPaths(chunk)
-                        }
+                    if (updatedRows.isNotEmpty()) {
+                        db.withTransaction { bookDao.upsertAll(updatedRows) }
                     }
-                    if (newCats.isNotEmpty()) {
-                        categoryDao.upsertAll(newCats)
+                    if (dirtyClips.isNotEmpty() && dirtyClips.size <= 6) {
+                        dirtyClipBooks = dirtyClips
                     }
+                    booksTotal = maxOf(booksTotal, syncState.books.size)
                 }
-                booksTotal = maxOf(booksTotal, manifest.size)
-            } else {
-                val remoteList = prefetchedRemote ?: transport.fetchLibraryResult(offset = 0, limit = 0).getOrThrow()
-                if (isUnsafeEmptyFallback(remoteList.size, status.booksCount)) {
-                    error("Empty library response while device reports ${status.booksCount} books")
-                }
-                mergeAndPruneLibrary(remoteList, pruneMissing = true)
-                booksTotal = maxOf(booksTotal, remoteList.size)
             }
 
-            // Priority 2: Clippings & reading stats (after brief breather)
+            if (!stateHandled) {
+                onStage("Comparing library index…")
+                val manifest = if (prefetchedRemote == null) transport.fetchSyncManifest() else null
+                if (manifest != null) {
+                    val diff = TsvSyncCodec.diffManifestBooks(localBooks, manifest)
+                    val newEntities = mutableListOf<BookEntity>()
+                    if (diff.newRemoteEntries.isNotEmpty()) {
+                        if (diff.newRemoteEntries.size <= 3) {
+                            for (row in diff.newRemoteEntries) {
+                                currentCoroutineContext().ensureActive()
+                                kotlinx.coroutines.delay(100)
+                                val dm = transport.fetchBookMetadataResult(row.relPath).getOrThrow()
+                                newEntities += BookEntity(
+                                    relPath = row.relPath,
+                                    fileName = row.relPath.substringAfterLast('/'),
+                                    title = dm?.title?.ifBlank { row.relPath.substringAfterLast('/').substringBeforeLast('.') }
+                                        ?: row.relPath.substringAfterLast('/').substringBeforeLast('.'),
+                                    author = dm?.author?.ifBlank { "Unknown Author" } ?: "Unknown Author",
+                                    category = row.category,
+                                    series = dm?.series.orEmpty(),
+                                    seriesIndex = dm?.seriesIndex ?: 0f,
+                                    genresCsv = dm?.genresCsv.orEmpty(),
+                                    language = dm?.language.orEmpty(),
+                                    publisher = dm?.publisher.orEmpty(),
+                                    publishYear = dm?.publishYear.orEmpty(),
+                                    isbn = dm?.isbn.orEmpty(),
+                                    pageCount = dm?.estimatedPages ?: 0,
+                                    description = dm?.description.orEmpty(),
+                                    progressPct = row.progressPct,
+                                    chapterIdx = row.chapterIdx,
+                                    pageIdx = row.pageIdx,
+                                    readingSeconds = row.readingSeconds,
+                                    finished = row.finished,
+                                    updatedTs = row.updatedTs,
+                                    bookmarkCount = row.bookmarkCount,
+                                    highlightCount = row.highlightCount,
+                                    sizeBytes = row.sizeBytes,
+                                    bookHash = row.bookHash,
+                                    onDevice = true
+                                )
+                            }
+                        } else {
+                            val remoteAll = transport.fetchLibraryResult(offset = 0, limit = 0).getOrThrow()
+                            val newSet = diff.newRemoteEntries.mapTo(HashSet()) { it.relPath }
+                            newEntities += remoteAll.filter { it.relPath in newSet }
+                            if (newEntities.isEmpty()) {
+                                error("Device returned empty metadata for ${diff.newRemoteEntries.size} new books")
+                            }
+                        }
+                    }
+                    val toUpsert = diff.updatedEntities + newEntities
+                    val existingCatNames = if (diff.categoriesChanged.isNotEmpty()) {
+                        categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
+                    } else mutableSetOf()
+                    val newCats = diff.categoriesChanged
+                        .filter { existingCatNames.add(it.lowercase()) }
+                        .map { CategoryEntity(name = it) }
+                    db.withTransaction {
+                        if (toUpsert.isNotEmpty()) bookDao.upsertAll(toUpsert)
+                        if (diff.removedRelPaths.isNotEmpty()) {
+                            for (chunk in diff.removedRelPaths.chunked(500)) {
+                                bookDao.deleteByRelPaths(chunk)
+                            }
+                        }
+                        if (newCats.isNotEmpty()) {
+                            categoryDao.upsertAll(newCats)
+                        }
+                        if (diff.categoriesChanged.isNotEmpty()) {
+                            categoryDao.deleteOrphaned(diff.categoriesChanged)
+                        }
+                    }
+                    booksTotal = maxOf(booksTotal, manifest.size)
+                } else {
+                    val remoteList = prefetchedRemote ?: transport.fetchLibraryResult(offset = 0, limit = 0).getOrThrow()
+                    if (isUnsafeEmptyFallback(remoteList.size, status.booksCount)) {
+                        error("Empty library response while device reports ${status.booksCount} books")
+                    }
+                    mergeAndPruneLibrary(remoteList, pruneMissing = true)
+                    booksTotal = maxOf(booksTotal, remoteList.size)
+                }
+            }
+
+            // Priority 2: Clippings (per-book scoped when only a few books changed) & reading stats
             var clipsSynced = false
             val needClippings = status.clipSig.isBlank() || status.clipSig != lastClipSig || mutatedClips
             if (needClippings) {
                 currentCoroutineContext().ensureActive()
                 onStage("Syncing highlights…")
-                kotlinx.coroutines.delay(250)
-                transport.fetchClippingsResult().onSuccess { clips ->
-                    mergeClippingsFromDevice(clips)
+                kotlinx.coroutines.delay(150)
+                val scopedBooks = dirtyClipBooks
+                if (!scopedBooks.isNullOrEmpty()) {
+                    for (rel in scopedBooks) {
+                        currentCoroutineContext().ensureActive()
+                        val bookClips = transport.fetchClippingsForBook(rel)
+                        db.withTransaction {
+                            val pendingTexts = clippingDao.getPendingSync()
+                                .filter { it.bookRelPath == rel }
+                                .mapTo(HashSet()) { "${it.bookRelPath}|${it.chapterIdx}|${it.text.trim()}" }
+                            clippingDao.deleteForBook(rel)
+                            val ins = bookClips.filter { "${it.bookRelPath}|${it.chapterIdx}|${it.text.trim()}" !in pendingTexts }
+                            if (ins.isNotEmpty()) clippingDao.insertAll(ins)
+                        }
+                    }
                     clipsSynced = true
+                } else {
+                    transport.fetchClippingsResult().onSuccess { clips ->
+                        mergeClippingsFromDevice(clips)
+                        clipsSynced = true
+                    }
                 }
             }
-            currentCoroutineContext().ensureActive()
-            onStage("Updating reading stats…")
-            kotlinx.coroutines.delay(200)
-            val stats = transport.fetchStats()
-            if (stats.isNotEmpty()) statDao.upsertAll(stats)
+            var statsSynced = false
+            val needStats = status.statsSig.isBlank() || status.statsSig != lastStatsSig
+            if (needStats) {
+                currentCoroutineContext().ensureActive()
+                onStage("Updating reading stats…")
+                kotlinx.coroutines.delay(150)
+                val stats = transport.fetchStats()
+                if (stats.isNotEmpty()) statDao.upsertAll(stats)
+                statsSynced = true
+            }
 
             PrioritySyncDeltaOutcome(
                 skippedAligned = false,
                 booksCount = booksTotal,
                 pulledFullLibrary = fullLib,
                 clippingsSynced = clipsSynced,
-                pushedLocalChanges = pushedLocal
+                pushedLocalChanges = pushedLocal,
+                statsSynced = statsSynced
             )
         }
     }
@@ -462,6 +555,14 @@ class BookSyncRepository(
         var consecutiveFailures = 0
         val deferredCatalog = linkedMapOf<String, LocalLibraryStore.CatalogEntry>()
         val (knownRels, knownHashes) = localLibraryStore?.loadCatalogKeys() ?: (emptySet<String>() to emptySet())
+        val pendingCoverUpdates = mutableListOf<BookEntity>()
+        suspend fun flushCoverBatch() {
+            if (pendingCoverUpdates.isNotEmpty()) {
+                val snap = pendingCoverUpdates.toList()
+                pendingCoverUpdates.clear()
+                bookDao.upsertAll(snap)
+            }
+        }
         try {
             for ((idx, b) in candidates.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -485,7 +586,7 @@ class BookSyncRepository(
                             localCoverPath = outFile.absolutePath,
                             metadataFetchedAt = maxOf(currentBook.metadataFetchedAt, System.currentTimeMillis())
                         )
-                        bookDao.upsert(currentBook)
+                        pendingCoverUpdates += currentBook
                         coversCached++
                     } else {
                         when (val cov = transport.fetchBookCoverOutcome(currentBook.relPath)) {
@@ -497,7 +598,7 @@ class BookSyncRepository(
                                             localCoverPath = outFile.absolutePath,
                                             metadataFetchedAt = System.currentTimeMillis()
                                         )
-                                        bookDao.upsert(currentBook)
+                                        pendingCoverUpdates += currentBook
                                         coversCached++
                                     }
                                 }
@@ -506,7 +607,7 @@ class BookSyncRepository(
                             is CoverFetchOutcome.Missing -> {
                                 if (currentBook.metadataFetchedAt == 0L) {
                                     currentBook = currentBook.copy(metadataFetchedAt = System.currentTimeMillis())
-                                    bookDao.upsert(currentBook)
+                                    pendingCoverUpdates += currentBook
                                 }
                                 consecutiveFailures = 0
                             }
@@ -519,6 +620,7 @@ class BookSyncRepository(
                         }
                         kotlinx.coroutines.delay(throttleMs)
                     }
+                    if (pendingCoverUpdates.size >= 8) flushCoverBatch()
                 }
 
                 if (coverTransportFailed || consecutiveFailures >= 2) continue
@@ -550,6 +652,7 @@ class BookSyncRepository(
                 }
             }
         } finally {
+            flushCoverBatch()
             localLibraryStore?.flushCatalogEntries(deferredCatalog)
         }
         coversCached to epubsCached

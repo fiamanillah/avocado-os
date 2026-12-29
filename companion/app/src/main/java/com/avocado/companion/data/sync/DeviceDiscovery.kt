@@ -55,6 +55,14 @@ object DeviceDiscovery {
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val u = req.url
+                if (!u.isHttps && !PosCodec.isLocalOrLanHost(u.toString())) {
+                    throw java.io.IOException("Blocked insecure HTTP request to public host: ${u.host}")
+                }
+                chain.proceed(req)
+            }
             .build()
     }
 

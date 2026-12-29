@@ -39,18 +39,24 @@ bool ci_less(const std::string& a, const std::string& b) {
     return a.size() < b.size();
 }
 
-bool ci_contains(const std::string& haystack, const std::string& needle) {
-    if (needle.empty()) return true;
-    if (needle.size() > haystack.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+std::string ascii_lower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool ci_contains_lower(const std::string& haystack, const std::string& needle_lower) {
+    if (needle_lower.empty()) return true;
+    if (needle_lower.size() > haystack.size()) return false;
+    for (size_t i = 0; i + needle_lower.size() <= haystack.size(); ++i) {
         size_t j = 0;
-        for (; j < needle.size(); ++j) {
-            if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
+        for (; j < needle_lower.size(); ++j) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(haystack[i + j]))) != needle_lower[j]) {
                 break;
             }
         }
-        if (j == needle.size()) return true;
+        if (j == needle_lower.size()) return true;
     }
     return false;
 }
@@ -63,9 +69,9 @@ std::string upper_ext_no_dot(const std::string& name) {
     return ext;
 }
 
-bool matches_filters(const LibraryItem& it, const LibraryQuery& q) {
+bool matches_filters(const LibraryItem& it, const LibraryQuery& q, const std::string& search_lower) {
     if (it.kind != LibraryItemKind::Book) {
-        if (!q.search.empty() && !ci_contains(it.title, q.search)) return false;
+        if (!search_lower.empty() && !ci_contains_lower(it.title, search_lower)) return false;
         return true;
     }
     if (q.status == LibraryStatusFilter::Unread && it.status != ReadingStatus::Unread) return false;
@@ -73,13 +79,13 @@ bool matches_filters(const LibraryItem& it, const LibraryQuery& q) {
     if (q.status == LibraryStatusFilter::Finished && it.status != ReadingStatus::Finished) return false;
     if (q.format == LibraryFormatFilter::Epub && it.ext_upper != "EPUB") return false;
     if (q.format == LibraryFormatFilter::Txt && it.ext_upper != "TXT") return false;
-    if (!q.search.empty()) {
-        if (!ci_contains(it.title, q.search) &&
-            !ci_contains(it.author, q.search) &&
-            !ci_contains(it.category, q.search) &&
-            !ci_contains(it.series, q.search) &&
-            !ci_contains(it.genres, q.search) &&
-            !ci_contains(it.entry.rel_path, q.search)) {
+    if (!search_lower.empty()) {
+        if (!ci_contains_lower(it.title, search_lower) &&
+            !ci_contains_lower(it.author, search_lower) &&
+            !ci_contains_lower(it.category, search_lower) &&
+            !ci_contains_lower(it.series, search_lower) &&
+            !ci_contains_lower(it.genres, search_lower) &&
+            !ci_contains_lower(it.entry.rel_path, search_lower)) {
             return false;
         }
     }
@@ -543,6 +549,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
                                      const CategoryStore* categories,
                                      bool allow_probe) {
     index.load();
+    const std::string search_lower = ascii_lower(query.search);
     std::vector<LibraryItem> all;
     std::vector<MediaEntry> owned_files;
     const std::vector<MediaEntry>& files_ref =
@@ -553,7 +560,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
         all.reserve(files_ref.size());
         for (const auto& f : files_ref) {
             LibraryItem it = make_book_item(f, progress_store, index, categories, allow_probe);
-            if (matches_filters(it, query)) all.push_back(std::move(it));
+            if (matches_filters(it, query, search_lower)) all.push_back(std::move(it));
         }
         sort_items(all, query);
     } else if (query.tab == LibraryTab::Categories) {
@@ -562,7 +569,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
         if (!query.active_category.empty()) {
             for (const auto& f : files_ref) {
                 LibraryItem it = make_book_item(f, progress_store, index, categories, allow_probe);
-                if (it.category == query.active_category && matches_filters(it, query)) {
+                if (it.category == query.active_category && matches_filters(it, query, search_lower)) {
                     all.push_back(std::move(it));
                 }
             }
@@ -586,7 +593,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
             std::unordered_map<std::string, LibraryItem> groups;
             for (const auto& f : files_ref) {
                 LibraryItem book = make_book_item(f, progress_store, index, categories, allow_probe);
-                if (!matches_filters(book, query)) continue;
+                if (!matches_filters(book, query, search_lower)) continue;
                 auto& g = groups[book.category];
                 if (g.child_count == 0) {
                     g.kind = LibraryItemKind::CategoryGroup;
@@ -671,7 +678,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
                 } else {
                     dir.sort_timestamp = e.mtime_sec;
                 }
-                if (matches_filters(dir, query)) all.push_back(std::move(dir));
+                if (matches_filters(dir, query, search_lower)) all.push_back(std::move(dir));
             }
 
             // Defense in depth: synthesize any top-level folder that has books in all_files
@@ -690,7 +697,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
                 dir.child_count = kv.second.books;
                 dir.reading_count = kv.second.reading;
                 dir.sort_timestamp = kv.second.latest_ts;
-                if (matches_filters(dir, query)) all.push_back(std::move(dir));
+                if (matches_filters(dir, query, search_lower)) all.push_back(std::move(dir));
             }
 
             // If loose root books exist (e.g. direct Wi-Fi Drop uploads), expose them in a virtual folder
@@ -706,7 +713,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
                 gen.child_count = loose_stats.books;
                 gen.reading_count = loose_stats.reading;
                 gen.sort_timestamp = loose_stats.latest_ts;
-                if (matches_filters(gen, query)) all.push_back(std::move(gen));
+                if (matches_filters(gen, query, search_lower)) all.push_back(std::move(gen));
             }
             sort_items(all, query);
         } else if (query.active_subdir == "__root__") {
@@ -714,7 +721,7 @@ LibraryPageResult build_library_page(const PathResolver& paths,
             for (const auto& f : all_files) {
                 if (f.rel_path.find('/') != std::string::npos) continue;
                 LibraryItem it = make_book_item(f, progress_store, index, categories, allow_probe);
-                if (matches_filters(it, query)) all.push_back(std::move(it));
+                if (matches_filters(it, query, search_lower)) all.push_back(std::move(it));
             }
             sort_items(all, query);
         } else {
@@ -745,10 +752,10 @@ LibraryPageResult build_library_page(const PathResolver& paths,
                     auto cit = sub_counts.find(e.rel_path);
                     dir.child_count = (cit != sub_counts.end()) ? cit->second : 0;
                     dir.sort_timestamp = e.mtime_sec;
-                    if (matches_filters(dir, query)) all.push_back(std::move(dir));
+                    if (matches_filters(dir, query, search_lower)) all.push_back(std::move(dir));
                 } else {
                     LibraryItem it = make_book_item(e, progress_store, index, categories, allow_probe);
-                    if (matches_filters(it, query)) all.push_back(std::move(it));
+                    if (matches_filters(it, query, search_lower)) all.push_back(std::move(it));
                 }
             }
             sort_items(all, query);

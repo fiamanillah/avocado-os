@@ -197,7 +197,7 @@ struct DeviceConfig {
 
     // Power
     uint16_t standby_timeout_sec = 300;   // 5 min
-    uint16_t poweroff_timeout_min = 0;    // 0=Stay in light-sleep standby (wake on press); 5..480 min optional
+    uint16_t poweroff_timeout_min = 60;   // 0=Stay in light-sleep standby; 5..480 min auto power-off (default 60m)
     bool face_down_sleep = true;          // Auto-sleep when placed flat face-down
     bool fl_auto_off = true;              // Auto-turn off frontlight when idle
     uint16_t fl_timeout_sec = 120;        // 0=At Auto-Sleep, or 60..900s on non-reader/all screens

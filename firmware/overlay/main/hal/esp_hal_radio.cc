@@ -130,6 +130,9 @@ void EspHal::ensure_bt_audio_init() {
                 PanelCalibrationStorageOnUartData(data);
                 if (s_instance_) s_instance_->on_bt_uart_rx(data);
             };
+            // Power on P14 (BT_PA_PWR) on-demand before initializing UART1/BluetoothAudio
+            epd_board_adapter_bt_rail_set(true);
+            vTaskDelay(pdMS_TO_TICKS(80));
             // Always route FSUSB42 AUDIO_SEL to BT/I2S (never cellular)
             epd_board_adapter_audio_route_set(false);
             BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, uart_observer,
@@ -759,14 +762,18 @@ bool EspHal::forget_bt_audio(const std::string& addr) {
 void EspHal::set_ble_pager_enabled(bool on) {
     if (on) {
         AvocadoEnsureBlePagerInit();
+        AvocadoSetBlePagerActive(true);
     } else if (!AvocadoIsBlePagerInited()) {
+        AvocadoSetBlePagerActive(false);
         return;
+    } else {
+        AvocadoSetBlePagerActive(false);
     }
     BlePageTurnerSetEnabled(on);
 }
 
 bool EspHal::ble_pager_enabled() const {
-    if (!AvocadoIsBlePagerInited()) return false;
+    if (!AvocadoIsBlePagerActive()) return false;
     auto snap = BlePageTurnerGetSnapshot();
     return snap.enabled || snap.state == BlePageTurnerState::kConnected;
 }

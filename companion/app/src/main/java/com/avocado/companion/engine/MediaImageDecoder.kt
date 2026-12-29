@@ -46,13 +46,33 @@ object MediaImageDecoder {
 
     internal data class DecodedBmp(val width: Int, val height: Int, val argbPixels: IntArray)
 
-    fun decodeBytes(bytes: ByteArray): Bitmap? {
+    fun decodeBytes(bytes: ByteArray, maxDim: Int = 1600): Bitmap? {
         if (bytes.isEmpty()) return null
-        val standard = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
-        if (standard != null) return standard
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds) }
+        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+            var sample = 1
+            while ((bounds.outWidth / sample) > maxDim || (bounds.outHeight / sample) > maxDim) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val standard = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
+            if (standard != null) return standard
+        }
         val decoded = decodeBmpToArgbPixels(bytes) ?: return null
         return runCatching {
-            Bitmap.createBitmap(decoded.argbPixels, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+            val raw = Bitmap.createBitmap(decoded.argbPixels, decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+            if (decoded.width <= maxDim && decoded.height <= maxDim) {
+                raw
+            } else {
+                val scale = minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
+                val sw = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val sh = (decoded.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(raw, sw, sh, true).also { if (it !== raw) raw.recycle() }
+            }
         }.getOrNull()
     }
 

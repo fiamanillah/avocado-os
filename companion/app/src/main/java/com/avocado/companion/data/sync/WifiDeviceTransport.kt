@@ -73,7 +73,8 @@ class WifiDeviceTransport(
                     bootId = obj["boot_id"]?.jsonPrimitive?.longOrNull ?: 0L,
                     booksSig = obj["books_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                     stateSig = obj["state_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    clipSig = obj["clip_sig"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    clipSig = obj["clip_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    statsSig = obj["stats_sig"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 )
             }
         }
@@ -91,6 +92,39 @@ class WifiDeviceTransport(
     }
 
     override suspend fun ping(): DeviceStatus? = pingResult().getOrNull()
+
+    override suspend fun fetchSyncState(): DeviceSyncStateSnapshot? = withContext(Dispatchers.IO) {
+        val body = getResult("${baseUrl()}/api/sync/state").getOrNull() ?: return@withContext null
+        runCatching {
+            val obj = json.parseToJsonElement(body).jsonObject
+            val rows = obj["books"]?.jsonArray?.mapNotNull { el ->
+                val o = el.jsonObject
+                val rel = o["rel_path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                SyncStateBookRow(
+                    relPath = rel,
+                    bookHash = o["hash"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    progressPct = o["pct"]?.jsonPrimitive?.intOrNull ?: 0,
+                    chapterIdx = o["ch"]?.jsonPrimitive?.intOrNull ?: 0,
+                    pageIdx = o["pg"]?.jsonPrimitive?.intOrNull ?: 0,
+                    finished = o["fin"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    readingSeconds = o["rsec"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    updatedTs = o["ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    highlightCount = o["hl"]?.jsonPrimitive?.intOrNull ?: 0,
+                    bookmarkCount = o["bmk"]?.jsonPrimitive?.intOrNull ?: 0,
+                    hlSig = o["hl_sig"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                )
+            }.orEmpty()
+            DeviceSyncStateSnapshot(
+                syncRev = obj["sync_rev"]?.jsonPrimitive?.intOrNull ?: 0,
+                bootId = obj["boot_id"]?.jsonPrimitive?.longOrNull ?: 0L,
+                booksSig = obj["books_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                stateSig = obj["state_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                clipSig = obj["clip_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                statsSig = obj["stats_sig"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                books = rows
+            )
+        }.getOrNull()
+    }
 
     override suspend fun fetchSyncManifest(): List<ManifestBookRow>? = withContext(Dispatchers.IO) {
         val body = getResult("${baseUrl()}/api/sync/manifest").getOrNull() ?: return@withContext null
@@ -134,28 +168,35 @@ class WifiDeviceTransport(
     override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> =
         fetchLibraryResult(offset, limit).getOrDefault(emptyList())
 
+    private fun parseClippingsJson(body: String): List<ClippingEntity> {
+        val arr = json.parseToJsonElement(body).jsonArray
+        return arr.mapNotNull { el ->
+            val o = el.jsonObject
+            val txt = o["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            ClippingEntity(
+                bookRelPath = o["rel_path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                bookTitle = o["book_title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                highlightIdx = o["highlight_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                text = txt,
+                note = o["note"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                createdTs = o["created_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                source = "device"
+            )
+        }
+    }
+
     override suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = withContext(Dispatchers.IO) {
         val body = get("${baseUrl()}/api/clippings")
             ?: return@withContext Result.failure(java.io.IOException("Failed to fetch clippings"))
-        runCatching {
-            val arr = json.parseToJsonElement(body).jsonArray
-            arr.mapNotNull { el ->
-                val o = el.jsonObject
-                val txt = o["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                ClippingEntity(
-                    bookRelPath = o["rel_path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    bookTitle = o["book_title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                    pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                    highlightIdx = o["highlight_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                    text = txt,
-                    note = o["note"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    createdTs = o["created_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    source = "device"
-                )
-            }
-        }
+        runCatching { parseClippingsJson(body) }
+    }
+
+    override suspend fun fetchClippingsForBook(relPath: String): List<ClippingEntity> = withContext(Dispatchers.IO) {
+        val body = get("${baseUrl()}/api/clippings?book=${enc(relPath)}") ?: return@withContext emptyList()
+        runCatching { parseClippingsJson(body) }.getOrDefault(emptyList())
     }
 
     override suspend fun fetchClippings(): List<ClippingEntity> = fetchClippingsResult().getOrDefault(emptyList())
@@ -485,14 +526,21 @@ class WifiDeviceTransport(
 
     override suspend fun installPluginFromUrl(id: String, name: String, version: String, desc: String, elfUrl: String): Boolean =
         withContext(Dispatchers.IO) {
+            val safeElfUrl = PosCodec.requireHttpsUnlessLan(elfUrl)
             val elfBytes = runCatching {
-                internetHttp.newCall(Request.Builder().url(elfUrl).build()).execute().use { r ->
+                internetHttp.newCall(Request.Builder().url(safeElfUrl).build()).execute().use { r ->
                     if (r.isSuccessful) r.body?.bytes() else null
                 }
             }.getOrNull() ?: return@withContext false
+            if (elfBytes.size < 64 || elfBytes[0] != 0x7F.toByte() || elfBytes[1] != 'E'.code.toByte() ||
+                elfBytes[2] != 'L'.code.toByte() || elfBytes[3] != 'F'.code.toByte()) {
+                return@withContext false
+            }
+            val sha = PosCodec.sha256Hex(elfBytes)
             val url = "${baseUrl()}/api/plugins/install?id=${enc(id)}&name=${enc(name)}&version=${enc(version)}&description=${enc(desc)}"
             runCatching {
                 val req = reqBuilder(url)
+                    .header("X-Avocado-Sha256", sha)
                     .post(elfBytes.toRequestBody("application/octet-stream".toMediaType()))
                     .build()
                 http.newCall(req).execute().use { r -> r.isSuccessful }
@@ -532,18 +580,24 @@ class WifiDeviceTransport(
             it.jsonObject["name"]?.jsonPrimitive?.contentOrNull.orEmpty().startsWith("avocado-app-")
         }?.jsonObject ?: return@withContext false to "No avocado-app-*.bin in $tag"
         val dlUrl = appAsset["browser_download_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        if (dlUrl.isBlank()) return@withContext false to "Missing download URL"
+        val safeDlUrl = PosCodec.requireHttpsUnlessLan(dlUrl)
+        if (safeDlUrl.isBlank()) return@withContext false to "Missing download URL"
 
         onStep("Downloading $tag…")
         val binBytes = runCatching {
-            internetHttp.newCall(Request.Builder().url(dlUrl).build()).execute().use { r ->
+            internetHttp.newCall(Request.Builder().url(safeDlUrl).build()).execute().use { r ->
                 if (r.isSuccessful) r.body?.bytes() else null
             }
         }.getOrNull() ?: return@withContext false to "Firmware download failed"
+        if (binBytes.size < 64 || binBytes[0] != 0xE9.toByte()) {
+            return@withContext false to "Invalid ESP32 firmware binary"
+        }
+        val sha = PosCodec.sha256Hex(binBytes)
 
         onStep("Flashing $tag to e-reader…")
         val ok = runCatching {
             val req = reqBuilder("${baseUrl()}/api/ota?name=${enc("avocado-app-$tag.bin")}")
+                .header("X-Avocado-Sha256", sha)
                 .post(binBytes.toRequestBody("application/octet-stream".toMediaType()))
                 .build()
             http.newCall(req).execute().use { r -> r.isSuccessful }

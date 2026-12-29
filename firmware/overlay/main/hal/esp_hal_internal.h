@@ -76,6 +76,8 @@ extern std::atomic<bool> s_rtc_alarm_armed_flag;
 
 extern void AvocadoEnsureBlePagerInit();
 extern bool AvocadoIsBlePagerInited();
+extern void AvocadoSetBlePagerActive(bool active);
+extern bool AvocadoIsBlePagerActive();
 extern bool AvocadoTriggerBleScan();
 extern bool TouchUiFingerIsDown();
 extern bool TouchUiHasPendingEdges();

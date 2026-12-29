@@ -108,7 +108,7 @@ void ScheduleBezelDoubleOrShort(int idx) {
     }
     esp_timer_stop(s_bezel_dbl_timer);
     s_bezel_dbl_pending = idx;
-    if (esp_timer_start_once(s_bezel_dbl_timer, 190000) != ESP_OK) {
+    if (esp_timer_start_once(s_bezel_dbl_timer, 130000) != ESP_OK) {
         s_bezel_dbl_pending = -1;
         AvocadoPostBezelKey(idx, false);
     }

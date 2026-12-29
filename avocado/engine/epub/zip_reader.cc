@@ -198,16 +198,28 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
     }
 
     if (e.method != 8) return false;  // Only STORE (0) and DEFLATE (8)
-    out.resize(e.uncomp_size);
     if (e.uncomp_size == 0) return true;
+    out.resize(e.uncomp_size);
+    return read_entry_raw(name, nullptr, &out);
+}
+
+bool ZipReader::read_entry_raw(const std::string& name, std::string* dst_str, std::vector<uint8_t>* dst_vec) const {
+    auto it = entries_.find(name);
+    if (it == entries_.end()) return false;
+    const ZipEntry& e = it->second;
+    uint8_t* out_data = dst_str ? reinterpret_cast<uint8_t*>(dst_str->data())
+                                : (dst_vec ? dst_vec->data() : nullptr);
+    const size_t out_cap = dst_str ? dst_str->size() : (dst_vec ? dst_vec->size() : 0);
+    if (!out_data || out_cap == 0) return false;
 
     z_stream zs{};
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
-        out.clear();
+        if (dst_str) dst_str->clear();
+        if (dst_vec) dst_vec->clear();
         return false;
     }
-    zs.next_out = out.data();
-    zs.avail_out = static_cast<uInt>(out.size());
+    zs.next_out = out_data;
+    zs.avail_out = static_cast<uInt>(out_cap);
 
     static constexpr uint32_t kChunkBytes = 16u * 1024u;
     std::vector<uint8_t> inbuf(std::min<uint32_t>(std::max<uint32_t>(1u, e.comp_size), kChunkBytes));
@@ -234,10 +246,12 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
     const uLong total_out = zs.total_out;
     inflateEnd(&zs);
     if (!read_ok || rc != Z_STREAM_END) {
-        out.clear();
+        if (dst_str) dst_str->clear();
+        if (dst_vec) dst_vec->clear();
         return false;
     }
-    out.resize(total_out);
+    if (dst_str) dst_str->resize(total_out);
+    if (dst_vec) dst_vec->resize(total_out);
     return true;
 }
 
@@ -310,13 +324,46 @@ bool ZipReader::read_entry_prefix(const std::string& name, std::vector<uint8_t>&
 }
 
 bool ZipReader::read_entry(const std::string& name, std::string& out) const {
-    std::vector<uint8_t> bytes;
-    if (!read_entry(name, bytes)) {
+    out.clear();
+    if (!fp_) return false;
+    auto it = entries_.find(name);
+    if (it == entries_.end()) return false;
+    const ZipEntry& e = it->second;
+#ifdef AVOCADO_TARGET_ESP32S31
+    constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
+#else
+    constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
+#endif
+    if (e.uncomp_size > kMaxEntryBytes || e.comp_size > kMaxEntryBytes) return false;
+
+    const uint64_t lhdr_off = static_cast<uint64_t>(e.local_hdr_offset);
+    if (lhdr_off > static_cast<uint64_t>(LONG_MAX) || lhdr_off + 30u > file_size_) return false;
+    uint8_t lhdr[30];
+    if (std::fseek(fp_, static_cast<long>(lhdr_off), SEEK_SET) != 0 ||
+        std::fread(lhdr, 1, sizeof(lhdr), fp_) != sizeof(lhdr) ||
+        rd32(lhdr) != 0x04034b50u) {
+        return false;
+    }
+    const uint16_t name_len = rd16(lhdr + 26);
+    const uint16_t extra_len = rd16(lhdr + 28);
+    if (lhdr_off + 30u + static_cast<uint64_t>(name_len) + static_cast<uint64_t>(extra_len) > file_size_) {
+        return false;
+    }
+    if (std::fseek(fp_, name_len + extra_len, SEEK_CUR) != 0) return false;
+    if (e.uncomp_size == 0) return true;
+    out.resize(e.uncomp_size);
+    if (e.method == 0) {
+        if (std::fread(out.data(), 1, out.size(), fp_) != out.size()) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+    if (e.method != 8) {
         out.clear();
         return false;
     }
-    out.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    return true;
+    return read_entry_raw(name, &out, nullptr);
 }
 
 }  // namespace avocado

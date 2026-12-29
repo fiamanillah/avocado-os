@@ -1,5 +1,7 @@
 #include "avocado/ui/shaping_label.h"
 
+#include "avocado/core/avocado_utf8.h"
+
 #include <ft2build.h>
 #include <freetype/freetype.h>
 #include <hb-ft.h>
@@ -16,34 +18,7 @@ namespace {
 
 bool decode_utf8(const std::string& s, size_t& pos, uint32_t& cp) {
     if (pos >= s.size()) return false;
-    uint8_t c0 = static_cast<uint8_t>(s[pos]);
-    if (c0 < 0x80) {
-        cp = c0;
-        pos += 1;
-        return true;
-    }
-    if ((c0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        cp = ((c0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[pos + 1]) & 0x3Fu);
-        pos += 2;
-        return true;
-    }
-    if ((c0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        cp = ((c0 & 0x0Fu) << 12) |
-             ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 6) |
-             (static_cast<uint8_t>(s[pos + 2]) & 0x3Fu);
-        pos += 3;
-        return true;
-    }
-    if ((c0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        cp = ((c0 & 0x07u) << 18) |
-             ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 12) |
-             ((static_cast<uint8_t>(s[pos + 2]) & 0x3Fu) << 6) |
-             (static_cast<uint8_t>(s[pos + 3]) & 0x3Fu);
-        pos += 4;
-        return true;
-    }
-    cp = 0xFFFD;
-    pos += 1;
+    cp = avocado::utf8::decode_next(s, pos);
     return true;
 }
 
@@ -54,22 +29,9 @@ enum class ScriptKind : uint8_t {
     Arabic,
 };
 
-inline bool is_bengali_cp(uint32_t cp) {
-    return (cp >= 0x0980 && cp <= 0x09FF);
-}
-
-inline bool is_arabic_cp(uint32_t cp) {
-    return (cp >= 0x0600 && cp <= 0x06FF) ||
-           (cp >= 0x0750 && cp <= 0x077F) ||
-           (cp >= 0x08A0 && cp <= 0x08FF) ||
-           (cp >= 0xFB50 && cp <= 0xFDFF) ||
-           (cp >= 0xFE70 && cp <= 0xFEFF);
-}
-
-inline bool is_complex_cp(uint32_t cp) {
-    return is_bengali_cp(cp) || is_arabic_cp(cp) ||
-           (cp >= 0x0900 && cp <= 0x0D7F);  // Other Indic scripts
-}
+inline bool is_bengali_cp(uint32_t cp) { return avocado::utf8::is_bengali_cp(cp); }
+inline bool is_arabic_cp(uint32_t cp) { return avocado::utf8::is_arabic_cp(cp); }
+inline bool is_complex_cp(uint32_t cp) { return avocado::utf8::is_complex_indic_cp(cp); }
 
 ScriptKind classify_cp(uint32_t cp) {
     if (is_bengali_cp(cp)) return ScriptKind::Bengali;
@@ -534,10 +496,15 @@ bool UiShaper::render_alpha(const std::string& utf8, int px_size, bool bold,
     const int ascender = static_cast<int>(px_size * 1.04f);
     const int bmp_w = std::max(4, (align != LV_TEXT_ALIGN_LEFT && max_w > 0) ? max_w : std::min(widest + 4, max_w > 0 ? max_w : widest + 4));
     const int bmp_h = std::max(line_h, static_cast<int>(shaped.size()) * line_h);
+    constexpr size_t kMaxShapedBitmapBytes = 1024u * 1024u;  // Guard against PSRAM OOM on huge labels
+    const size_t bmp_bytes = static_cast<size_t>(bmp_w) * static_cast<size_t>(bmp_h);
+    if (bmp_w <= 0 || bmp_h <= 0 || bmp_bytes > kMaxShapedBitmapBytes) {
+        return false;
+    }
 
     out.width = bmp_w;
     out.height = bmp_h;
-    out.alpha.assign(static_cast<size_t>(bmp_w) * static_cast<size_t>(bmp_h), 0);
+    out.alpha.assign(bmp_bytes, 0);
 
     for (size_t li = 0; li < shaped.size(); ++li) {
         const auto& ld = shaped[li];

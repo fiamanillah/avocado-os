@@ -35,9 +35,7 @@ class KoSyncClient(
     private val json = Json { ignoreUnknownKeys = true }
 
     fun normalizeServerUrl(raw: String): String {
-        val s = raw.trim().trimEnd('/')
-        if (s.isEmpty()) return ""
-        return if (s.startsWith("http://") || s.startsWith("https://")) s else "https://$s"
+        return PosCodec.requireHttpsUnlessLan(raw)
     }
 
     fun verify(serverUrl: String, user: String, pass: String): Pair<Boolean, String> {
@@ -69,7 +67,10 @@ class KoSyncClient(
             return false to "Enter Server URL, username & password"
         }
         return runCatching {
-            val payload = """{"username":"${user.trim().replace("\"", "\\\"")}","password":"${TsvSyncCodec.md5Hex(pass)}"}"""
+            val payload = org.json.JSONObject()
+                .put("username", user.trim())
+                .put("password", TsvSyncCodec.md5Hex(pass))
+                .toString()
             val req = Request.Builder()
                 .url("$base/users/create")
                 .header("Accept", "application/vnd.koreader.v1+json")

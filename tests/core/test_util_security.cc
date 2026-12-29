@@ -85,9 +85,22 @@ static void test_url_and_path_helpers() {
     TEST_CHECK(avocado::strip_trailing_cr("").empty());
 }
 
+static void test_sha256_vectors() {
+    TEST_CHECK(avocado::sha256_bytes("", 0) ==
+               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    TEST_CHECK(avocado::sha256_bytes("abc", 3) ==
+               "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    avocado::test::TempDir tmp("avocado_sha");
+    const std::string p = (tmp.path() / "sample.bin").string();
+    tmp.write_file("sample.bin", "abc");
+    TEST_CHECK(avocado::sha256_file(p) ==
+               "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
 int main() {
     TEST_CASE("json_escape_and_roundtrip", test_json_escape_and_roundtrip);
     TEST_CASE("json_extract_edge_cases", test_json_extract_edge_cases);
     TEST_CASE("url_and_path_helpers", test_url_and_path_helpers);
+    TEST_CASE("sha256_vectors", test_sha256_vectors);
     return avocado::test::finish("test_util_security");
 }

@@ -205,12 +205,21 @@ std::string WebDropServer::json_escape(const std::string& s) {
     return avocado::json_escape(s);
 }
 
+std::string WebDropServer::base_url() const {
+    return "http://127.0.0.1:" + std::to_string(port_) + "/";
+}
+
 std::string WebDropServer::url() const {
-    std::string base = "http://127.0.0.1:" + std::to_string(port_) + "/";
+    std::string base = base_url();
     if (require_auth_ && !auth_token_.empty()) {
         return base + "?token=" + auth_token_;
     }
     return base;
+}
+
+bool WebDropServer::has_session_pin(const std::string& tok) const {
+    if (!require_auth_ || auth_token_.empty()) return true;
+    return !tok.empty() && ct_equal(tok, auth_token_);
 }
 
 std::string WebDropServer::mint_device_token() {
@@ -234,7 +243,7 @@ void WebDropServer::set_trusted_tokens(const std::vector<std::string>& tokens) {
     trusted_tokens_ = tokens;
 }
 
-bool WebDropServer::is_authorized(const std::string& headers, const std::string& target) const {
+bool WebDropServer::is_authorized(const std::string& headers, const std::string& target, bool allow_query_token) const {
     if (!require_auth_ || auth_token_.empty()) return true;
     auto check = [&](const std::string& cand) -> bool {
         if (cand.empty()) return false;
@@ -245,9 +254,9 @@ bool WebDropServer::is_authorized(const std::string& headers, const std::string&
         }
         return false;
     };
-    if (check(query_param(target, "token"))) return true;
     if (check(header_value(headers, "x-avocado-token"))) return true;
     if (check(cookie_value(header_value(headers, "cookie"), "avocado_token"))) return true;
+    if (allow_query_token && check(query_param(target, "token"))) return true;
     return false;
 }
 
@@ -261,8 +270,10 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
     sd_root_ = sd_root;
     require_auth_ = require_auth;
     auth_token_ = require_auth ? generate_pairing_token() : "";
-    auth_fail_streak_.store(0, std::memory_order_relaxed);
-    auth_lockout_until_ms_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> alk(auth_mu_);
+        auth_clients_.clear();
+    }
     on_cfg_ = std::move(on_cfg);
     on_upload_ = std::move(on_upload);
     on_status_ = std::move(on_status);
@@ -438,20 +449,43 @@ void WebDropServer::serve_loop() {
 }
 
 bool WebDropServer::check_auth_or_limit(int fd, const std::string& headers, const std::string& target, bool html_login) {
+    sockaddr_in peer{};
+    socklen_t plen = sizeof(peer);
+    const uint32_t peer_ip = (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0 &&
+                              peer.sin_family == AF_INET)
+                                 ? ntohl(peer.sin_addr.s_addr)
+                                 : 0x7f000001u;
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (now_ms < auth_lockout_until_ms_.load(std::memory_order_relaxed)) {
-        send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
-        return false;
+    {
+        std::lock_guard<std::mutex> alk(auth_mu_);
+        auto it = auth_clients_.find(peer_ip);
+        if (it != auth_clients_.end() && now_ms < it->second.lockout_until_ms) {
+            send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
+            return false;
+        }
     }
-    if (is_authorized(headers, target)) {
-        auth_fail_streak_.store(0, std::memory_order_relaxed);
+    if (is_authorized(headers, target, html_login)) {
+        std::lock_guard<std::mutex> alk(auth_mu_);
+        auth_clients_.erase(peer_ip);
         return true;
     }
-    const int fails = auth_fail_streak_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (fails >= 5) {
-        auth_lockout_until_ms_.store(now_ms + 2000, std::memory_order_relaxed);
-        auth_fail_streak_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> alk(auth_mu_);
+        if (auth_clients_.size() > 16) {
+            for (auto it = auth_clients_.begin(); it != auth_clients_.end();) {
+                if (now_ms - it->second.last_seen_ms > 120000) it = auth_clients_.erase(it);
+                else ++it;
+            }
+            if (auth_clients_.size() > 16) auth_clients_.clear();
+        }
+        auto& st = auth_clients_[peer_ip];
+        st.last_seen_ms = now_ms;
+        st.fails += 1;
+        if (st.fails >= 5) {
+            const int shift = std::min(st.fails - 5, 6);  // 1s -> 2s -> 4s ... -> 64s per client IP
+            st.lockout_until_ms = now_ms + (1000LL << shift);
+        }
     }
     if (html_login) {
         send_response(fd, 401, "Unauthorized", "text/html; charset=utf-8", kLoginHtml);
@@ -537,7 +571,9 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
          target.rfind("/api/categories", 0) == 0 || target.rfind("/api/clippings", 0) == 0 ||
          target.rfind("/api/sync/", 0) == 0 || target.rfind("/api/stats", 0) == 0 ||
          target.rfind("/api/settings", 0) == 0 || target.rfind("/api/plugins", 0) == 0 ||
-         target.rfind("/api/pair", 0) == 0)) {
+         target.rfind("/api/pair", 0) == 0 ||
+         ((target.rfind("/api/fs/move", 0) == 0 || target.rfind("/api/fs/delete", 0) == 0) &&
+          query_param(target, "root") == "books"))) {
         std::string req_body = body_head;
         if (method == "POST" || method == "PUT") {
             const std::string cl_s = header_value(headers, "content-length");
@@ -558,6 +594,27 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                     return;
                 }
                 req_body.append(tail);
+            }
+        }
+        if (method == "POST" && target.rfind("/api/plugins/install", 0) == 0) {
+            std::string expect_sha = lower_ascii(header_value(headers, "x-avocado-sha256"));
+            if (expect_sha.empty()) expect_sha = lower_ascii(query_param(target, "sha256"));
+            if (!expect_sha.empty()) {
+                const std::string got_sha = sha256_bytes(req_body.data(), req_body.size());
+                if (!ct_equal(got_sha, expect_sha)) {
+                    send_response(fd, 422, "Unprocessable Entity", "application/json",
+                                  "{\"ok\":false,\"error\":\"Plugin SHA-256 verification failed\"}");
+                    return;
+                }
+            }
+        }
+        if (method == "POST" && target.rfind("/api/pair", 0) == 0 &&
+            target.rfind("/api/pair/forget", 0) != 0 && require_auth_) {
+            const std::string pin = header_value(headers, "x-avocado-token");
+            if (!has_session_pin(pin)) {
+                send_response(fd, 401, "Unauthorized", "application/json",
+                              "{\"ok\":false,\"error\":\"Active screen pairing PIN required to pair\"}");
+                return;
             }
         }
         int out_code = 200;
@@ -605,11 +662,17 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     if (method == "GET" && target.rfind("/api/logs", 0) == 0) {
         std::ostringstream out;
         auto dump_file = [&](const char* title, const fs::path& p) {
-            std::ifstream f(p);
+            std::ifstream f(p, std::ios::binary | std::ios::ate);
             out << "=== " << title << " ===\n";
             if (f.good()) {
-                std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                if (content.size() > 8192) content = content.substr(content.size() - 8192);
+                const std::streamoff fsz = f.tellg();
+                constexpr std::streamoff kTail = 8192;
+                const std::streamoff start = (fsz > kTail) ? (fsz - kTail) : 0;
+                const size_t want = static_cast<size_t>(std::max<std::streamoff>(0, fsz - start));
+                f.seekg(start, std::ios::beg);
+                std::string content(want, '\0');
+                if (want > 0) f.read(content.data(), static_cast<std::streamsize>(want));
+                content.resize(static_cast<size_t>(f.gcount()));
                 out << (content.empty() ? "(empty)\n" : content) << "\n";
             } else {
                 out << "(none)\n";
@@ -733,6 +796,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         std::error_code ec;
         if (!fs::exists(src, ec) || fs::is_symlink(src, ec)) {
             send_response(fd, 404, "Not Found", "text/plain", "Source not found");
+            return;
+        }
+        if (fs::exists(dst, ec)) {
+            send_response(fd, 409, "Conflict", "text/plain", "Destination already exists");
             return;
         }
         if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
@@ -971,6 +1038,19 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             send_response(fd, 422, "Unprocessable Entity", "text/plain",
                           "Invalid ESP32 firmware image (missing 0xE9 header magic)");
             return;
+        }
+        {
+            std::string expect_sha = lower_ascii(header_value(headers, "x-avocado-sha256"));
+            if (expect_sha.empty()) expect_sha = lower_ascii(query_param(target, "sha256"));
+            if (!expect_sha.empty()) {
+                const std::string got_sha = sha256_file(part_path);
+                if (!ct_equal(got_sha, expect_sha)) {
+                    fs::remove(part_path, ec);
+                    send_response(fd, 422, "Unprocessable Entity", "text/plain",
+                                  "Firmware SHA-256 verification failed");
+                    return;
+                }
+            }
         }
         if (!atomic_replace_file(part_path, dst_path)) {
             fs::remove(part_path, ec);

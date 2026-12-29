@@ -81,6 +81,7 @@ static void test_live_web_drop_api_and_security() {
         nullptr,
         [&](const std::string& m, const std::string& tgt, const std::string& b,
             int& code, std::string& ctype, std::string& out_b) {
+            if (tgt.rfind("/api/fs/", 0) == 0) return false;
             api_seen = m + ":" + tgt + ":" + b;
             code = 200;
             ctype = "application/json";
@@ -90,6 +91,7 @@ static void test_live_web_drop_api_and_security() {
 
     TEST_CHECK(srv.auth_required() && srv.auth_token().size() == 6);
     TEST_CHECK(srv.url().find("?token=" + srv.auth_token()) != std::string::npos);
+    TEST_CHECK(srv.base_url().find("token") == std::string::npos);
 
     const std::string base_url = "http://127.0.0.1:" + std::to_string(srv.port()) + "/";
     const std::string auth_hdr = "X-Avocado-Token: " + srv.auth_token();
@@ -98,6 +100,14 @@ static void test_live_web_drop_api_and_security() {
     TEST_CHECK(curl != nullptr);
     std::string resp;
     long code = 0;
+
+    // Query-string ?token= must be rejected on /api/* endpoints (header/cookie only)
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_URL, (base_url + "api/status?token=" + srv.auth_token()).c_str());
+    TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    TEST_CHECK(code == 401);
 
     // Unauthenticated API -> 401
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
@@ -276,6 +286,24 @@ static void test_live_web_drop_api_and_security() {
     TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
     TEST_CHECK(fs::exists(tmp.path() / "books" / "SciFi" / "Moved.txt"));
 
+    // Colliding move target must return 409 Conflict instead of overwriting
+    tmp.write_file("books/SciFi/TargetExists.txt", "keep");
+    curl_easy_setopt(curl, CURLOPT_URL, (base_url + "api/fs/move?root=books&src=SciFi%2FMoved.txt&dst=SciFi%2FTargetExists.txt").c_str());
+    resp.clear();
+    TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    TEST_CHECK(code == 409 && fs::exists(tmp.path() / "books" / "SciFi" / "Moved.txt"));
+
+    // Bad SHA-256 on /api/ota must return 422 before committing
+    std::string sha_ota = std::string(1, '\xE9') + std::string(128, 'A');
+    const std::string bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    std::string bad_sha_resp = raw_http_send(
+        srv.port(),
+        "POST /api/ota?name=badsha.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nX-Avocado-Sha256: " + bad_sha +
+        "\r\nContent-Length: " + std::to_string(sha_ota.size()) + "\r\n\r\n" + sha_ota);
+    TEST_CHECK(bad_sha_resp.find("422") != std::string::npos);
+
     // Traversal attempts (encoded slash & backslash) must be rejected
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     for (const char* bad_p : {"..%2F..%2Fetc%2Fpasswd", "..%5C..%5Cetc%5Cpasswd"}) {
@@ -294,13 +322,15 @@ static void test_live_web_drop_api_and_security() {
     TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
     TEST_CHECK(!fs::exists(tmp.path() / "books" / "SciFi" / "Moved.txt"));
 
-    // /api/logs
-    tmp.write_file("metalio/e-ink/settings/avocado.log", "DIAG_MARKER_V080\n");
+    // /api/logs tail-seek (>12 KB log only returns tail marker, never whole prefix)
+    tmp.write_file("metalio/e-ink/settings/avocado.log",
+                   std::string("OLD_PREFIX\n") + std::string(12000, 'X') + "\nDIAG_MARKER_V085\n");
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_URL, (base_url + "api/logs").c_str());
     resp.clear();
     TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
-    TEST_CHECK(resp.find("DIAG_MARKER_V080") != std::string::npos);
+    TEST_CHECK(resp.find("DIAG_MARKER_V085") != std::string::npos);
+    TEST_CHECK(resp.find("OLD_PREFIX") == std::string::npos);
 
     // Companion API routing
     std::string cat_tsv = "Dune.epub\tDune\tDune\t1\tSci-Fi\n";

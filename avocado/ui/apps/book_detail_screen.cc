@@ -79,12 +79,12 @@ void AvocadoApp::book_detail_open_rename() {
             return;
         }
         const bool was_open = (book_.is_open() && book_.meta().path == detail_book_path_);
-        if (was_open) book_.close();
+        if (was_open) { book_.close(); sync_active_book_snapshot(); }
 
         fs::rename(old_path, new_path, ec);
         if (ec) {
             detail_status_ = "Could not rename file: " + ec.message();
-            if (was_open) book_.open(detail_book_path_);
+            if (was_open) { book_.open(detail_book_path_); sync_active_book_snapshot(); }
             show_screen(ScreenId::BookDetail, -1, false);
             return;
         }
@@ -101,7 +101,7 @@ void AvocadoApp::book_detail_open_rename() {
             if (!nm.author.empty()) cfg_.current_book_author = nm.author;
             save_config();
         }
-        if (was_open) book_.open(new_str);
+        if (was_open) { book_.open(new_str); sync_active_book_snapshot(); }
         detail_book_path_ = new_str;
         detail_confirm_delete_ = false;
         storage_stats_valid_ = false;
@@ -119,6 +119,7 @@ void AvocadoApp::close_book_if_matches(const std::string& path) {
                         BookProgressStore::hash_book_filename(path));
     if (!match) return;
     book_.close();
+    sync_active_book_snapshot();
     cur_paragraphs_.clear();
     cur_pages_.clear();
     cur_word_boxes_.clear();

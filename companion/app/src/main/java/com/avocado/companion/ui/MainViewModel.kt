@@ -178,6 +178,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var autoDetectJob: kotlinx.coroutines.Job? = null
     private val safScanMutex = kotlinx.coroutines.sync.Mutex()
     private val clipDeleteMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var lastSafScanMs = 0L
+    @Volatile private var lastEnrichAllAtMs = 0L
 
     init {
         (app as? com.avocado.companion.AvocadoApp)?.let { a ->
@@ -193,6 +195,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
                         companionPrefs.saveCachedKoHash(rel, h)
                     }
+                    lastSafScanMs = System.currentTimeMillis()
                 }
             }
         }
@@ -240,6 +243,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         companionPrefs.lastBooksSig = ""
         companionPrefs.lastStateSig = ""
         companionPrefs.lastClipSig = ""
+        companionPrefs.lastStatsSig = ""
         companionPrefs.lastSyncRev = 0
         companionPrefs.lastBootId = 0L
     }
@@ -503,6 +507,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         lastBooksSig = companionPrefs.lastBooksSig,
                         lastStateSig = companionPrefs.lastStateSig,
                         lastClipSig = companionPrefs.lastClipSig,
+                        lastStatsSig = companionPrefs.lastStatsSig,
                         onStage = { _syncStageLabel.value = it }
                     )
                     val outcome = deltaRes.getOrElse { err ->
@@ -530,6 +535,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         if (finalSt.clipSig.isNotBlank() && (outcome.clippingsSynced || finalSt.clipSig == companionPrefs.lastClipSig)) {
                             companionPrefs.lastClipSig = finalSt.clipSig
                         }
+                        if (finalSt.statsSig.isNotBlank() && (outcome.statsSynced || finalSt.statsSig == companionPrefs.lastStatsSig)) {
+                            companionPrefs.lastStatsSig = finalSt.statsSig
+                        }
                         if (finalSt.syncRev > 0 && finalSt.bootId > 0L) {
                             companionPrefs.lastSyncRev = finalSt.syncRev
                             companionPrefs.lastBootId = finalSt.bootId
@@ -543,11 +551,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         "Synced via ${tr.label}"
                     }
 
-                    if (_localFolderUri.value != null) {
+                    if (_localFolderUri.value != null && (System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
                         _syncStageLabel.value = "Checking local library folder…"
                         safScanMutex.withLock {
-                            localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
-                                companionPrefs.saveCachedKoHash(rel, h)
+                            if ((System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
+                                localLibraryStore.scanAndDiscover(db.bookDao(), db.categoryDao()) { rel, h ->
+                                    companionPrefs.saveCachedKoHash(rel, h)
+                                }
+                                lastSafScanMs = System.currentTimeMillis()
                             }
                         }
                     }
@@ -685,6 +696,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (st.booksSig.isNotBlank()) companionPrefs.lastBooksSig = st.booksSig
                     if (st.stateSig.isNotBlank()) companionPrefs.lastStateSig = st.stateSig
                     if (st.clipSig.isNotBlank()) companionPrefs.lastClipSig = st.clipSig
+                    if (st.statsSig.isNotBlank()) companionPrefs.lastStatsSig = st.statsSig
                     if (st.syncRev > 0 && st.bootId > 0L) {
                         companionPrefs.lastSyncRev = st.syncRev
                         companionPrefs.lastBootId = st.bootId
@@ -861,7 +873,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun fetchAllBooksMetadata(onlyMissing: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
         if (_metadataProgress.value != null) return
+        if (onlyMissing && (nowMs - lastEnrichAllAtMs) < 5000L) return
+        lastEnrichAllAtMs = nowMs
         viewModelScope.launch {
             val tr = activeTransport()
             _metadataProgress.value = 0 to 1
@@ -962,7 +977,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         ts = nowSec,
                         readingSeconds = totalSec,
                         finished = nextFin,
-                        force = true,
+                        force = false,
                         chapterFrac = chapterFrac
                     )
                     if (pushed) pending = false

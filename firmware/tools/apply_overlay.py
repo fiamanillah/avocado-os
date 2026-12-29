@@ -51,6 +51,7 @@ def patch_main_cmake(stage_dir: Path) -> None:
         '    "boards/common/board/dual_network_board.cc"\n',
         '    "boards/common/board/nt26_board.cc"\n',
         '    "boards/common/board/uart_eth_modem.cc"\n',
+        '    "boards/common/audio/bluetooth/bt_chip_ota.cc"\n',
         '    "boards/common/monitor/system_monitor.cc"\n',
         '        boards/common/camera/dvp/dvp_camera.cc\n',
         '        boards/common/camera/dvp/dvp_camera_adapter.cc\n',
@@ -118,6 +119,17 @@ def patch_main_cmake(stage_dir: Path) -> None:
     # nt26_board.cc & dual_network_board.cc are stripped so LTO dead-strips all cellular code.
     for dead_dep in [" 78__esp-opus-encoder", " 78__esp-opus"]:
         txt = txt.replace(dead_dep, "")
+
+    # Allow CONFIG_COMPILER_CXX_EXCEPTIONS=n (saves ~203 KB .eh_frame / unwind tables in flash)
+    for exc_block in [
+        'if(NOT CONFIG_COMPILER_CXX_EXCEPTIONS)\n'
+        '    message(FATAL_ERROR "Enable CONFIG_COMPILER_CXX_EXCEPTIONS in the selected sdkconfig; application recovery requires SDK exception support.")\n'
+        'endif()\n',
+        'if(CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE LESS 2048)\n'
+        '    message(FATAL_ERROR "Set CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE to at least 2048 for allocation-failure recovery.")\n'
+        'endif()\n',
+    ]:
+        txt = txt.replace(exc_block, "")
 
     hook = (
         '\n# --- Avocado OS portable sources & EspHal ---\n'
@@ -1170,8 +1182,6 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "                    }\n"
             "                }\n"
             "                HapticUseInputPress(0);\n"
-            "                extern void AvocadoFlushPendingHaptic();\n"
-            "                AvocadoFlushPendingHaptic();\n"
             "                if (lv_timer_t* rt = lv_display_get_refr_timer(s_disp)) {\n"
             "                    lv_timer_ready(rt);\n"
             "                }\n"
@@ -1326,6 +1336,16 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = txt.replace(
             "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 20);",
             "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 2000);",
+            1,
+        )
+        txt = txt.replace(
+            "            vTaskDelay(pdMS_TO_TICKS(TOUCH_FEED_MS));\n            continue;\n        }\n        // IRQ is a latency hint.",
+            "            xSemaphoreTake(s_irq_sem, pdMS_TO_TICKS(2000));\n            continue;\n        }\n        // IRQ is a latency hint.",
+            1,
+        )
+        txt = txt.replace(
+            "    if (edge_resume && s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n        xSemaphoreGive(s_irq_sem);\n    }",
+            "    if (edge_resume && s_irq_sem != NULL) {\n        xSemaphoreGive(s_irq_sem);\n    }",
             1,
         )
         txt = txt.replace(
@@ -1798,7 +1818,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "esp_err_t epd_board_adapter_pa_set(bool on);",
                 "esp_err_t epd_board_adapter_pa_set(bool on);\n"
                 "void epd_board_adapter_pa_set_suppressed(bool suppressed);\n"
-                "esp_err_t epd_board_adapter_bt_rail_set(bool on);",
+                "esp_err_t epd_board_adapter_bt_rail_set(bool on);\n"
+                "bool epd_board_adapter_bt_rail_is_on(void);",
                 1,
             )
             epd_hdr.write_text(txt, encoding="utf-8")
@@ -1826,7 +1847,23 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "        (void)output_update(CFG_PORT_CTRL, CFG_PIN_PA_EN, 0);\n"
                 "    }\n"
                 "    return output_update(CFG_PORT_INT, CFG_PIN_BT_PA_PWR, on ? CFG_PIN_BT_PA_PWR : 0);\n"
+                "}\n"
+                "bool epd_board_adapter_bt_rail_is_on(void) {\n"
+                "    output_lock();\n"
+                "    const bool on = (s_outputs[CFG_PORT_INT].desired & CFG_PIN_BT_PA_PWR) != 0;\n"
+                "    output_unlock();\n"
+                "    return on;\n"
                 "}",
+                1,
+            )
+            txt = txt.replace(
+                "[CFG_PORT_INT] = {.desired = CFG_PIN_TP_RST | CFG_PIN_BT_PA_PWR},",
+                "[CFG_PORT_INT] = {.desired = CFG_PIN_TP_RST},",
+                1,
+            )
+            txt = txt.replace(
+                "s_outputs[CFG_PORT_INT].desired = CFG_PIN_TP_RST | CFG_PIN_BT_PA_PWR;",
+                "s_outputs[CFG_PORT_INT].desired = CFG_PIN_TP_RST;",
                 1,
             )
             epd_c.write_text(txt, encoding="utf-8")
@@ -1852,6 +1889,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     bt_cc = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bluetooth_audio.cc"
     if bt_cc.exists():
         txt = bt_cc.read_text(encoding="utf-8")
+        if "if (!BtChipOta_SendAbortReboot()) {" in txt:
+            txt = txt.replace("if (!BtChipOta_SendAbortReboot()) {", "if (true) {", 1)
+            bt_cc.write_text(txt, encoding="utf-8")
         if "PulseBtChipWakeBclk" not in txt:
             if "#include <driver/gpio.h>" not in txt:
                 txt = txt.replace(
@@ -2079,7 +2119,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         if "avocado_s31_standby_sleep_once" not in txt:
             txt = txt.replace(
                 '#include "boards/common/input/input.h"',
-                '#include "boards/common/input/input.h"\n#include "boards/common/rtc/pcf8563/pcf8563.h"\n#include <driver/uart.h>\nextern bool AvocadoIsEpdBusy();\nextern bool AvocadoRtcAlarmArmed();\nextern void AvocadoNotifyCpuActivity();',
+                '#include "boards/common/input/input.h"\n#include "boards/common/power/cx25601n/cx25601n.h"\n#include "boards/common/rtc/pcf8563/pcf8563.h"\n#include <driver/uart.h>\nextern bool AvocadoIsEpdBusy();\nextern bool AvocadoRtcAlarmArmed();\nextern void AvocadoNotifyCpuActivity();',
                 1,
             )
             helper = (
@@ -2107,19 +2147,23 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "    }\n"
                 "    epd_board_adapter_bus_hold_low();\n"
                 "    Accelerometer_ReleaseIntLine();\n"
+                "    cx25601n_vreg_suspend_for_sleep();\n"
                 "    if (ExpanderButtonInput_MaskForSleep() != ESP_OK) {\n"
+                "        cx25601n_vreg_resume_after_sleep();\n"
                 "        epd_board_adapter_bus_restore();\n"
                 "        return -1;\n"
                 "    }\n"
                 "    const uint8_t wake_inputs = (1u << (EPD_IO_POWER & 7)) | (1u << (EPD_IO_VOL_UP & 7)) | (1u << (EPD_IO_VOL_DOWN & 7)) | (AvocadoRtcAlarmArmed() ? (1u << (EPD_IO_RTC_INT & 7)) : 0u);\n"
                 "    if (!epd_board_adapter_ioexp_enable_key_wake_pins(wake_inputs) || !WaitIntLineHigh()) {\n"
                 "        ExpanderButtonInput_ResumeAfterSleep();\n"
+                "        cx25601n_vreg_resume_after_sleep();\n"
                 "        epd_board_adapter_bus_restore();\n"
                 "        return 1;\n"
                 "    }\n"
                 "    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);\n"
                 "    if (!EnableGpio2Wake()) {\n"
                 "        ExpanderButtonInput_ResumeAfterSleep();\n"
+                "        cx25601n_vreg_resume_after_sleep();\n"
                 "        epd_board_adapter_bus_restore();\n"
                 "        return -1;\n"
                 "    }\n"
@@ -2131,8 +2175,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "    if (max_sleep_us > 0) {\n"
                 "        esp_sleep_enable_timer_wakeup(max_sleep_us);\n"
                 "    }\n"
+                "    const bool bt_rail_was_on = epd_board_adapter_bt_rail_is_on();\n"
                 "    bool bt_cut = false;\n"
-                "    if (cut_bt_rail) {\n"
+                "    if (cut_bt_rail && bt_rail_was_on) {\n"
                 "        BluetoothAudio_SetPa(false);\n"
                 "        BluetoothAudio_OnPowerOff();\n"
                 "        AvocadoIsolateBtUart(true);\n"
@@ -2155,8 +2200,6 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "        const bool vd_low = !(wake_port & (1u << (EPD_IO_VOL_DOWN & 7)));\n"
                 "        ioexp_key_low = pwr_low || vu_low || vd_low;\n"
                 "    }\n"
-                "    const bool key_woke = boot_low || int_low || ioexp_key_low ||\n"
-                "                          (sleep_err == ESP_OK && ((causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) || (causes & (1u << ESP_SLEEP_WAKEUP_GPIO))));\n"
                 "    if (boot_armed) {\n"
                 "        gpio_wakeup_disable(BOOT_BUTTON_GPIO);\n"
                 "        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);\n"
@@ -2165,26 +2208,29 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "    if (max_sleep_us > 0) {\n"
                 "        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);\n"
                 "    }\n"
-                "    if (bt_cut) {\n"
+                "    if (bt_cut && bt_rail_was_on) {\n"
                 "        epd_board_adapter_bt_rail_set(true);\n"
                 "    }\n"
                 "    if (p5_cut) {\n"
                 "        epd_board_adapter_sleep_restore_rails();\n"
-                "    } else if (bt_cut) {\n"
+                "    } else if (bt_cut && bt_rail_was_on) {\n"
                 "        vTaskDelay(pdMS_TO_TICKS(POWER_RAIL_SETTLE_MS));\n"
                 "    }\n"
-                "    if (bt_cut) {\n"
+                "    if (bt_cut && bt_rail_was_on) {\n"
                 "        AvocadoIsolateBtUart(false);\n"
                 "        BluetoothAudio_OnPowerRestored();\n"
                 "    }\n"
                 "    AvocadoNotifyCpuActivity();\n"
                 "    epd_board_adapter_bus_restore();\n"
+                "    cx25601n_vreg_resume_after_sleep();\n"
                 "    ExpanderButtonInput_ResumeAfterSleep();\n"
                 "    S31SleepCheckpoint(S31SleepPhase::Restored, applied);\n"
                 "    bool rtc_fired = false;\n"
                 "    if (AvocadoRtcAlarmArmed() && Pcf8563::GetInstance().CheckAndClearAlarmFlag()) {\n"
                 "        rtc_fired = true;\n"
                 "    }\n"
+                "    const bool key_woke = boot_low || ioexp_key_low ||\n"
+                "                          (!rtc_fired && (int_low || (sleep_err == ESP_OK && ((causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) || (causes & (1u << ESP_SLEEP_WAKEUP_GPIO))))));\n"
                 "    // Drain any key-click emitted by waking button press so SleepWake doesn't immediately re-lock.\n"
                 "    if (key_woke && !rtc_fired) {\n"
                 "        (void)InputTakePowerClick();\n"
@@ -2277,6 +2323,171 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         new_ap_chk = "    if (!ssid || !*ssid || std::strlen(ssid) > 32 || sleeping_ || station_setup_) {"
         if old_ap_chk in wtxt:
             wr_cc.write_text(wtxt.replace(old_ap_chk, new_ap_chk, 1), encoding="utf-8")
+
+
+def strip_cpp_try_catch(src: str) -> str:
+    """Remove C++ try/catch clauses and throw statements in staged CloudZao files so CONFIG_COMPILER_CXX_EXCEPTIONS=n builds cleanly."""
+    if ("try" not in src or "catch" not in src) and "throw" not in src:
+        return src
+    n = len(src)
+    out = []
+    i = 0
+
+    def skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            if src[pos].isspace():
+                pos += 1
+            elif pos + 1 < n and src[pos : pos + 2] == "//":
+                nl = src.find("\n", pos + 2)
+                pos = n if nl == -1 else nl + 1
+            elif pos + 1 < n and src[pos : pos + 2] == "/*":
+                endc = src.find("*/", pos + 2)
+                pos = n if endc == -1 else endc + 2
+            else:
+                break
+        return pos
+
+    def find_matching(pos: int, open_ch: str, close_ch: str) -> int:
+        depth = 0
+        j = pos
+        while j < n:
+            ch = src[j]
+            if j + 1 < n and src[j : j + 2] == "//":
+                nl = src.find("\n", j + 2)
+                j = n if nl == -1 else nl + 1
+                continue
+            if j + 1 < n and src[j : j + 2] == "/*":
+                endc = src.find("*/", j + 2)
+                j = n if endc == -1 else endc + 2
+                continue
+            if ch == '"' or ch == "'":
+                q = ch
+                j += 1
+                while j < n:
+                    if src[j] == "\\":
+                        j += 2
+                    elif src[j] == q:
+                        j += 1
+                        break
+                    else:
+                        j += 1
+                continue
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return j
+            j += 1
+        return -1
+
+    def is_ident(ch: str) -> bool:
+        return ch.isalnum() or ch == "_"
+
+    while i < n:
+        ch = src[i]
+        if i + 1 < n and src[i : i + 2] == "//":
+            nl = src.find("\n", i + 2)
+            endp = n if nl == -1 else nl + 1
+            out.append(src[i:endp])
+            i = endp
+            continue
+        if i + 1 < n and src[i : i + 2] == "/*":
+            endc = src.find("*/", i + 2)
+            endp = n if endc == -1 else endc + 2
+            out.append(src[i:endp])
+            i = endp
+            continue
+        if ch == '"' or ch == "'":
+            q = ch
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                elif src[j] == q:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        if src.startswith("try", i) and (i == 0 or not is_ident(src[i - 1])) and (i + 3 >= n or not is_ident(src[i + 3])):
+            after_try = skip_ws_and_comments(i + 3)
+            if after_try < n and src[after_try] == "{":
+                close_brace = find_matching(after_try, "{", "}")
+                if close_brace != -1:
+                    inner = strip_cpp_try_catch(src[after_try : close_brace + 1])
+                    cur = skip_ws_and_comments(close_brace + 1)
+                    matched_catch = False
+                    while cur < n and src.startswith("catch", cur) and (cur + 5 >= n or not is_ident(src[cur + 5])):
+                        p_open = skip_ws_and_comments(cur + 5)
+                        if p_open >= n or src[p_open] != "(":
+                            break
+                        p_close = find_matching(p_open, "(", ")")
+                        if p_close == -1:
+                            break
+                        c_open = skip_ws_and_comments(p_close + 1)
+                        if c_open >= n or src[c_open] != "{":
+                            break
+                        c_close = find_matching(c_open, "{", "}")
+                        if c_close == -1:
+                            break
+                        matched_catch = True
+                        cur = skip_ws_and_comments(c_close + 1)
+                    if matched_catch:
+                        out.append(inner)
+                        i = cur
+                        continue
+        if src.startswith("throw", i) and (i == 0 or not is_ident(src[i - 1])) and (i + 5 >= n or not is_ident(src[i + 5])):
+            j = i + 5
+            paren_d = 0
+            brace_d = 0
+            brack_d = 0
+            while j < n:
+                ch2 = src[j]
+                if j + 1 < n and src[j : j + 2] == "//":
+                    nl = src.find("\n", j + 2)
+                    j = n if nl == -1 else nl + 1
+                    continue
+                if j + 1 < n and src[j : j + 2] == "/*":
+                    endc = src.find("*/", j + 2)
+                    j = n if endc == -1 else endc + 2
+                    continue
+                if ch2 == '"' or ch2 == "'":
+                    q = ch2
+                    j += 1
+                    while j < n:
+                        if src[j] == "\\":
+                            j += 2
+                        elif src[j] == q:
+                            j += 1
+                            break
+                        else:
+                            j += 1
+                    continue
+                if ch2 == "(":
+                    paren_d += 1
+                elif ch2 == ")":
+                    paren_d = max(0, paren_d - 1)
+                elif ch2 == "{":
+                    brace_d += 1
+                elif ch2 == "}":
+                    brace_d = max(0, brace_d - 1)
+                elif ch2 == "[":
+                    brack_d += 1
+                elif ch2 == "]":
+                    brack_d = max(0, brack_d - 1)
+                elif ch2 == ";" and paren_d == 0 and brace_d == 0 and brack_d == 0:
+                    break
+                j += 1
+            if j < n and src[j] == ";":
+                out.append("__builtin_abort()")
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def patch_board_defaults(stage_dir: Path, sdkconfig_avocado: Path) -> None:
@@ -2414,6 +2625,21 @@ def main() -> int:
     patch_main_cmake(STAGE_DIR)
     patch_board_defaults(STAGE_DIR, sdk_av)
     patch_idf61_compat(STAGE_DIR)
+    # Strip CloudZao try/catch blocks in staged non-Avocado files so CONFIG_COMPILER_CXX_EXCEPTIONS=n compiles cleanly.
+    main_dir = STAGE_DIR / "main"
+    for scan_root in (main_dir, STAGE_DIR / "components"):
+        if not scan_root.exists():
+            continue
+        for p in scan_root.rglob("*"):
+            if not p.is_file() or p.suffix not in (".cc", ".cpp", ".h", ".hpp"):
+                continue
+            rel_parts = p.relative_to(scan_root).parts
+            if "avocado" in rel_parts or "harfbuzz" in rel_parts:
+                continue
+            orig = p.read_text(encoding="utf-8", errors="ignore")
+            patched = strip_cpp_try_catch(orig)
+            if patched != orig:
+                p.write_text(patched, encoding="utf-8")
 
     # Fix FT6336U touch_input.c race: wake lv_epdiy_tick AFTER publish_ui() pushes the edge into s_events
     ti_c = STAGE_DIR / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.c"

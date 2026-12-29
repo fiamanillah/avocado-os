@@ -33,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -175,9 +176,12 @@ fun ReaderScreen(
     val latestConnected by rememberUpdatedState(isConnected)
 
     val listState = rememberLazyListState()
+    val scrollParaState by remember {
+        derivedStateOf { (listState.firstVisibleItemIndex - 1).coerceAtLeast(0) }
+    }
 
     fun currentScrollPara(paraCount: Int): Int =
-        (listState.firstVisibleItemIndex - 1).coerceIn(0, (paraCount - 1).coerceAtLeast(0))
+        scrollParaState.coerceIn(0, (paraCount - 1).coerceAtLeast(0))
 
     fun persistProgressFrac(curCh: Int, curPara: Int, chFrac: Float, pushLive: Boolean, forceDb: Boolean = pushLive) {
         val pb = parsedBook ?: return
@@ -349,6 +353,7 @@ fun ReaderScreen(
 
     DisposableEffect(book.relPath) {
         onDispose {
+            EpubReaderEngine.clearImageCache()
             if (!exitedOnBack && parsedBook != null) {
                 persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
             }

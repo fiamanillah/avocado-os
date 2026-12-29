@@ -56,43 +56,31 @@ object EpubOptimizer {
         java.util.zip.ZipFile(inputFile).use { zip ->
             val containerXml = zip.getEntry("META-INF/container.xml")
                 ?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }.orEmpty()
-            val opfPath = Regex("""full-path=["']([^"']+)["']""").find(containerXml)?.groupValues?.getOrNull(1)
-                ?: zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf", true) }?.name
-                ?: return@runCatching null
+            val opfPath = EpubOpfHelper.parseContainerOpfPath(containerXml)
+                .ifBlank { zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf", true) }?.name.orEmpty() }
+                .ifBlank { return@runCatching null }
             val opfEntry = zip.getEntry(opfPath) ?: return@runCatching null
-            val opfStr = zip.getInputStream(opfEntry).bufferedReader(Charsets.UTF_8).readText()
+            val opfStr = zip.getInputStream(opfEntry).use {
+                EpubOpfHelper.readBounded(it, 1024 * 1024)?.toString(Charsets.UTF_8)
+            } ?: return@runCatching null
             val opfDir = opfPath.substringBeforeLast('/', "")
-
-            val title = extractTag(opfStr, "dc:title").ifBlank { inputFile.nameWithoutExtension }
-            val author = extractTag(opfStr, "dc:creator").ifBlank { "Unknown Author" }
-            val series = Regex("""name=["']calibre:series["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(opfStr)?.groupValues?.getOrNull(1).orEmpty()
-            val genres = Regex("""<dc:subject[^>]*>(.*?)</dc:subject>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                .findAll(opfStr).map { it.groupValues[1].replace(Regex("<[^>]+>"), "").trim() }
-                .filter { it.isNotBlank() }.distinct().take(4).joinToString(", ")
-
-            val coverId = Regex("""name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(opfStr)?.groupValues?.getOrNull(1)
-            val coverHref = Regex("""<item\b[^>]*properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(opfStr)?.groupValues?.getOrNull(1)
-                ?: coverId?.let { cid ->
-                    Regex("""<item\b[^>]*id=["']${Regex.escape(cid)}["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                        .find(opfStr)?.groupValues?.getOrNull(1)
-                        ?: Regex("""<item\b[^>]*href=["']([^"']+)["'][^>]*id=["']${Regex.escape(cid)}["']""", RegexOption.IGNORE_CASE)
-                            .find(opfStr)?.groupValues?.getOrNull(1)
-                }
+            val opfMeta = EpubOpfHelper.parseOpfMetadata(opfStr, inputFile.nameWithoutExtension)
+            val coverHref = opfMeta.coverHref.takeIf { it.isNotBlank() }
             val coverBytes = coverHref?.let { rawHref ->
                 val cleanHref = EpubReaderEngine.decodeHref(rawHref.substringBefore('#'))
                 val full = EpubReaderEngine.resolveZipPath(opfDir, cleanHref)
                 val ent = zip.getEntry(full) ?: zip.getEntry(cleanHref)
                 ent?.takeIf { it.size <= 6L * 1024L * 1024L }?.let { ce ->
-                    zip.getInputStream(ce).use { inp ->
-                        val data = inp.readBytes()
-                        data.takeIf { it.size <= 6 * 1024 * 1024 }
-                    }
+                    zip.getInputStream(ce).use { inp -> EpubOpfHelper.readBounded(inp, 6 * 1024 * 1024) }
                 }
             }
-            EpubProbeResult(title, author, series, genres, coverBytes)
+            EpubProbeResult(
+                title = opfMeta.title,
+                author = opfMeta.author,
+                series = opfMeta.series,
+                genres = EpubOpfHelper.extractSubjects(opfStr, maxCount = 4),
+                coverBytes = coverBytes
+            )
         }
     }.getOrNull()
 
@@ -164,40 +152,52 @@ object EpubOptimizer {
 
                         when {
                             name == "mimetype" -> {
-                                val mt = zis.readBytes()
-                                if (!mimetypeWritten) writeStoredMimetype(zos, mt)
+                                val mt = EpubOpfHelper.readBounded(zis, 1024) ?: ByteArray(0)
+                                if (!mimetypeWritten && mt.isNotEmpty()) writeStoredMimetype(zos, mt)
                             }
                             isFont -> {
                                 fontsStripped++
                             }
                             isOpf || isImg || !mimetypeWritten -> {
-                                val raw = zis.readBytes()
-                                val outData: ByteArray = when {
-                                    isOpf -> {
-                                        val opfStr = raw.toString(Charsets.UTF_8)
-                                        title = extractTag(opfStr, "dc:title").ifBlank { title }
-                                        author = extractTag(opfStr, "dc:creator").ifBlank { author }
-                                        if (series.isBlank()) {
-                                            series = Regex("""name=["']calibre:series["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                                                .find(opfStr)?.groupValues?.getOrNull(1).orEmpty()
+                                val maxLimit = if (isImg) 12 * 1024 * 1024 else 4 * 1024 * 1024
+                                val raw = EpubOpfHelper.readBounded(zis, maxLimit)
+                                if (raw == null) {
+                                    // Entry exceeds safe memory bound: stream verbatim rather than OOMing.
+                                    if (mimetypeWritten) {
+                                        zos.putNextEntry(ZipEntry(name))
+                                        while (true) {
+                                            val n = zis.read(copyBuf)
+                                            if (n <= 0) break
+                                            zos.write(copyBuf, 0, n)
                                         }
-                                        patchOpfMetadata(opfStr, opts).toByteArray(Charsets.UTF_8)
+                                        zos.closeEntry()
                                     }
-                                    isImg -> {
-                                        val reencoded = optimizeImageBytes(raw, opts.maxWidth, opts.maxHeight, opts.grayscaleImages, lower.endsWith(".png"))
-                                        if (reencoded != null && reencoded.size < raw.size) {
-                                            imagesOptimized++
-                                            reencoded
-                                        } else raw
-                                    }
-                                    else -> raw
-                                }
-                                if (mimetypeWritten) {
-                                    zos.putNextEntry(ZipEntry(name))
-                                    zos.write(outData)
-                                    zos.closeEntry()
                                 } else {
-                                    preMimetypeHold += name to outData
+                                    val outData: ByteArray = when {
+                                        isOpf -> {
+                                            val opfStr = raw.toString(Charsets.UTF_8)
+                                            val om = EpubOpfHelper.parseOpfMetadata(opfStr, title)
+                                            title = om.title
+                                            author = om.author
+                                            if (series.isBlank()) series = om.series
+                                            patchOpfMetadata(opfStr, opts).toByteArray(Charsets.UTF_8)
+                                        }
+                                        isImg -> {
+                                            val reencoded = optimizeImageBytes(raw, opts.maxWidth, opts.maxHeight, opts.grayscaleImages, lower.endsWith(".png"))
+                                            if (reencoded != null && reencoded.size < raw.size) {
+                                                imagesOptimized++
+                                                reencoded
+                                            } else raw
+                                        }
+                                        else -> raw
+                                    }
+                                    if (mimetypeWritten) {
+                                        zos.putNextEntry(ZipEntry(name))
+                                        zos.write(outData)
+                                        zos.closeEntry()
+                                    } else {
+                                        preMimetypeHold += name to outData
+                                    }
                                 }
                             }
                             else -> {

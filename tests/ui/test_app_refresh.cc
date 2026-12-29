@@ -505,13 +505,13 @@ static void test_face_down_auto_sleep_and_usb_eject_loading() {
     app.tick(5800);  // +800ms < 1200ms
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
 
-    // Sustained >=1200ms triggers Sleep and powers down face-down tracking
-    app.tick(6250);
+    // Sustained >=1200ms (polled every 750ms) triggers Sleep and powers down face-down tracking
+    app.tick(6600);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
     TEST_CHECK(hal.face_down_enabled == false);
 
     // Waking up resets debounce so it does not immediately re-sleep
-    app.tick(6700);
+    app.tick(7000);
     hal.sim_face_down = false;
     app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
@@ -523,8 +523,8 @@ static void test_face_down_auto_sleep_and_usb_eject_loading() {
     app.eject_usb_msc_async(avocado::ScreenId::Transfer);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Loading);
     TEST_CHECK(hal.usb_state == avocado::UsbMscState::ConnectedHost);
-    app.tick(6800);
-    app.tick(6860);
+    app.tick(7100);
+    app.tick(7160);
     TEST_CHECK(hal.usb_state == avocado::UsbMscState::Off);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Transfer);
 }
@@ -742,6 +742,62 @@ static void test_highlights_app_delete_button_touch() {
     lv_indev_delete(ptr);
 }
 
+static void test_companion_sync_state_move_and_legacy_path() {
+    avocado::test::TempDir tmp("avocado_test_sync_state");
+    make_sample_txt_book(tmp, "books/Alpha.txt");
+    make_sample_txt_book(tmp, "books/Beta.txt");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);
+
+    int code = 0;
+    std::string ctype, body;
+    // 1. Legacy /metalio/e-ink/books/ path resolves cleanly on progress & clipping endpoints
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/sync/progress?book=%2Fmetalio%2Fe-ink%2Fbooks%2FAlpha.txt&pct=62&ch=2&pg=3&ts=1700001000",
+        "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("\"progress_pct\":62") != std::string::npos);
+
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/clippings/add",
+        "book=/metalio/e-ink/books/Alpha.txt\nch=2\npg=3\nts=1700001001\ntext=Legacy path highlight\n",
+        code, ctype, body));
+    TEST_CHECK(code == 200);
+
+    // 2. RAM-only /api/sync/state returns stats_sig + per-book hl_sig
+    TEST_CHECK(app.companion_api_request("GET", "/api/sync/state", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("\"stats_sig\":\"") != std::string::npos);
+    TEST_CHECK(body.find("\"hl_sig\":\"") != std::string::npos && body.find("Alpha.txt") != std::string::npos);
+
+    // 3. Per-book /api/clippings?book= filters cleanly
+    TEST_CHECK(app.companion_api_request("GET", "/api/clippings?book=Alpha.txt", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("Legacy path highlight") != std::string::npos);
+    TEST_CHECK(app.companion_api_request("GET", "/api/clippings?book=Beta.txt", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body == "[]");
+
+    // 4. Moving book via /api/fs/move preserves .pos progress & updates path
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/fs/move?root=books&src=Alpha.txt&dst=SciFi%2FAlpha.txt", "", code, ctype, body));
+    TEST_CHECK(code == 200);
+    TEST_CHECK(std::filesystem::exists(tmp.str() + "/books/SciFi/Alpha.txt"));
+    TEST_CHECK(!std::filesystem::exists(tmp.str() + "/books/Alpha.txt"));
+    app.tick(2600);
+    TEST_CHECK(app.companion_api_request("GET", "/api/sync/state", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body.find("SciFi/Alpha.txt") != std::string::npos &&
+               body.find("\"pct\":62") != std::string::npos);
+
+    // 5. delete-book-sync resets progress & clippings while leaving the moved EPUB/TXT on disk
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/sync/delete-book-sync?book=SciFi%2FAlpha.txt", "", code, ctype, body));
+    TEST_CHECK(code == 200 && std::filesystem::exists(tmp.str() + "/books/SciFi/Alpha.txt"));
+    app.tick(2700);
+    TEST_CHECK(app.companion_api_request("GET", "/api/clippings?book=SciFi%2FAlpha.txt", "", code, ctype, body));
+    TEST_CHECK(code == 200 && body == "[]");
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -763,6 +819,7 @@ int main() {
     TEST_CASE("companion_api_tick_and_digests", test_companion_api_tick_and_digests);
     TEST_CASE("transfer_open_wifi_and_saved_networks", test_transfer_open_wifi_and_saved_networks);
     TEST_CASE("highlights_app_delete_button_touch", test_highlights_app_delete_button_touch);
+    TEST_CASE("companion_sync_state_move_and_legacy_path", test_companion_sync_state_move_and_legacy_path);
 
     reset_lvgl_layers();
     lv_deinit();

@@ -226,6 +226,35 @@ class UsbOtgDeviceTransport(
         writeText(dir, "categories.tsv", TsvSyncCodec.serializeCategoriesTsv(books))
     }
 
+    private fun resolvePosFileForRel(
+        root: DocumentFile,
+        bookRelPath: String,
+        createBooksDir: Boolean = false
+    ): Triple<DocumentFile?, DocumentFile?, String> {
+        val norm = bookRelPath.replace('\\', '/').trimStart('/')
+        val fname = norm.substringAfterLast('/')
+        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
+        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(fname)
+        val booksDir = if (createBooksDir) {
+            ensureDir(root, "metalio/e-ink/settings/books")
+        } else {
+            findPath(root, "metalio/e-ink/settings/books")
+        }
+        val relDoc = booksDir?.findFile("$relHash.pos")
+        if (relDoc != null) return Triple(booksDir, relDoc, relHash)
+        if (baseHash != relHash) {
+            val legDoc = booksDir?.findFile("$baseHash.pos")
+            if (legDoc != null) {
+                val rec = readText(legDoc)?.let { PosCodec.parsePosFile(it) }
+                if (rec == null || rec.bookPath.isBlank() ||
+                    rec.bookPath.endsWith("/$norm") || rec.bookPath == "/sdcard/books/$norm") {
+                    return Triple(booksDir, legDoc, baseHash)
+                }
+            }
+        }
+        return Triple(booksDir, null, relHash)
+    }
+
     override suspend fun deleteClipping(
         bookRelPath: String,
         highlightIdx: Int,
@@ -233,15 +262,11 @@ class UsbOtgDeviceTransport(
         text: String
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
-        val norm = bookRelPath.replace('\\', '/').trimStart('/')
-        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
-        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
-        val hash = if (findPath(r, "metalio/e-ink/settings/books/$relHash.pos") != null) relHash else baseHash
-        val posDoc = findPath(r, "metalio/e-ink/settings/books/$hash.pos") ?: return@withContext true
+        val (dir, posDoc, hash) = resolvePosFileForRel(r, bookRelPath, createBooksDir = false)
+        if (dir == null || posDoc == null) return@withContext true
         val raw = readText(posDoc) ?: return@withContext false
-        val (removed, updatedPos) = TsvSyncCodec.removeHighlightFromPos(raw, highlightIdx, chapterIdx, text)
+        val (removed, updatedPos) = PosCodec.removeHighlightFromPos(raw, highlightIdx, chapterIdx, text)
         if (!removed) return@withContext true
-        val dir = findPath(r, "metalio/e-ink/settings/books") ?: return@withContext false
         writeText(dir, "$hash.pos", updatedPos)
     }
 
@@ -252,9 +277,20 @@ class UsbOtgDeviceTransport(
         val baseHash = TsvSyncCodec.fnv1a64FilenameHex(norm.substringAfterLast('/'))
         var ok = false
         if (findPath(r, "metalio/e-ink/settings/books/$relHash.pos")?.delete() == true) ok = true
-        if (baseHash != relHash && findPath(r, "metalio/e-ink/settings/books/$baseHash.pos")?.delete() == true) ok = true
+        if (baseHash != relHash) {
+            findPath(r, "metalio/e-ink/settings/books/$baseHash.pos")?.let { leg ->
+                val rec = readText(leg)?.let { PosCodec.parsePosFile(it) }
+                if (rec == null || rec.bookPath.isBlank() ||
+                    rec.bookPath.endsWith("/$norm") || rec.bookPath == "/sdcard/books/$norm") {
+                    if (leg.delete()) ok = true
+                }
+            }
+        }
         val sdrDir = bookRelPath.substringBeforeLast('.') + ".sdr"
-        if (findPath(r, "books/$sdrDir")?.delete() == true) ok = true
+        findPath(r, "books/$sdrDir")?.let { sdr ->
+            sdr.listFiles().forEach { it.delete() }
+            if (sdr.delete()) ok = true
+        }
         ok
     }
 
@@ -413,13 +449,24 @@ class UsbOtgDeviceTransport(
         elfUrl: String
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
-        val appDir = ensureDir(r, "apps/$id") ?: return@withContext false
+        val safeUrl = PosCodec.requireHttpsUnlessLan(elfUrl)
         val elfBytes = runCatching {
-            DeviceDiscovery.sharedInternetClient().newCall(Request.Builder().url(elfUrl).build()).execute().use { resp ->
+            DeviceDiscovery.sharedInternetClient().newCall(Request.Builder().url(safeUrl).build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.bytes() else null
             }
         }.getOrNull() ?: return@withContext false
-        val manifest = """{"id":"$id","name":"$name","version":"$version","description":"$desc","entry":"app.elf"}"""
+        if (elfBytes.size < 64 || elfBytes[0] != 0x7F.toByte() || elfBytes[1] != 'E'.code.toByte() ||
+            elfBytes[2] != 'L'.code.toByte() || elfBytes[3] != 'F'.code.toByte()) {
+            return@withContext false
+        }
+        val appDir = ensureDir(r, "apps/$id") ?: return@withContext false
+        val manifest = org.json.JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("version", version)
+            .put("description", desc)
+            .put("entry", "app.elf")
+            .toString()
         val tmpElf = File.createTempFile("plugin_", ".elf", context.cacheDir)
         try {
             tmpElf.writeBytes(elfBytes)
@@ -450,11 +497,8 @@ class UsbOtgDeviceTransport(
         val r = rootDoc() ?: return@withContext false
         val norm = bookRelPath.replace('\\', '/').trimStart('/')
         val fname = norm.substringAfterLast('/')
-        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
-        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(fname)
-        val booksDir = ensureDir(r, "metalio/e-ink/settings/books") ?: return@withContext false
-        val hash = if (booksDir.findFile("$relHash.pos") != null || booksDir.findFile("$baseHash.pos") == null) relHash else baseHash
-        val posDoc = booksDir.findFile("$hash.pos")
+        val (booksDir, posDoc, hash) = resolvePosFileForRel(r, bookRelPath, createBooksDir = true)
+        if (booksDir == null) return@withContext false
         val lines = readText(posDoc)?.lines()?.toMutableList() ?: mutableListOf(
             "path=/sdcard/books/$bookRelPath",
             "title=${fname.substringBeforeLast('.')}"
@@ -488,11 +532,8 @@ class UsbOtgDeviceTransport(
         val r = rootDoc() ?: return@withContext false
         val norm = bookRelPath.replace('\\', '/').trimStart('/')
         val fname = norm.substringAfterLast('/')
-        val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
-        val baseHash = TsvSyncCodec.fnv1a64FilenameHex(fname)
-        val booksDir = ensureDir(r, "metalio/e-ink/settings/books") ?: return@withContext false
-        val hash = if (booksDir.findFile("$relHash.pos") != null || booksDir.findFile("$baseHash.pos") == null) relHash else baseHash
-        val posDoc = booksDir.findFile("$hash.pos")
+        val (booksDir, posDoc, hash) = resolvePosFileForRel(r, bookRelPath, createBooksDir = true)
+        if (booksDir == null) return@withContext false
         val lines = readText(posDoc)?.lines()?.toMutableList() ?: mutableListOf(
             "path=/sdcard/books/$bookRelPath",
             "title=${fname.substringBeforeLast('.')}"
@@ -580,30 +621,28 @@ class UsbOtgDeviceTransport(
                         }
                     }
                 }
-                fun tag(t: String): String =
-                    Regex("""<$t[^>]*>(.*?)</$t>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                        .find(opfXml)?.groupValues?.getOrNull(1)
-                        ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
-                val subjects = Regex("""<dc:subject[^>]*>(.*?)</dc:subject>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                    .findAll(opfXml).mapNotNull { it.groupValues[1].replace(Regex("<[^>]+>"), "").trim().takeIf(String::isNotBlank) }
-                    .distinct().take(5).joinToString(", ")
-                val rawId = tag("dc:identifier").removePrefix("urn:isbn:").removePrefix("isbn:")
-                val meta = DeviceBookMeta(
-                    title = tag("dc:title"),
-                    author = tag("dc:creator"),
-                    language = tag("dc:language"),
-                    publisher = tag("dc:publisher"),
-                    publishYear = tag("dc:date").take(4),
-                    isbn = rawId,
-                    genresCsv = subjects,
-                    estimatedPages = ((totalHtmlBytes + 1399L) / 1400L).toInt().coerceAtLeast(1),
-                    description = tag("dc:description").take(1400)
-                )
-                val cover = images.entries.firstOrNull { (k, _) ->
-                    val kl = k.lowercase()
-                    (coverHint.isNotBlank() && kl.contains(coverHint.lowercase())) || kl.contains("cover")
-                }?.value ?: images.values.maxByOrNull { it.size }
-                meta to cover
+            val opfMeta = com.avocado.companion.engine.EpubOpfHelper.parseOpfMetadata(
+                opfXml,
+                relPath.substringAfterLast('/').substringBeforeLast('.')
+            )
+            val meta = DeviceBookMeta(
+                title = opfMeta.title,
+                author = opfMeta.author,
+                language = opfMeta.language,
+                publisher = opfMeta.publisher,
+                publishYear = opfMeta.publishYear,
+                isbn = opfMeta.isbn,
+                genresCsv = opfMeta.genresCsv,
+                series = opfMeta.series,
+                seriesIndex = opfMeta.seriesIndex,
+                estimatedPages = ((totalHtmlBytes + 1399L) / 1400L).toInt().coerceAtLeast(1),
+                description = opfMeta.description
+            )
+            val cover = images.entries.firstOrNull { (k, _) ->
+                val kl = k.lowercase()
+                (coverHint.isNotBlank() && kl.contains(coverHint.lowercase())) || kl.contains("cover")
+            }?.value ?: images.values.maxByOrNull { it.size }
+            meta to cover
             }.getOrDefault(null to null)
         }
 

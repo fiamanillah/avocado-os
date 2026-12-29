@@ -1,10 +1,25 @@
 #include "hal/esp_hal_internal.h"
 #include "infra/storage/settings.h"
+#include <esp_sleep.h>
 #include <sys/time.h>
 
 namespace avocado {
 
 using namespace esp_hal_internal;
+
+bool nvs_get_secret(const char* key, std::string& out) {
+    if (!key || !key[0]) return false;
+    Settings sec("avocado_sec", false);
+    out = sec.GetString(key);
+    return true;
+}
+
+bool nvs_set_secret(const char* key, const std::string& val) {
+    if (!key || !key[0]) return false;
+    Settings sec("avocado_sec", true);
+    if (val.empty()) return sec.EraseKey(key);
+    return sec.SetString(key, val);
+}
 
 // ============================================================================
 // USB Mass Storage (TinyUSB HS MSC)
@@ -281,7 +296,7 @@ void EspHal::enter_sleep() {
         BluetoothAudio_SetPa(false);
     }
     Accelerometer_ReleaseIntLine();
-    if (AvocadoIsBlePagerInited()) BlePageTurnerSetStandby(true);
+    if (AvocadoIsBlePagerActive()) BlePageTurnerSetStandby(true);
     if (wifi_on_ || wifi_ap_on_) {
         WifiRadio::GetInstance().PauseForSleep(true);
     }
@@ -304,7 +319,7 @@ void EspHal::exit_sleep() {
     touch_input_set_hibernate(false);
     BatteryGauge::GetInstance().ResumeFromStandby();
     invalidate_battery_cache();
-    if (AvocadoIsBlePagerInited()) BlePageTurnerSetStandby(false);
+    if (AvocadoIsBlePagerActive()) BlePageTurnerSetStandby(false);
     ESP_LOGI(kTag, "Exited low-power standby (320 MHz burst + touch restored)");
 }
 
@@ -342,8 +357,7 @@ StandbyWakeReason EspHal::standby_sleep_step(uint32_t max_sleep_ms) {
         return StandbyWakeReason::None;
     }
     const uint64_t sleep_us = static_cast<uint64_t>(std::max<uint32_t>(max_sleep_ms, 1000u)) * 1000ULL;
-    const bool cut_bt_rail =
-        (bt_mode_.load(std::memory_order_relaxed) == BtAudioMode::Off && !AvocadoIsBlePagerInited());
+    const bool cut_bt_rail = (bt_mode_.load(std::memory_order_relaxed) == BtAudioMode::Off);
     const int wake_rc = avocado_s31_standby_sleep_once(sleep_us, cut_bt_rail);
     if (wake_rc >= 0) {
         TimeServiceRestoreRtc();
@@ -380,14 +394,19 @@ void EspHal::power_off() {
         standby_inhibit_held_ = false;
     }
     // AvocadoApp already painted its Powered Off screen; cut hardware rails directly without CloudZao's ShowPoweredOffScreen().
-    restore_sd_after_sleep();
+    if (!s_preserve_sleep_on_poweroff.load(std::memory_order_acquire)) {
+        restore_sd_after_sleep();
+    }
     (void)power_hw_prepare_power_off();
-    vTaskDelay(pdMS_TO_TICKS(100));
-    for (int i = 0; i < 10; ++i) {
+    vTaskDelay(pdMS_TO_TICKS(80));
+    for (int i = 0; i < 3; ++i) {
         (void)power_hw_power_off_pulse();
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(150));
     }
     PowerPolicy::GetInstance().RequestPowerOff();
+    // If PMIC latch didn't drop SYS rail (e.g., on battery with pulse miss), force deep-sleep floor.
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_deep_sleep_start();
 }
 
 void EspHal::set_cpu_power_mode(CpuPowerMode mode) {

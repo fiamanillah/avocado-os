@@ -105,7 +105,7 @@ AvocadoApp::~AvocadoApp() {
     free_icon_fonts();
 }
 
-void AvocadoApp::refresh_library_cache_unlocked(bool sync_index) {
+bool AvocadoApp::refresh_library_cache_unlocked(bool sync_index) {
     cached_library_books_ = paths_.list_books_recursive();
     cached_library_root_dirs_ = paths_.list_books("");
     if (sync_index) {
@@ -115,6 +115,7 @@ void AvocadoApp::refresh_library_cache_unlocked(bool sync_index) {
         library_index_.save();
     }
     library_cache_valid_ = true;
+    return true;
 }
 
 void AvocadoApp::refresh_library_cache(bool sync_index) {
@@ -159,6 +160,7 @@ void AvocadoApp::release_all_sd_handles() {
     font_preview_dsc_ = nullptr;
     ui_shaper_.release();
     book_.close();
+    sync_active_book_snapshot();
     audio_player_.close();
     recorder_.stop_all();
     dict_.close();

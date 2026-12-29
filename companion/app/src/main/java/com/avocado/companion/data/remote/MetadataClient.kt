@@ -185,8 +185,9 @@ class MetadataClient(
     }
 
     private fun getString(url: String): String? = runCatching {
+        val safeUrl = com.avocado.companion.data.sync.PosCodec.requireHttpsUnlessLan(url)
         val req = Request.Builder()
-            .url(url)
+            .url(safeUrl)
             .header("User-Agent", "AvocadoCompanion/1.0")
             .build()
         http.newCall(req).execute().use { resp ->

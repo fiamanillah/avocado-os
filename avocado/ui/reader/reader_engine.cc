@@ -82,6 +82,7 @@ bool AvocadoApp::reader_has_pending_cache_work() const {
 
 bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     if (path.empty() || !book_.open(path, paths_.cache_dir())) return false;
+    sync_active_book_snapshot();
     reader_repaginate_pending_ = false;
     reader_refresh_only_pending_ = false;
     reader_repaginate_at_ms_ = 0;

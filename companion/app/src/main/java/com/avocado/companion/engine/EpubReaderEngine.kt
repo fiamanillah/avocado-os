@@ -87,6 +87,10 @@ object EpubReaderEngine {
         }
     }
 
+    fun clearImageCache() {
+        imageMemCache.evictAll()
+    }
+
     private fun findZipEntry(zip: ZipFile, path: String): ZipEntry? {
         if (path.isBlank()) return null
         zip.getEntry(path)?.let { return it }

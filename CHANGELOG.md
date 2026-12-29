@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.45] — 2026-12-29
+- **Agent / Author**: Antigravity AI
+- **Summary**: Fixed overnight battery drain (deep sleep & peripheral power gating), cut ESP32-S31 firmware footprint, closed sync/OTA security gaps, and separated low-pressure Android companion sync.
+- **Changes**:
+  - **Power & Sleep**: Enabled 60-min `poweroff_timeout_min` default with `esp_deep_sleep_start()` floor, expanded standby light-sleep slices to 1h (`3600000 ms`), powered external BT/PA rail `P14` only on active demand (`AvocadoIsBlePagerActive`), gated `touch_feed_task` on `s_irq_sem` during paused sampling, suspended CX25601N charger VREG monitoring across standby cycles, skipped unnecessary SD remount during sleep power-off, prioritized PCF8563 RTC alarm checks before GPIO EXT1 wakeup, and raised face-down polling interval to `750 ms`.
+  - **Firmware Size & Deduplication**: Disabled C++ exceptions (`-fno-exceptions`) with balanced-brace `try/catch` stripping in staged third-party C++ sources, trimmed unused Montserrat fallback bitmap sizes (`_16/_24/_28`), stripped `bt_chip_ota.cc`, unified UTF-8/script shaping helpers into `avocado_utf8.h`, eliminated duplicate `ZipReader::read_entry` string copies, and optimized `library_model.cc` query lowering.
+  - **Security & Robustness**: Migrated firmware secrets (`wifi_pass`, `kosync_pass`, `gdrive_refresh_token`, `paired_devices`) to NVS (`avocado_sec`) on ESP32-S31 (config `v4`), removed Android CLEARTEXT secret fallback, added streaming SHA-256 verification on `/api/ota` and `/api/plugins/install`, enforced live 6-digit PIN checks on `/api/pair`, switched `/api/logs` to tail-seek reads, rejected `?token=` on `/api/*`, added per-IPv4 backoff, and enforced HTTPS for non-LAN hosts in Companion clients.
+  - **Low-Pressure Separated Sync & UX**: Added RAM-only `GET /api/sync/state`, `?book=` single-book `/api/clippings` filter, atomic `/api/fs/move` (with `409 Conflict` collision protection) & `/api/fs/delete` for books, canonical `.pos` path precedence + legacy cleanup, `BookEntity` & `CategoryDao` DB sync optimizations, bounded ZIP OPF parsing (`EpubOpfHelper`), downsampled reader images (`RGB_565` / `maxDim=1600`) with cache cleanup, and `derivedStateOf` reader scroll tracking.
+- **Files Modified**: `VERSION`, `avocado/core/*`, `avocado/engine/*`, `avocado/hal/avocado_hal.h`, `avocado/ui/*`, `firmware/*`, `companion/app/src/main/java/com/avocado/companion/*`, `tests/*`
+
 ## [v0.8.44] — 2026-12-28
 - **Agent / Author**: Antigravity AI
 - **Summary**: Fixed the Highlights screen Delete button doing nothing on saved highlights.

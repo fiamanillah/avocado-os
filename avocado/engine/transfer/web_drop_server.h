@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #ifdef AVOCADO_TARGET_ESP32S31
 #include <freertos/FreeRTOS.h>
@@ -49,8 +50,10 @@ public:
 
     uint16_t port() const { return port_; }
     std::string url() const;
+    std::string base_url() const;
     std::string auth_token() const { return auth_token_; }
     bool auth_required() const { return require_auth_; }
+    bool has_session_pin(const std::string& tok) const;
     void set_trusted_tokens(const std::vector<std::string>& tokens);
     static std::string mint_device_token();
     int upload_count() const { return uploads_.load(); }
@@ -70,7 +73,7 @@ public:
     std::string sanitize_filename(const std::string& raw) const;
 
 private:
-    bool is_authorized(const std::string& headers, const std::string& target) const;
+    bool is_authorized(const std::string& headers, const std::string& target, bool allow_query_token) const;
     bool check_auth_or_limit(int fd, const std::string& headers, const std::string& target, bool html_login);
     void serve_loop();
     void handle_client(int client_fd, std::string& io_buf);
@@ -88,11 +91,16 @@ private:
     static void serve_task_entry(void* arg);
 #endif
 
+    struct ClientAuthState {
+        int fails = 0;
+        int64_t lockout_until_ms = 0;
+        int64_t last_seen_ms = 0;
+    };
     std::string sd_root_;
     std::string auth_token_;
     bool require_auth_ = true;
-    mutable std::atomic<int> auth_fail_streak_{0};
-    mutable std::atomic<int64_t> auth_lockout_until_ms_{0};
+    mutable std::mutex auth_mu_;
+    mutable std::unordered_map<uint32_t, ClientAuthState> auth_clients_;
     uint16_t port_ = 8080;
     int listen_fd_ = -1;
     std::atomic<int> active_client_fd_{-1};

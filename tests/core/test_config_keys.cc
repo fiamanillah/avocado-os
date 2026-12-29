@@ -154,7 +154,7 @@ static void test_config_migration_escape_and_crash_recovery() {
     {
         std::ifstream f2(tmp.path() / "v2_mig" / "sys_config.json");
         std::string body((std::istreambuf_iterator<char>(f2)), std::istreambuf_iterator<char>());
-        TEST_CHECK(body.find("\"version\": 3") != std::string::npos);
+        TEST_CHECK(body.find("\"version\": 4") != std::string::npos);
     }
     mv.one_flash_nav = true;
     TEST_CHECK(avocado::save_device_config((tmp.path() / "v2_mig").string(), mv));

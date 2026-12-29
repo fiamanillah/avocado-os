@@ -223,6 +223,31 @@ std::string sanitize_single_line(std::string s) {
     return s;
 }
 
+uint64_t compute_hl_sig(const BookProgress& bp) {
+    uint64_t h = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
+    for (const auto& hl : bp.highlights) {
+        h ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
+        for (unsigned char c : hl.text) { h ^= c; h *= 1099511628211ULL; }
+        h ^= 0xffULL;
+        for (unsigned char c : hl.note) { h ^= c; h *= 1099511628211ULL; }
+    }
+    return h;
+}
+
+bool remove_matching_legacy_pos(const std::string& settings_dir, const std::string& book_path,
+                                bool (*parse_fn)(const std::string&, BookProgress&)) {
+    if (book_path.empty()) return false;
+    const std::string key = BookProgressStore::hash_book_filename(book_path);
+    const std::string legacy_key = fnv1a_64_hex(fs::path(book_path).filename().string());
+    if (legacy_key == key) return false;
+    const std::string legacy_path = settings_dir + "/books/" + legacy_key + ".pos";
+    BookProgress legacy_bp;
+    if (!parse_fn(legacy_path, legacy_bp)) return false;
+    if (!legacy_bp.book_path.empty() && legacy_bp.book_path != book_path) return false;
+    std::error_code ec;
+    return fs::remove(legacy_path, ec);
+}
+
 }  // namespace
 
 bool BookProgressStore::load(const std::string& book_path, BookProgress& out) const {
@@ -241,16 +266,6 @@ bool BookProgressStore::load(const std::string& book_path, BookProgress& out) co
             }
         }
     }
-    auto compute_hl_sig = [](const BookProgress& bp) -> uint64_t {
-        uint64_t h = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
-        for (const auto& hl : bp.highlights) {
-            h ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
-            for (unsigned char c : hl.text) { h ^= c; h *= 1099511628211ULL; }
-            h ^= 0xffULL;
-            for (unsigned char c : hl.note) { h ^= c; h *= 1099511628211ULL; }
-        }
-        return h;
-    };
     const bool started = ok && (out.progress_pct > 0 || out.chapter_idx > 0 || out.page_idx > 0 || out.finished);
     summary_cache_[key] = {ok ? out.progress_pct : static_cast<uint8_t>(0),
                            ok ? out.updated_ts : 0ull,
@@ -335,13 +350,7 @@ void BookProgressStore::preload_dir() const {
 
         BookProgress bp;
         if (!parse_pos_file(it->path().string(), bp)) continue;
-        uint64_t hsig = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
-        for (const auto& hl : bp.highlights) {
-            hsig ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
-            for (unsigned char c : hl.text) { hsig ^= c; hsig *= 1099511628211ULL; }
-            hsig ^= 0xffULL;
-            for (unsigned char c : hl.note) { hsig ^= c; hsig *= 1099511628211ULL; }
-        }
+        const uint64_t hsig = compute_hl_sig(bp);
         const bool started = (bp.progress_pct > 0 || bp.chapter_idx > 0 || bp.page_idx > 0 || bp.finished);
         const BookProgressStore::SummaryEntry se{
             bp.progress_pct, bp.updated_ts, static_cast<uint16_t>(bp.bookmarks.size()),
@@ -361,7 +370,9 @@ void BookProgressStore::invalidate_cache() const {
 }
 
 bool BookProgressStore::save(const std::string& book_path, const BookProgress& prog) const {
-    return save_to_path(record_path(book_path), book_path, prog);
+    if (!save_to_path(record_path(book_path), book_path, prog)) return false;
+    (void)remove_matching_legacy_pos(settings_dir_, book_path, parse_pos_file);
+    return true;
 }
 
 bool BookProgressStore::save_to_path(const std::string& dst, const std::string& book_path,
@@ -453,13 +464,7 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
                      std::chrono::system_clock::now().time_since_epoch())
                      .count());
         }
-        uint64_t hsig = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(prog.highlights.size());
-        for (const auto& hl : prog.highlights) {
-            hsig ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
-            for (unsigned char c : hl.text) { hsig ^= c; hsig *= 1099511628211ULL; }
-            hsig ^= 0xffULL;
-            for (unsigned char c : hl.note) { hsig ^= c; hsig *= 1099511628211ULL; }
-        }
+        uint64_t hsig = compute_hl_sig(prog);
         SummaryEntry se{
             prog.progress_pct, ts, static_cast<uint16_t>(prog.bookmarks.size()),
             prog.reading_seconds, static_cast<uint16_t>(prog.highlights.size()),
@@ -538,7 +543,9 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
                                                const std::string& direct_pos_path) const {
     BookProgress bp;
     std::string target_pos;
-    if (!book_path.empty()) {
+    if (!direct_pos_path.empty() && parse_pos_file(direct_pos_path, bp)) {
+        target_pos = direct_pos_path;
+    } else if (!book_path.empty()) {
         std::string rec = record_path(book_path);
         if (parse_pos_file(rec, bp)) {
             target_pos = std::move(rec);
@@ -556,9 +563,6 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
             }
         }
     }
-    if (target_pos.empty() && !direct_pos_path.empty() && parse_pos_file(direct_pos_path, bp)) {
-        target_pos = direct_pos_path;
-    }
     if (target_pos.empty()) return false;
 
     auto trim_ws = [](std::string s) {
@@ -571,15 +575,17 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
     };
     const std::string target = trim_ws(text);
     const std::string save_book_key = !book_path.empty() ? book_path : bp.book_path;
+    bool modified = false;
     if (!target.empty()) {
         for (size_t i = 0; i < bp.highlights.size(); ++i) {
             if (chapter_idx >= 0 && bp.highlights[i].chapter_idx != chapter_idx) continue;
             if (trim_ws(bp.highlights[i].text) == target) {
                 bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(i));
-                return save_to_path(target_pos, save_book_key, bp);
+                modified = true;
+                break;
             }
         }
-        if (target.size() >= 48) {
+        if (!modified && target.size() >= 48) {
             const std::string pref = target.substr(0, 48);
             for (size_t i = 0; i < bp.highlights.size(); ++i) {
                 if (chapter_idx >= 0 && bp.highlights[i].chapter_idx != chapter_idx) continue;
@@ -587,22 +593,35 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
                 if (cand.size() >= 48 &&
                     (cand.rfind(pref, 0) == 0 || target.rfind(cand.substr(0, 48), 0) == 0)) {
                     bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(i));
-                    return save_to_path(target_pos, save_book_key, bp);
+                    modified = true;
+                    break;
                 }
             }
         }
-        return false;
+        if (!modified) return false;
+    } else {
+        if (fallback_idx >= bp.highlights.size()) return false;
+        bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(fallback_idx));
     }
-    if (fallback_idx >= bp.highlights.size()) return false;
-    bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(fallback_idx));
-    return save_to_path(target_pos, save_book_key, bp);
+    const std::string canonical_pos = !save_book_key.empty() ? record_path(save_book_key) : target_pos;
+    if (!save_to_path(canonical_pos, save_book_key, bp)) return false;
+    if (canonical_pos != target_pos) {
+        std::error_code ec;
+        fs::remove(target_pos, ec);
+    }
+    if (!save_book_key.empty()) {
+        (void)remove_matching_legacy_pos(settings_dir_, save_book_key, parse_pos_file);
+    }
+    return true;
 }
 
 bool BookProgressStore::remove_record(const std::string& book_path) const {
     if (book_path.empty()) return false;
     summary_cache_[hash_book_filename(book_path)] = {0, 0, 0, 0, 0, false, false, false};
     std::error_code ec;
-    return fs::remove(record_path(book_path), ec);
+    bool removed = fs::remove(record_path(book_path), ec);
+    if (remove_matching_legacy_pos(settings_dir_, book_path, parse_pos_file)) removed = true;
+    return removed;
 }
 
 bool BookProgressStore::remove_record_and_sdr(const std::string& book_path) const {
@@ -610,10 +629,11 @@ bool BookProgressStore::remove_record_and_sdr(const std::string& book_path) cons
     bool removed = remove_record(book_path);
     std::error_code ec;
     std::string sdr_lua = koreader_sdr_metadata_path(book_path);
-    if (fs::exists(sdr_lua, ec)) {
+    fs::path sdr_dir = fs::path(sdr_lua).parent_path();
+    if (!sdr_dir.empty() && sdr_dir.extension() == ".sdr" && fs::exists(sdr_dir, ec)) {
+        if (fs::remove_all(sdr_dir, ec) > 0) removed = true;
+    } else if (fs::exists(sdr_lua, ec)) {
         if (fs::remove(sdr_lua, ec)) removed = true;
-        fs::path sdr_dir = fs::path(sdr_lua).parent_path();
-        if (fs::is_empty(sdr_dir, ec)) fs::remove(sdr_dir, ec);
     }
     return removed;
 }
