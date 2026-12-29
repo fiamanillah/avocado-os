@@ -2,7 +2,9 @@ package com.avocado.companion.ui.screens.reader
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,11 +20,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
@@ -36,7 +36,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,18 +62,19 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.data.local.ReaderPrefs
 import com.avocado.companion.engine.BlockKind
 import com.avocado.companion.engine.EpubReaderEngine
+import com.avocado.companion.engine.InlineLink
+import com.avocado.companion.engine.InlineSpan
 import com.avocado.companion.engine.ParsedBook
 import com.avocado.companion.engine.ReaderBlock
-import com.avocado.companion.ui.components.ProgressLine
 import com.avocado.companion.ui.theme.Folio
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -83,12 +83,15 @@ import kotlin.math.roundToInt
 internal data class PageSegment(
     val paraIdx: Int,
     val text: String,
+    val sliceOffsetInBlock: Int = 0,
     val kind: BlockKind = BlockKind.BODY,
     val isContinuation: Boolean = false,
     val applyIndent: Boolean = false,
     val imagePath: String = "",
     val imageRatio: Float = 0f,
-    val imageHeightDp: Int = 0
+    val imageHeightDp: Int = 0,
+    val spans: List<InlineSpan> = emptyList(),
+    val links: List<InlineLink> = emptyList()
 )
 
 internal data class MeasuredPage(
@@ -111,17 +114,6 @@ internal data class MeasuredPage(
         }
 }
 
-private fun formatSegmentForDisplay(seg: PageSegment): String = when {
-    seg.kind == BlockKind.LIST_ITEM && !seg.isContinuation -> "•  ${seg.text}"
-    seg.kind == BlockKind.BODY && !seg.isContinuation && seg.applyIndent -> "\u2003${seg.text}"
-    else -> seg.text
-}
-
-/**
- * Splits a chapter into exact screen-fitting pages using [TextMeasurer] with editorial
- * block hierarchy (headings, blockquotes, scene dividers, EPUB images, and paragraph indents)
- * in O(N) time so pages never clip or scroll vertically.
- */
 internal fun measureChapterPages(
     chapterIdx: Int,
     chapterTitle: String,
@@ -129,6 +121,7 @@ internal fun measureChapterPages(
     textMeasurer: TextMeasurer,
     bodyStyle: TextStyle,
     chapterHeadingStyle: TextStyle,
+    theme: ReaderTheme,
     innerWidthPx: Int,
     innerHeightPx: Int,
     paraGapPx: Int,
@@ -151,8 +144,6 @@ internal fun measureChapterPages(
         chapterHeadingStyle,
         constraints = Constraints(maxWidth = widthPx)
     )
-    // Header children inside Arrangement.spacedBy(paraGapPx):
-    // Title + paraGapPx + Divider/Spacer(headingExtraPx already accounts for exact header extras)
     val firstPageHeaderHeight = (titleResult.size.height + headingExtraPx).coerceAtMost(heightPx / 2)
 
     val subHeadingStyle = bodyStyle.copy(
@@ -164,6 +155,12 @@ internal fun measureChapterPages(
     val quoteStyle = bodyStyle.copy(
         fontStyle = FontStyle.Italic,
         fontSize = (bodyStyle.fontSize.value * 0.94f).sp,
+        textAlign = TextAlign.Start
+    )
+    val codeStyle = bodyStyle.copy(
+        fontFamily = FontFamily.Monospace,
+        fontSize = (bodyStyle.fontSize.value * 0.88f).sp,
+        lineHeight = (bodyStyle.lineHeight.value * 0.90f).sp,
         textAlign = TextAlign.Start
     )
     val breakStyle = bodyStyle.copy(textAlign = TextAlign.Center)
@@ -219,35 +216,58 @@ internal fun measureChapterPages(
         val segStyle = when (kind) {
             BlockKind.HEADING -> subHeadingStyle
             BlockKind.QUOTE -> quoteStyle
+            BlockKind.CODE_BLOCK -> codeStyle
             BlockKind.SCENE_BREAK -> breakStyle
             else -> bodyStyle
         }
-        val maxW = if (kind == BlockKind.QUOTE) (widthPx - quoteInsetPx).coerceAtLeast(100) else widthPx
+        val maxW = when (kind) {
+            BlockKind.QUOTE, BlockKind.CODE_BLOCK -> (widthPx - quoteInsetPx).coerceAtLeast(100)
+            else -> widthPx
+        }
         val c = Constraints(maxWidth = maxW)
 
         var startChar = 0
         while (startChar < text.length) {
             val isCont = startChar > 0
-            // Bound each layout measurement to <=2600 chars so long single paragraphs paginate in O(N) instead of O(N^2)
             val remaining = text.length - startChar
             val chunkLimit = if (remaining > 2600) {
                 val cut = text.lastIndexOf(' ', startChar + 2600)
                 if (cut > startChar + 200) cut - startChar else 2600
             } else remaining
             val rawRem = text.substring(startChar, startChar + chunkLimit)
-            val tmpSeg = PageSegment(pIdx, rawRem, kind, isContinuation = isCont, applyIndent = indentAllowed)
-            val displayRem = formatSegmentForDisplay(tmpSeg)
+            val displayAnnotated = buildStyledSegmentText(
+                rawText = rawRem,
+                kind = kind,
+                isContinuation = isCont,
+                applyIndent = indentAllowed,
+                spans = blk.spans,
+                links = blk.links,
+                sliceOffsetInBlock = startChar,
+                baseFontSizeSp = bodyStyle.fontSize.value,
+                theme = theme,
+                highlightInk = null,
+                onLinkTap = null
+            )
             val gap = when {
                 curSegs.isEmpty() -> 0
-                kind == BlockKind.SCENE_BREAK || kind == BlockKind.HEADING || kind == BlockKind.QUOTE -> paraGapPx + breakExtraPx
+                kind == BlockKind.SCENE_BREAK || kind == BlockKind.HEADING || kind == BlockKind.QUOTE || kind == BlockKind.CODE_BLOCK -> paraGapPx + breakExtraPx
                 else -> paraGapPx
             }
             val avail = heightPx - usedHeight - gap
-            val sceneExtraH = if (kind == BlockKind.SCENE_BREAK) breakExtraPx else 0
+            val sceneExtraH = if (kind == BlockKind.SCENE_BREAK || kind == BlockKind.CODE_BLOCK) breakExtraPx else 0
 
-            val layout = textMeasurer.measure(AnnotatedString(displayRem), segStyle, constraints = c)
+            val layout = textMeasurer.measure(displayAnnotated, segStyle, constraints = c)
             if (layout.size.height + sceneExtraH <= avail && startChar + chunkLimit >= text.length) {
-                curSegs += tmpSeg
+                curSegs += PageSegment(
+                    paraIdx = pIdx,
+                    text = rawRem,
+                    sliceOffsetInBlock = startChar,
+                    kind = kind,
+                    isContinuation = isCont,
+                    applyIndent = indentAllowed,
+                    spans = blk.spans,
+                    links = blk.links
+                )
                 usedHeight += gap + layout.size.height + sceneExtraH
                 accChars += rawRem.length
                 startChar = text.length
@@ -267,12 +287,21 @@ internal fun measureChapterPages(
                     }
                     fitLine = 0
                 }
-                val prefixAdded = displayRem.length - rawRem.length
+                val prefixAdded = displayAnnotated.length - rawRem.length
                 val endOffsetInDisplay = layout.getLineEnd(fitLine, visibleEnd = true).coerceAtLeast(prefixAdded + 1)
                 val endOffset = (endOffsetInDisplay - prefixAdded).coerceIn(1, rawRem.length)
                 val slice = rawRem.substring(0, endOffset).trimEnd()
                 if (slice.isNotEmpty()) {
-                    curSegs += PageSegment(pIdx, slice, kind, isContinuation = isCont, applyIndent = indentAllowed)
+                    curSegs += PageSegment(
+                        paraIdx = pIdx,
+                        text = slice,
+                        sliceOffsetInBlock = startChar,
+                        kind = kind,
+                        isContinuation = isCont,
+                        applyIndent = indentAllowed,
+                        spans = blk.spans,
+                        links = blk.links
+                    )
                     accChars += endOffset
                 }
                 startChar += endOffset
@@ -304,6 +333,10 @@ internal fun measureChapterPages(
     }
 }
 
+/**
+ * Pure HorizontalPager reading canvas placed BETWEEN [ReaderRunningHeader] and
+ * [ReaderStationaryFooter] so header/footer never slide when swiping pages.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlayBooksHorizontalPager(
@@ -314,6 +347,8 @@ internal fun PlayBooksHorizontalPager(
     theme: ReaderTheme,
     horizPadDp: Dp,
     chapterClippings: List<ClippingEntity>,
+    highlightInks: Map<String, String>,
+    speakingTarget: Pair<Int, Int>?,
     jumpSerial: Int,
     pendingTargetPageInChapter: Int? = null,
     pendingTargetPara: Int?,
@@ -322,14 +357,18 @@ internal fun PlayBooksHorizontalPager(
     onCurrentPageChanged: (MeasuredPage) -> Unit,
     onChapterSwiped: (newChapterIdx: Int, pageInChapter: Int, chapterFrac: Float) -> Unit,
     onToggleChrome: () -> Unit,
-    onLongPressParagraph: (chapterIdx: Int, paraIdx: Int, paraText: String) -> Unit
+    onLongPressParagraph: (chapterIdx: Int, paraIdx: Int, paraText: String) -> Unit,
+    onTapImage: (imagePath: String, altText: String) -> Unit,
+    onTapLink: (href: String) -> Unit
 ) {
     val textMeasurer = rememberTextMeasurer(cacheSize = 64)
     val density = LocalDensity.current
-    val fontFamily = if (rp.useSerif) FontFamily.Serif else FontFamily.SansSerif
+    val fontFamily = remember(rp.fontId, rp.useSerif) {
+        ReaderFontChoice.fromId(rp.fontId, rp.useSerif).family
+    }
     val textAlign = if (rp.justified) TextAlign.Justify else TextAlign.Start
 
-    val bodyStyle = remember(rp.fontSizeSp, rp.lineHeightMult, rp.useSerif, rp.justified) {
+    val bodyStyle = remember(rp.fontSizeSp, rp.lineHeightMult, fontFamily, textAlign) {
         TextStyle(
             fontSize = rp.fontSizeSp.sp,
             lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
@@ -342,24 +381,17 @@ internal fun PlayBooksHorizontalPager(
         fontWeight = FontWeight.SemiBold
     )
 
-    val hlNormalized = remember(chapterClippings) {
-        chapterClippings.map { it.chapterIdx to it.text.trim() }.filter { it.second.isNotBlank() }
-    }
-
-    // Use IgnoringVisibility insets so showing/hiding overlay bars causes ZERO text reflow or jump.
-    val statusTopDp = WindowInsets.statusBarsIgnoringVisibility.asPaddingValues().calculateTopPadding()
-    val navBottomDp = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
     val safeHorizPad = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal).asPaddingValues()
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(theme.bg)) {
-        val topPadDp = 18.dp
-        val footerReserveDp = 46.dp
-        val safeStartDp = safeHorizPad.calculateLeftPadding(androidx.compose.ui.unit.LayoutDirection.Ltr)
-        val safeEndDp = safeHorizPad.calculateRightPadding(androidx.compose.ui.unit.LayoutDirection.Ltr)
+        val topPadDp = 8.dp
+        val bottomPadDp = 8.dp
+        val safeStartDp = safeHorizPad.calculateLeftPadding(LayoutDirection.Ltr)
+        val safeEndDp = safeHorizPad.calculateRightPadding(LayoutDirection.Ltr)
         val availW = (maxWidth - safeStartDp - safeEndDp).coerceAtLeast(200.dp)
         val columnMaxW = minOf(availW, 620.dp)
         val innerWidthPx = with(density) { (columnMaxW - horizPadDp * 2).toPx().roundToInt() }
-        val innerHeightPx = with(density) { (maxHeight - statusTopDp - navBottomDp - topPadDp - footerReserveDp).toPx().roundToInt() }
+        val innerHeightPx = with(density) { (maxHeight - topPadDp - bottomPadDp).toPx().roundToInt() }
         val paraGapPx = with(density) { 8.dp.toPx().roundToInt() }
         val headingExtraPx = with(density) { 38.dp.toPx().roundToInt() }
         val quoteInsetPx = with(density) { 20.dp.toPx().roundToInt() }
@@ -368,7 +400,7 @@ internal fun PlayBooksHorizontalPager(
         val prevBlocks = chapterBlocksMap[chapterIdx - 1]
         val curBlocks = chapterBlocksMap[chapterIdx]
         val nextBlocks = chapterBlocksMap[chapterIdx + 1]
-        val pageCache = remember(pb, innerWidthPx, innerHeightPx, bodyStyle, headingStyle) {
+        val pageCache = remember(pb, innerWidthPx, innerHeightPx, bodyStyle, headingStyle, theme) {
             HashMap<Int, List<MeasuredPage>>()
         }
 
@@ -382,6 +414,7 @@ internal fun PlayBooksHorizontalPager(
                     textMeasurer = textMeasurer,
                     bodyStyle = bodyStyle,
                     chapterHeadingStyle = headingStyle,
+                    theme = theme,
                     innerWidthPx = innerWidthPx,
                     innerHeightPx = innerHeightPx,
                     paraGapPx = paraGapPx,
@@ -533,17 +566,14 @@ internal fun PlayBooksHorizontalPager(
             val segBounds = paraBoundsByPage.getOrPut(pageIndex) { mutableMapOf() }
 
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(theme.bg)
-                    .padding(top = statusTopDp, bottom = navBottomDp),
+                modifier = Modifier.fillMaxSize().background(theme.bg),
                 contentAlignment = Alignment.TopCenter
             ) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 620.dp)
                         .fillMaxSize()
-                        .padding(start = horizPadDp, end = horizPadDp, top = topPadDp, bottom = footerReserveDp),
+                        .padding(start = horizPadDp, end = horizPadDp, top = topPadDp, bottom = bottomPadDp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (pg.pageInChapter == 0) {
@@ -557,138 +587,138 @@ internal fun PlayBooksHorizontalPager(
                         Spacer(Modifier.height(6.dp))
                     }
                     pg.segments.forEachIndexed { segIdx, seg ->
-                        val displayTxt = formatSegmentForDisplay(seg)
-                        val isHl = seg.kind != BlockKind.IMAGE && hlNormalized.any { (ch, ht) ->
-                            ch == pg.chapterIdx && (seg.text.contains(ht) || (seg.text.length >= 24 && ht.length >= 24 && ht.contains(seg.text.take(40))))
-                        }
-
-                        val topExtra = if (segIdx > 0 && (seg.kind == BlockKind.HEADING || seg.kind == BlockKind.SCENE_BREAK || seg.kind == BlockKind.QUOTE || seg.kind == BlockKind.IMAGE)) 4.dp else 0.dp
+                        val topExtra = if (segIdx > 0 && (seg.kind == BlockKind.HEADING || seg.kind == BlockKind.SCENE_BREAK || seg.kind == BlockKind.QUOTE || seg.kind == BlockKind.CODE_BLOCK || seg.kind == BlockKind.IMAGE)) 4.dp else 0.dp
                         if (topExtra > 0.dp) Spacer(Modifier.height(topExtra))
 
-                        val segModifier = Modifier
-                            .fillMaxWidth()
-                            .onGloballyPositioned { coords ->
-                                val b = coords.boundsInRoot()
-                                segBounds[seg.paraIdx] = b.top to b.bottom
+                        if (seg.kind == BlockKind.IMAGE) {
+                            val srcFile = pb.sourceFile
+                            val imgBmp by produceState<ImageBitmap?>(null, srcFile, seg.imagePath, innerWidthPx) {
+                                value = if (srcFile != null && seg.imagePath.isNotBlank()) {
+                                    EpubReaderEngine.loadChapterImage(srcFile, seg.imagePath, innerWidthPx)?.asImageBitmap()
+                                } else null
                             }
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isHl) Folio.Leaf.copy(alpha = 0.16f) else Color.Transparent)
-                            .padding(horizontal = if (isHl) 6.dp else 0.dp, vertical = if (isHl) 2.dp else 0.dp)
-
-                        when (seg.kind) {
-                            BlockKind.IMAGE -> {
-                                val srcFile = pb.sourceFile
-                                val imgBmp by produceState<ImageBitmap?>(null, srcFile, seg.imagePath, innerWidthPx) {
-                                    value = if (srcFile != null && seg.imagePath.isNotBlank()) {
-                                        EpubReaderEngine.loadChapterImage(srcFile, seg.imagePath, innerWidthPx)?.asImageBitmap()
-                                    } else null
-                                }
-                                val targetH = seg.imageHeightDp.coerceAtLeast(96).dp
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(targetH)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(theme.muted.copy(alpha = 0.08f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    val bmp = imgBmp
-                                    if (bmp != null) {
-                                        Image(
-                                            bitmap = bmp,
-                                            contentDescription = seg.text.ifBlank { "Illustration" },
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else if (seg.text.isNotBlank()) {
-                                        Text(
-                                            text = seg.text,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = theme.muted,
-                                            textAlign = TextAlign.Center,
-                                            modifier = Modifier.padding(12.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            BlockKind.SCENE_BREAK -> Text(
-                                text = displayTxt,
-                                style = bodyStyle.copy(textAlign = TextAlign.Center, letterSpacing = 4.sp),
-                                color = theme.muted,
-                                modifier = segModifier
-                            )
-                            BlockKind.HEADING -> Text(
-                                text = displayTxt,
-                                style = bodyStyle.copy(
-                                    fontSize = (rp.fontSizeSp * 1.15f).sp,
-                                    lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 1.12f).sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    textAlign = TextAlign.Start
-                                ),
-                                color = theme.fg,
-                                modifier = segModifier
-                            )
-                            BlockKind.QUOTE -> Row(
-                                modifier = segModifier.height(IntrinsicSize.Min).padding(start = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            val targetH = seg.imageHeightDp.coerceAtLeast(96).dp
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(targetH)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(theme.muted.copy(alpha = 0.08f))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        enabled = seg.imagePath.isNotBlank()
+                                    ) { onTapImage(seg.imagePath, seg.text) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(Modifier.width(2.5.dp).fillMaxHeight().background(theme.muted.copy(alpha = 0.45f)))
-                                Text(
-                                    text = displayTxt,
-                                    style = bodyStyle.copy(
-                                        fontStyle = FontStyle.Italic,
-                                        fontSize = (rp.fontSizeSp * 0.94f).sp,
-                                        textAlign = TextAlign.Start
-                                    ),
-                                    color = theme.fg.copy(alpha = 0.92f),
-                                    modifier = Modifier.weight(1f)
+                                val bmp = imgBmp
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = seg.text.ifBlank { "Illustration" },
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else if (seg.text.isNotBlank()) {
+                                    Text(
+                                        text = seg.text,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = theme.muted,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            val hlInk = remember(chapterClippings, highlightInks, pg.chapterIdx, seg.text) {
+                                resolveHighlightInkForPassage(pg.chapterIdx, seg.text, chapterClippings, highlightInks)
+                            }
+                            val isSpoken = speakingTarget?.let { it.first == pg.chapterIdx && it.second == seg.paraIdx } ?: false
+                            val styledText = remember(seg, rp.fontSizeSp, theme, hlInk) {
+                                buildStyledSegmentText(
+                                    rawText = seg.text,
+                                    kind = seg.kind,
+                                    isContinuation = seg.isContinuation,
+                                    applyIndent = seg.applyIndent,
+                                    spans = seg.spans,
+                                    links = seg.links,
+                                    sliceOffsetInBlock = seg.sliceOffsetInBlock,
+                                    baseFontSizeSp = rp.fontSizeSp,
+                                    theme = theme,
+                                    highlightInk = hlInk,
+                                    onLinkTap = onTapLink
                                 )
                             }
-                            else -> Text(
-                                text = displayTxt,
-                                style = bodyStyle,
-                                color = theme.fg,
-                                modifier = segModifier
-                            )
+
+                            val segModifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    val b = coords.boundsInRoot()
+                                    segBounds[seg.paraIdx] = b.top to b.bottom
+                                }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isSpoken) Folio.Leaf.copy(alpha = if (theme.isDark) 0.24f else 0.14f) else Color.Transparent)
+                                .padding(horizontal = if (isSpoken) 6.dp else 0.dp, vertical = if (isSpoken) 2.dp else 0.dp)
+
+                            when (seg.kind) {
+                                BlockKind.SCENE_BREAK -> Text(
+                                    text = styledText,
+                                    style = bodyStyle.copy(textAlign = TextAlign.Center, letterSpacing = 4.sp),
+                                    color = theme.muted,
+                                    modifier = segModifier
+                                )
+                                BlockKind.CODE_BLOCK -> Box(
+                                    modifier = segModifier
+                                        .background(theme.muted.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                                        .padding(10.dp)
+                                ) {
+                                    Text(
+                                        text = styledText,
+                                        style = bodyStyle.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = (rp.fontSizeSp * 0.88f).sp,
+                                            lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 0.90f).sp,
+                                            textAlign = TextAlign.Start
+                                        ),
+                                        color = theme.fg
+                                    )
+                                }
+                                BlockKind.HEADING -> Text(
+                                    text = styledText,
+                                    style = bodyStyle.copy(
+                                        fontSize = (rp.fontSizeSp * 1.15f).sp,
+                                        lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 1.12f).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Start
+                                    ),
+                                    color = theme.fg,
+                                    modifier = segModifier
+                                )
+                                BlockKind.QUOTE -> Row(
+                                    modifier = segModifier.height(IntrinsicSize.Min).padding(start = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(Modifier.width(2.5.dp).fillMaxHeight().background(theme.muted.copy(alpha = 0.45f)))
+                                    Text(
+                                        text = styledText,
+                                        style = bodyStyle.copy(
+                                            fontStyle = FontStyle.Italic,
+                                            fontSize = (rp.fontSizeSp * 0.94f).sp,
+                                            textAlign = TextAlign.Start
+                                        ),
+                                        color = theme.fg.copy(alpha = 0.92f),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                else -> Text(
+                                    text = styledText,
+                                    style = bodyStyle,
+                                    color = theme.fg,
+                                    modifier = segModifier
+                                )
+                            }
                         }
                     }
-                }
-
-                // Minimal Google Play Books margin footer inside each page
-                val bookPct = remember(pg, pb.chapters) {
-                    EpubReaderEngine.computeProgressPctFromFrac(pb.chapters, pg.chapterIdx, pg.chapterFrac)
-                }
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .widthIn(max = 620.dp)
-                        .fillMaxWidth()
-                        .padding(horizontal = horizPadDp, vertical = 8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${pg.chapterTitle} · Pg ${pg.pageInChapter + 1} of ${pg.totalPagesInChapter}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = theme.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).padding(end = 12.dp)
-                        )
-                        Text(
-                            text = "$bookPct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = theme.muted
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    ProgressLine(
-                        progress = (bookPct / 100f).coerceIn(0f, 1f),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
             }
         }

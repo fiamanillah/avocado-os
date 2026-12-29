@@ -696,6 +696,7 @@ void AvocadoApp::render_storage_usb_settings() {
     lv_obj_add_event_cb(clr, [](lv_event_t* e) {
         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
         a->cover_cache_.clear_pins();
+        a->cover_cache_.clear_memory_cache();
         uint64_t freed = a->paths_.clear_thumbnail_cache();
         a->storage_stats_valid_ = false;
         a->storage_status_ = "Cleared thumbnail cache (" + fmt_bytes(freed) + " freed).";

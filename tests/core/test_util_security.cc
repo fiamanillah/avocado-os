@@ -76,6 +76,7 @@ static void test_url_and_path_helpers() {
                avocado::media_rel_key("/sdcard/books/B/01.epub"));
     TEST_CHECK(avocado::media_rel_key("/sdcard/books/SciFi/Dune.epub") ==
                avocado::media_rel_key("C:\\books\\SciFi\\Dune.epub"));
+    TEST_CHECK(avocado::media_rel_key("/sdcard/books/Classics/books/Dune.epub") == "Classics/books/Dune.epub");
     TEST_CHECK(avocado::media_rel_key("/sdcard/audiobooks/Ch1/01.mp3") !=
                avocado::media_rel_key("/sdcard/audiobooks/Ch2/01.mp3"));
 
@@ -97,10 +98,65 @@ static void test_sha256_vectors() {
                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
+static void test_http_redirect_and_bt_uart_helpers() {
+    TEST_CHECK(avocado::is_http_or_https_url("https://sync.koreader.rocks/users/auth"));
+    TEST_CHECK(avocado::is_http_or_https_url("http://192.168.1.10:8080/"));
+    TEST_CHECK(!avocado::is_http_or_https_url("file:///etc/passwd"));
+    TEST_CHECK(!avocado::is_http_or_https_url("ftp://example.com/a"));
+
+    const std::string orig = avocado::http_url_origin_host("https://Api.GoogleApis.com:443/drive/v3/files");
+    TEST_CHECK(orig == "api.googleapis.com");
+    TEST_CHECK(!avocado::should_strip_headers_on_redirect(orig, "https://api.googleapis.com/upload"));
+    TEST_CHECK(avocado::should_strip_headers_on_redirect(orig, "https://evil.example.org/steal"));
+    TEST_CHECK(avocado::is_sensitive_http_header("Authorization"));
+    TEST_CHECK(avocado::is_sensitive_http_header("x-auth-key"));
+    TEST_CHECK(avocado::is_sensitive_http_header("X-Auth-User"));
+    TEST_CHECK(avocado::is_sensitive_http_header("Cookie"));
+    TEST_CHECK(!avocado::is_sensitive_http_header("Accept"));
+
+    auto ev = avocado::parse_bt_uart_line("AT+BT:aa11bb22cc33, QCY MeloBuds");
+    TEST_CHECK(ev.kind == avocado::BtUartEventKind::DeviceFound);
+    TEST_CHECK(ev.addr == "AA11BB22CC33");
+    TEST_CHECK(ev.name == "QCY MeloBuds");
+
+    // Device names containing CONNECTED must still parse as DeviceFound rather than Connected
+    auto ev_tricky = avocado::parse_bt_uart_line("AT+BT:112233445566CONNECTED Speaker");
+    TEST_CHECK(ev_tricky.kind == avocado::BtUartEventKind::DeviceFound);
+
+    TEST_CHECK(avocado::parse_bt_uart_line("UNCONNECTED").kind == avocado::BtUartEventKind::None);
+    TEST_CHECK(avocado::parse_bt_uart_line("NOT CONNECTED").kind == avocado::BtUartEventKind::None);
+    TEST_CHECK(avocado::parse_bt_uart_line("A2DP DISCONNECTED").kind == avocado::BtUartEventKind::Disconnected);
+    TEST_CHECK(avocado::parse_bt_uart_line("CONNECT SUCCESS").kind == avocado::BtUartEventKind::Connected);
+    TEST_CHECK(avocado::parse_bt_uart_line("CONNECT FAIL").kind == avocado::BtUartEventKind::ConnectFailed);
+    TEST_CHECK(avocado::parse_bt_uart_line("SET MODE 2").kind == avocado::BtUartEventKind::Mode2Ready);
+
+    // HTTPS downgrade detection, constant-time hex compare, and nested JSON object walker
+    TEST_CHECK(avocado::should_block_https_downgrade("https://github.com/a.bin", "http://mirror.example/a.bin"));
+    TEST_CHECK(!avocado::should_block_https_downgrade("https://github.com/a.bin", "https://objects.githubusercontent.com/a.bin"));
+    TEST_CHECK(!avocado::should_block_https_downgrade("http://192.168.1.5/a", "http://192.168.1.5/b"));
+    const std::string h = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    const std::string h_low = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    TEST_CHECK(avocado::is_valid_sha256_hex(h));
+    TEST_CHECK(avocado::ct_equal_hex(h, h_low));
+    TEST_CHECK(!avocado::is_valid_sha256_hex("zzzz"));
+    TEST_CHECK(!avocado::ct_equal_hex(h_low, "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    const std::string nested = R"({"items":[{"id":"a","meta":{"x":1},"note":"brace } in str"},{"id":"b"}]})";
+    size_t arr = nested.find('[');
+    std::vector<std::string> ids;
+    avocado::json_for_each_object(nested, arr + 1, [&](std::string_view sv) {
+        std::string id;
+        avocado::json_extract_str(std::string(sv), "id", id);
+        ids.push_back(std::move(id));
+    });
+    TEST_CHECK(ids.size() == 2 && ids[0] == "a" && ids[1] == "b");
+}
+
 int main() {
     TEST_CASE("json_escape_and_roundtrip", test_json_escape_and_roundtrip);
     TEST_CASE("json_extract_edge_cases", test_json_extract_edge_cases);
     TEST_CASE("url_and_path_helpers", test_url_and_path_helpers);
     TEST_CASE("sha256_vectors", test_sha256_vectors);
+    TEST_CASE("http_redirect_and_bt_uart_helpers", test_http_redirect_and_bt_uart_helpers);
     return avocado::test::finish("test_util_security");
 }

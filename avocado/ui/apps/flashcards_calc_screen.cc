@@ -31,8 +31,13 @@ void AvocadoApp::flashcard_flip() {
     flashcard_revealed_ = !flashcard_revealed_;
     haptic(HapticEvent::Tap, HapticSource::Touch);
     if (screen_ == ScreenId::Flashcards) {
-        lv_obj_clean(root_);
-        render_flashcards_app();
+        if (flashcard_body_) {
+            lv_obj_clean(flashcard_body_);
+            render_flashcard_content(flashcard_body_);
+        } else {
+            lv_obj_clean(root_);
+            render_flashcards_app();
+        }
     }
 }
 
@@ -64,12 +69,8 @@ void AvocadoApp::flashcard_rate(uint8_t quality) {
 
 void AvocadoApp::render_flashcards_app() {
     vocab_store_.load();
-    const auto today = hal_.get_time();
-    const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
     const auto& entries = vocab_store_.entries();
     const size_t total = entries.size();
-    const size_t due_now = vocab_store_.due_count(today_ser);
-    const size_t mastered = vocab_store_.mastered_count();
 
     char meta[32];
     if (total == 0) std::snprintf(meta, sizeof(meta), "0 cards");
@@ -84,6 +85,24 @@ void AvocadoApp::render_flashcards_app() {
     lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 22, 0);
+    flashcard_body_ = body;
+    lv_obj_add_event_cb(body, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->flashcard_body_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+            a->flashcard_body_ = nullptr;
+        }
+    }, LV_EVENT_DELETE, this);
+    render_flashcard_content(body);
+}
+
+void AvocadoApp::render_flashcard_content(lv_obj_t* body) {
+    vocab_store_.load();
+    const auto today = hal_.get_time();
+    const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
+    const auto& entries = vocab_store_.entries();
+    const size_t total = entries.size();
+    const size_t due_now = vocab_store_.due_count(today_ser);
+    const size_t mastered = vocab_store_.mastered_count();
 
     // Case A: Empty vocabulary deck
     if (total == 0) {
@@ -389,38 +408,26 @@ void AvocadoApp::render_plugin_host() {
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 12, 0);
 
+    const bool job_busy = plugin_job_.active.load(std::memory_order_relaxed);
     lv_obj_t* fetch_b = lv_button_create(body);
     lv_obj_set_size(fetch_b, kContentW, 56);
     lv_obj_add_style(fetch_b, &st_btn_solid_, 0);
     lv_obj_set_style_pad_ver(fetch_b, 0, 0);
-    lv_obj_center(a_label(fetch_b, is_power_saver() ? "Switch to Full Mode for GitHub" : "Fetch Plugins from GitHub",
-                          f_sm(), ac_paper()));
-    lv_obj_add_event_cb(fetch_b, [](lv_event_t* e) {
-        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-        if (a->is_power_saver()) a->set_power_mode(CpuPowerMode::Normal);
-        a->show_loading_screen(icons::ICON_DOWNLOAD, "Fetching Plugins…", "Querying GitHub catalog", [a]() {
-            bool turned_on = false;
-            if (!a->ensure_wifi_connected_brief(turned_on)) {
-                a->plugin_status_ = "Wi-Fi not connected.";
-                a->show_screen(ScreenId::Calculator, -1, false);
-                return;
-            }
-            auto r = a->hal_.http_request("GET",
-                "https://raw.githubusercontent.com/fiamanillah/avocado-os/main/plugins/plugins.json",
-                {{"User-Agent: AvocadoOS"}}, "");
-            if (r.status_code >= 200 && r.status_code < 300) {
-                a->remote_plugins_ = PluginManager::parse_catalog_json(r.body);
-                a->plugins_page_ = 0;
-                a->plugin_status_ = "Found " + std::to_string(a->remote_plugins_.size()) + " plugin(s) on GitHub.";
-            } else {
-                a->plugin_status_ = "GitHub fetch failed (" + std::to_string(r.status_code) + ").";
-            }
-            a->show_screen(ScreenId::Calculator, -1, false);
-        });
-    }, LV_EVENT_CLICKED, this);
+    const char* fetch_lbl = job_busy ? "Working…"
+                                     : (is_power_saver() ? "Switch to Full Mode & Fetch" : "Fetch Plugins from GitHub");
+    lv_obj_center(a_label(fetch_b, fetch_lbl, f_sm(), ac_paper()));
+    if (!job_busy) {
+        lv_obj_add_event_cb(fetch_b, [](lv_event_t* e) {
+            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->start_plugin_catalog_fetch_async();
+        }, LV_EVENT_CLICKED, this);
+    } else {
+        lv_obj_clear_flag(fetch_b, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     if (!plugin_status_.empty()) {
-        a_label(body, plugin_status_.c_str(), f_xs(), ac_ink());
+        lv_obj_t* st = a_label(body, plugin_status_.c_str(), f_sm(), ac_ink());
+        lv_label_set_long_mode(st, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(st, kContentW);
     }
 
     const int total_rows = static_cast<int>(remote_plugins_.size() + installed_plugins_.size());
@@ -434,66 +441,77 @@ void AvocadoApp::render_plugin_host() {
         if (row_i < static_cast<int>(remote_plugins_.size())) {
             const size_t i = static_cast<size_t>(row_i);
             const auto& rp = remote_plugins_[i];
-            bool inst = false;
+            const PluginInfo* inst_match = nullptr;
             for (const auto& ip : installed_plugins_) {
-                if (ip.id == rp.id) { inst = true; break; }
+                if (ip.id == rp.id) { inst_match = &ip; break; }
             }
+            const bool inst = (inst_match != nullptr);
+            const bool has_update = inst && !rp.version.empty() && inst_match->version != rp.version;
+            const char* badge_txt = has_update ? "Update" : (inst ? "Installed" : "Install");
+
             lv_obj_t* row = lv_button_create(body);
-            lv_obj_set_size(row, kContentW, 74);
+            lv_obj_set_size(row, kContentW, 78);
             lv_obj_add_style(row, &st_row_, 0);
             lv_obj_set_style_border_color(row, ac_ink(), 0);
             lv_obj_set_style_pad_hor(row, 16, 0);
             lv_obj_set_style_pad_ver(row, 0, 0);
-            lv_obj_align(a_label(row, (rp.name + " v" + rp.version).c_str(), f_sm(), ac_ink()), LV_ALIGN_TOP_LEFT, 0, 12);
-            lv_obj_align(a_label(row, rp.description.c_str(), f_xs(), ac_muted()), LV_ALIGN_BOTTOM_LEFT, 0, -12);
-            lv_obj_align(a_label(row, inst ? "Installed" : "Install", f_xs(), ac_ink()), LV_ALIGN_RIGHT_MID, 0, 0);
+            lv_obj_t* tl = a_label(row, (rp.name + " v" + rp.version).c_str(), f_sm(), ac_ink());
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+            lv_obj_set_width(tl, kContentW - 140);
+            lv_obj_align(tl, LV_ALIGN_TOP_LEFT, 0, 12);
+            lv_obj_t* dl = a_label(row, rp.description.c_str(), f_xs(), ac_muted());
+            lv_label_set_long_mode(dl, LV_LABEL_LONG_DOT);
+            lv_obj_set_width(dl, kContentW - 140);
+            lv_obj_align(dl, LV_ALIGN_BOTTOM_LEFT, 0, -12);
+            lv_obj_align(a_label(row, badge_txt, f_sm(), ac_ink()), LV_ALIGN_RIGHT_MID, 0, 0);
             lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
-            lv_obj_add_event_cb(row, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
-                if (idx >= a->remote_plugins_.size()) return;
-                const auto p = a->remote_plugins_[idx];
-                a->show_loading_screen(icons::ICON_DOWNLOAD, "Installing Plugin…", p.name, [a, p]() {
-                    bool turned_on = false;
-                    if (!a->ensure_wifi_connected_brief(turned_on)) {
-                        a->plugin_status_ = "Wi-Fi not connected.";
-                        a->show_screen(ScreenId::Calculator, -1, false);
-                        return;
+            if (!job_busy) {
+                lv_obj_add_event_cb(row, [](lv_event_t* e) {
+                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                    size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                    if (idx < a->remote_plugins_.size()) {
+                        a->start_plugin_install_async(a->remote_plugins_[idx]);
                     }
-                    std::string mj = "{\"id\":\"" + p.id + "\",\"name\":\"" + p.name + "\",\"version\":\"" +
-                                     p.version + "\",\"description\":\"" + p.description + "\",\"entry\":\"app.elf\"}";
-                    if (!p.manifest_url.empty()) {
-                        auto mr = a->hal_.http_request("GET", p.manifest_url, {{"User-Agent: AvocadoOS"}}, "");
-                        if (mr.status_code >= 200 && mr.status_code < 300 && !mr.body.empty()) mj = mr.body;
-                    }
-                    const std::string tmp_elf = a->paths_.cache_dir() + "/plugin_dl.elf";
-                    std::string err;
-                    if (a->hal_.http_download_file(p.elf_url, {{"User-Agent: AvocadoOS"}}, tmp_elf, &err)) {
-                        std::ifstream ef(tmp_elf, std::ios::binary);
-                        std::ostringstream ss;
-                        ss << ef.rdbuf();
-                        if (PluginManager::install_files(a->paths_.apps_dir(), p.id, mj, ss.str(), &err)) {
-                            a->plugin_status_ = "Installed " + p.name + " to /apps/" + p.id;
-                        } else {
-                            a->plugin_status_ = err;
-                        }
-                    } else {
-                        a->plugin_status_ = "Download failed: " + err;
-                    }
-                    a->show_screen(ScreenId::Calculator, -1, false);
-                });
-            }, LV_EVENT_CLICKED, this);
+                }, LV_EVENT_CLICKED, this);
+            } else {
+                lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            }
         } else {
             const size_t i = static_cast<size_t>(row_i - static_cast<int>(remote_plugins_.size()));
             const auto& ip = installed_plugins_[i];
             lv_obj_t* row = lv_button_create(body);
-            lv_obj_set_size(row, kContentW, 64);
+            lv_obj_set_size(row, kContentW, 70);
             lv_obj_add_style(row, &st_row_, 0);
             lv_obj_set_style_border_color(row, ac_ink(), 0);
             lv_obj_set_style_pad_hor(row, 16, 0);
             lv_obj_set_style_pad_ver(row, 0, 0);
-            lv_obj_align(a_label(row, (ip.name + " (SD)").c_str(), f_sm(), ac_ink()), LV_ALIGN_LEFT_MID, 0, 0);
-            lv_obj_align(a_label(row, "Launch >", f_xs(), ac_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
+            lv_obj_align(a_label(row, (ip.name + " v" + ip.version + " (SD)").c_str(), f_sm(), ac_ink()),
+                         LV_ALIGN_LEFT_MID, 0, 0);
+
+            lv_obj_t* rm_b = lv_button_create(row);
+            lv_obj_set_size(rm_b, 92, 42);
+            lv_obj_align(rm_b, LV_ALIGN_RIGHT_MID, -90, 0);
+            lv_obj_add_style(rm_b, &st_row_, 0);
+            lv_obj_set_style_border_color(rm_b, ac_ink(), 0);
+            lv_obj_set_style_radius(rm_b, 10, 0);
+            lv_obj_set_style_pad_all(rm_b, 0, 0);
+            lv_obj_set_ext_click_area(rm_b, 6);
+            lv_obj_clear_flag(rm_b, LV_OBJ_FLAG_EVENT_BUBBLE);
+            lv_obj_center(a_label(rm_b, "Remove", f_xs(), ac_ink()));
+            lv_obj_set_user_data(rm_b, reinterpret_cast<void*>(i));
+            lv_obj_add_event_cb(rm_b, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                size_t idx = reinterpret_cast<size_t>(lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                if (idx < a->installed_plugins_.size()) {
+                    const auto rm_p = a->installed_plugins_[idx];
+                    if (PluginManager::remove_plugin(a->paths_.apps_dir(), rm_p.id)) {
+                        a->plugin_status_ = "Removed " + rm_p.name;
+                    }
+                    a->show_screen(ScreenId::Calculator, -1, false);
+                }
+            }, LV_EVENT_CLICKED, this);
+
+            lv_obj_align(a_label(row, "Launch >", f_sm(), ac_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
             lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
             lv_obj_add_event_cb(row, [](lv_event_t* e) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));

@@ -3,47 +3,31 @@ package com.avocado.companion.ui.screens
 import android.app.Activity
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.calculateEndPadding
-import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -51,41 +35,39 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.avocado.companion.MainActivity
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.data.local.ReaderBookmark
-import com.avocado.companion.engine.BlockKind
 import com.avocado.companion.engine.EpubReaderEngine
 import com.avocado.companion.engine.ParsedBook
 import com.avocado.companion.engine.ReaderBlock
+import com.avocado.companion.engine.ResolvedBookLink
 import com.avocado.companion.ui.MainViewModel
 import com.avocado.companion.ui.components.ButtonStyle
 import com.avocado.companion.ui.components.FolioButton
 import com.avocado.companion.ui.components.Space
+import com.avocado.companion.ui.screens.reader.HighlightInk
 import com.avocado.companion.ui.screens.reader.PlayBooksHorizontalPager
 import com.avocado.companion.ui.screens.reader.ReaderAppearanceSheet
-import com.avocado.companion.ui.screens.reader.ReaderHighlightDialog
-import com.avocado.companion.ui.screens.reader.ReaderMarksDialog
+import com.avocado.companion.ui.screens.reader.ReaderFootnoteSheet
+import com.avocado.companion.ui.screens.reader.ReaderImageViewerOverlay
+import com.avocado.companion.ui.screens.reader.ReaderNavigationSheet
 import com.avocado.companion.ui.screens.reader.ReaderOverlayChrome
-import com.avocado.companion.ui.screens.reader.ReaderSearchDialog
+import com.avocado.companion.ui.screens.reader.ReaderPassageSheet
+import com.avocado.companion.ui.screens.reader.ReaderRunningHeader
+import com.avocado.companion.ui.screens.reader.ReaderScrollView
+import com.avocado.companion.ui.screens.reader.ReaderSearchSheet
+import com.avocado.companion.ui.screens.reader.ReaderStationaryFooter
 import com.avocado.companion.ui.screens.reader.ReaderTheme
+import com.avocado.companion.ui.screens.reader.rememberReaderTtsController
 import com.avocado.companion.ui.theme.Folio
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -93,7 +75,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ReaderScreen(
     vm: MainViewModel,
@@ -115,13 +96,12 @@ fun ReaderScreen(
 
     var chromeVisible by remember { mutableStateOf(false) }
 
-    // Keep system bars stable (never toggle OS hide/show on center tap) so ReaderPager height
-    // stays 100% invariant and center taps cause zero text reflow or frame stutter.
+    // Keep system bars invariant so showing/hiding overlay chrome causes zero text reflow.
     DisposableEffect(theme) {
         val window = (view.context as? Activity)?.window
         val ctrl = window?.let { WindowCompat.getInsetsController(it, view) }
         if (ctrl != null) {
-            val lightIcons = theme != ReaderTheme.NIGHT
+            val lightIcons = !theme.isDark
             ctrl.isAppearanceLightStatusBars = lightIcons
             ctrl.isAppearanceLightNavigationBars = lightIcons
         }
@@ -163,8 +143,13 @@ fun ReaderScreen(
     var showMarks by remember { mutableStateOf(false) }
     var showAppearance by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
+    var searchPrefill by remember { mutableStateOf("") }
     var highlightTarget by remember { mutableStateOf<Triple<Int, Int, String>?>(null) }
+    var zoomImage by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var footnoteLink by remember { mutableStateOf<ResolvedBookLink?>(null) }
+
     var bookmarks by remember(book.relPath) { mutableStateOf(vm.getBookBookmarks(book.relPath)) }
+    var highlightInks by remember(book.relPath) { mutableStateOf(vm.getHighlightInks(book.relPath)) }
 
     var livePara by remember(book.relPath) { mutableIntStateOf(0) }
     var livePageInChapter by remember(book.relPath) { mutableIntStateOf(0) }
@@ -174,6 +159,7 @@ fun ReaderScreen(
     var lastDbPersistMs by remember(book.relPath) { mutableLongStateOf(0L) }
     var exitedOnBack by remember(book.relPath) { mutableStateOf(false) }
     val latestConnected by rememberUpdatedState(isConnected)
+    val latestBook by rememberUpdatedState(parsedBook)
 
     val listState = rememberLazyListState()
     val scrollParaState by remember {
@@ -239,6 +225,22 @@ fun ReaderScreen(
         }
     }
 
+    val tts = rememberReaderTtsController(
+        scope = scope,
+        onRequestBlocks = { ch ->
+            val pbNow = latestBook ?: return@rememberReaderTtsController emptyList()
+            val blocks = chapterBlocksMap[ch]
+                ?: EpubReaderEngine.loadChapterBlocks(pbNow, ch).also { chapterBlocksMap[ch] = it }
+            blocks.map { if (it.kind.name == "IMAGE") "" else it.text }
+        },
+        onParagraphSpoken = { ch, pIdx ->
+            if (ch != chapterIdx || abs(pIdx - livePara) > 1) {
+                jumpToPosition(ch, pIdx, recordUndo = false, pushLive = false)
+            }
+        },
+        onError = {}
+    )
+
     // Hardware volume keys turn pages when enabled in Paged mode
     val latestPaged by rememberUpdatedState(rp.pagedMode)
     DisposableEffect(rp.volumeKeysTurn, rp.pagedMode) {
@@ -259,12 +261,16 @@ fun ReaderScreen(
 
     BackHandler {
         when {
+            zoomImage != null -> zoomImage = null
+            footnoteLink != null -> footnoteLink = null
             showAppearance -> showAppearance = false
             showMarks -> showMarks = false
             showSearch -> showSearch = false
             highlightTarget != null -> highlightTarget = null
+            chromeVisible -> chromeVisible = false
             else -> {
                 exitedOnBack = true
+                tts.stop()
                 persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
                 onBack()
             }
@@ -366,6 +372,9 @@ fun ReaderScreen(
     val livePct = if (pb != null) {
         EpubReaderEngine.computeProgressPctFromFrac(pb.chapters, chapterIdx, liveChapterFrac)
     } else book.progressPct
+    val (chMinLeft, bookMinLeft) = remember(pb, chapterIdx, liveChapterFrac) {
+        if (pb != null) EpubReaderEngine.estimateMinutesLeft(pb.chapters, chapterIdx, liveChapterFrac) else 1 to 1
+    }
 
     val isBookmarkedHere = remember(bookmarks, chapterIdx, livePara) {
         bookmarks.any { it.chapterIdx == chapterIdx && abs(it.paraIdx - livePara) <= 1 }
@@ -377,13 +386,35 @@ fun ReaderScreen(
         else -> 22.dp
     }
 
+    fun toggleBookmarkAtCurrentSpot() {
+        val next = if (isBookmarkedHere) {
+            bookmarks.filterNot { it.chapterIdx == chapterIdx && abs(it.paraIdx - livePara) <= 1 }
+        } else {
+            val preview = currentBlocks?.getOrNull(livePara)?.text?.take(64).orEmpty()
+            bookmarks + ReaderBookmark(chapterIdx, livePara, preview, System.currentTimeMillis() / 1000L)
+        }
+        bookmarks = next
+        vm.saveBookBookmarks(book.relPath, next)
+    }
+
+    fun handleLinkTap(rawHref: String) {
+        val bookObj = pb ?: return
+        scope.launch {
+            val resolved = EpubReaderEngine.resolveBookLink(bookObj, chapterIdx, rawHref)
+            if (resolved != null) {
+                footnoteLink = resolved
+            }
+        }
+    }
+
     if (showMarks && pb != null) {
-        ReaderMarksDialog(
+        ReaderNavigationSheet(
             pb = pb,
             currentChapterIdx = chapterIdx,
             currentPct = livePct,
             bookmarks = bookmarks,
             clippings = bookClippings,
+            highlightInks = highlightInks,
             onSelectChapter = { ch -> jumpToPosition(ch, 0, targetFrac = 0f) },
             onJumpBookmark = { bm -> jumpToPosition(bm.chapterIdx, bm.paraIdx) },
             onDeleteBookmark = { bm ->
@@ -417,10 +448,14 @@ fun ReaderScreen(
     }
 
     if (showSearch && pb != null) {
-        ReaderSearchDialog(
+        ReaderSearchSheet(
             pb = pb,
+            initialQuery = searchPrefill,
             onJumpHit = { hit -> jumpToPosition(hit.chapterIdx, hit.paraIdx) },
-            onDismiss = { showSearch = false }
+            onDismiss = {
+                showSearch = false
+                searchPrefill = ""
+            }
         )
     }
 
@@ -430,23 +465,51 @@ fun ReaderScreen(
         val existingClip = bookClippings.firstOrNull { c ->
             c.chapterIdx == hlCh && (paraText.contains(c.text.trim()) || c.text.trim().contains(paraText.take(40)))
         }
-        ReaderHighlightDialog(
+        val curInk = HighlightInk.fromId(
+            existingClip?.let { highlightInks[it.text.trim().take(48)] }
+        )
+        ReaderPassageSheet(
+            bookTitle = pb?.title ?: book.title,
             chapterIdx = hlCh,
             paraIdx = paraIdx,
             paraText = paraText,
             existingClip = existingClip,
-            onSaveHighlight = { note ->
-                vm.addReaderHighlight(
-                    book = book,
-                    chapterIdx = hlCh,
-                    pageIdx = paraIdx,
-                    text = paraText.take(360),
-                    note = note
-                )
+            initialInk = curInk,
+            onSaveHighlight = { note, ink ->
+                val clipKeyText = existingClip?.text ?: paraText.take(360)
+                vm.setHighlightInk(book.relPath, clipKeyText, ink.name)
+                highlightInks = vm.getHighlightInks(book.relPath)
+                if (existingClip != null) {
+                    vm.updateReaderHighlightNote(existingClip, note)
+                } else {
+                    vm.addReaderHighlight(
+                        book = book,
+                        chapterIdx = hlCh,
+                        pageIdx = paraIdx,
+                        text = clipKeyText,
+                        note = note
+                    )
+                }
             },
             onDeleteHighlight = { clip -> vm.deleteClipping(clip) },
+            onReadFromHere = { tts.startAt(hlCh, paraIdx) },
+            onSearchPhrase = { phrase ->
+                searchPrefill = phrase
+                showSearch = true
+            },
             onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
             onDismiss = { highlightTarget = null }
+        )
+    }
+
+    val activeNote = footnoteLink
+    if (activeNote != null) {
+        ReaderFootnoteSheet(
+            link = activeNote,
+            onJumpTarget = {
+                jumpToPosition(activeNote.targetChapterIdx, activeNote.targetParaIdx)
+            },
+            onDismiss = { footnoteLink = null }
         )
     }
 
@@ -475,161 +538,100 @@ fun ReaderScreen(
                     Text("Opening book…", style = MaterialTheme.typography.bodySmall, color = theme.muted)
                 }
             }
-            rp.pagedMode -> {
-                PlayBooksHorizontalPager(
-                    pb = pb,
-                    chapterIdx = chapterIdx,
-                    chapterBlocksMap = chapterBlocksMap,
-                    rp = rp,
-                    theme = theme,
-                    horizPadDp = horizPadDp,
-                    chapterClippings = bookClippings,
-                    jumpSerial = jumpSerial,
-                    pendingTargetPageInChapter = pendingTargetPageInChapter,
-                    pendingTargetPara = pendingTargetPara,
-                    pendingTargetFrac = pendingTargetFrac,
-                    externalTurnCmd = externalTurnCmd,
-                    onCurrentPageChanged = { pg ->
-                        livePageInChapter = pg.pageInChapter
-                        liveTotalPages = pg.totalPagesInChapter
-                        if (pg.chapterIdx == chapterIdx) {
-                            persistProgressFrac(pg.chapterIdx, pg.firstParaIdx, pg.chapterFrac, pushLive = false)
-                        }
-                    },
-                    onChapterSwiped = { newCh, pgInCh, pgFrac ->
-                        chapterIdx = newCh
-                        pendingTargetPageInChapter = pgInCh
-                        pendingTargetPara = null
-                        pendingTargetFrac = pgFrac
-                        jumpSerial++
-                        val blks = chapterBlocksMap[newCh]
-                        if (blks != null) {
-                            val approxP = (pgFrac * (blks.size - 1).coerceAtLeast(0)).roundToInt()
-                            persistProgressFrac(newCh, approxP, pgFrac, pushLive = isConnected)
-                        }
-                    },
-                    onToggleChrome = { chromeVisible = !chromeVisible },
-                    onLongPressParagraph = { ch, pIdx, pTxt -> highlightTarget = Triple(ch, pIdx, pTxt) }
-                )
-            }
             else -> {
-                val fontFamily = if (rp.useSerif) FontFamily.Serif else FontFamily.SansSerif
-                val textAlign = if (rp.justified) TextAlign.Justify else TextAlign.Start
-                val chapterHlTexts = remember(bookClippings, chapterIdx) {
-                    bookClippings.filter { it.chapterIdx == chapterIdx }.map { it.text.trim() }.filter { it.isNotBlank() }
-                }
-                val safePad = WindowInsets.safeDrawing.asPaddingValues()
-                val layoutDir = LocalLayoutDirection.current
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = horizPadDp + safePad.calculateStartPadding(layoutDir),
-                        end = horizPadDp + safePad.calculateEndPadding(layoutDir),
-                        top = safePad.calculateTopPadding() + 22.dp,
-                        bottom = safePad.calculateBottomPadding() + 22.dp
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    item {
-                        Text(
-                            text = currentChapter.title,
-                            style = MaterialTheme.typography.headlineSmall.copy(fontFamily = fontFamily, fontWeight = FontWeight.SemiBold),
-                            color = theme.fg,
-                            modifier = Modifier.padding(bottom = Space.xs)
-                        )
-                        HorizontalDivider(color = theme.muted.copy(alpha = 0.2f))
-                    }
-                    itemsIndexed(currentBlocks) { pIdx, blk ->
-                        if (blk.kind == BlockKind.IMAGE) {
-                            val srcFile = pb.sourceFile
-                            val imgBmp by produceState<ImageBitmap?>(null, srcFile, blk.imagePath) {
-                                value = if (srcFile != null && blk.imagePath.isNotBlank()) {
-                                    EpubReaderEngine.loadChapterImage(srcFile, blk.imagePath)?.asImageBitmap()
-                                } else null
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 120.dp, max = 380.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(theme.muted.copy(alpha = 0.08f))
-                                    .combinedClickable(
-                                        onClick = { chromeVisible = !chromeVisible },
-                                        onLongClick = {}
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                val bmp = imgBmp
-                                if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp,
-                                        contentDescription = blk.text.ifBlank { "Illustration" },
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp)
-                                    )
-                                } else if (blk.text.isNotBlank()) {
-                                    Text(
-                                        text = blk.text,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = theme.muted,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.padding(12.dp)
-                                    )
-                                }
-                            }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Stationary header anchored OUTSIDE horizontal pager & vertical scroll view
+                    ReaderRunningHeader(
+                        theme = theme,
+                        bookTitle = pb.title.ifBlank { book.title },
+                        chapterTitle = currentChapter.title,
+                        showRunningHeader = rp.showRunningHeader,
+                        isBookmarked = isBookmarkedHere,
+                        horizPadDp = horizPadDp,
+                        onToggleBookmark = ::toggleBookmarkAtCurrentSpot,
+                        onToggleChrome = { chromeVisible = !chromeVisible }
+                    )
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        val speakingTarget = if (tts.isActive) tts.speakingChapterIdx to tts.speakingParaIdx else null
+                        if (rp.pagedMode) {
+                            PlayBooksHorizontalPager(
+                                pb = pb,
+                                chapterIdx = chapterIdx,
+                                chapterBlocksMap = chapterBlocksMap,
+                                rp = rp,
+                                theme = theme,
+                                horizPadDp = horizPadDp,
+                                chapterClippings = bookClippings,
+                                highlightInks = highlightInks,
+                                speakingTarget = speakingTarget,
+                                jumpSerial = jumpSerial,
+                                pendingTargetPageInChapter = pendingTargetPageInChapter,
+                                pendingTargetPara = pendingTargetPara,
+                                pendingTargetFrac = pendingTargetFrac,
+                                externalTurnCmd = externalTurnCmd,
+                                onCurrentPageChanged = { pg ->
+                                    livePageInChapter = pg.pageInChapter
+                                    liveTotalPages = pg.totalPagesInChapter
+                                    if (pg.chapterIdx == chapterIdx) {
+                                        persistProgressFrac(pg.chapterIdx, pg.firstParaIdx, pg.chapterFrac, pushLive = false)
+                                    }
+                                },
+                                onChapterSwiped = { newCh, pgInCh, pgFrac ->
+                                    chapterIdx = newCh
+                                    pendingTargetPageInChapter = pgInCh
+                                    pendingTargetPara = null
+                                    pendingTargetFrac = pgFrac
+                                    jumpSerial++
+                                    val blks = chapterBlocksMap[newCh]
+                                    if (blks != null) {
+                                        val approxP = (pgFrac * (blks.size - 1).coerceAtLeast(0)).roundToInt()
+                                        persistProgressFrac(newCh, approxP, pgFrac, pushLive = isConnected)
+                                    }
+                                },
+                                onToggleChrome = { chromeVisible = !chromeVisible },
+                                onLongPressParagraph = { ch, pIdx, pTxt -> highlightTarget = Triple(ch, pIdx, pTxt) },
+                                onTapImage = { path, alt -> zoomImage = path to alt },
+                                onTapLink = ::handleLinkTap
+                            )
                         } else {
-                            val para = blk.text
-                            val isHighlighted = chapterHlTexts.any { h ->
-                                para.contains(h) || (para.length >= 24 && h.length >= 24 && h.contains(para.take(40)))
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isHighlighted) Folio.Leaf.copy(alpha = 0.14f) else Color.Transparent)
-                                    .combinedClickable(
-                                        onClick = { chromeVisible = !chromeVisible },
-                                        onLongClick = { highlightTarget = Triple(chapterIdx, pIdx, para) }
-                                    )
-                                    .padding(horizontal = if (isHighlighted) 8.dp else 0.dp, vertical = if (isHighlighted) 6.dp else 0.dp)
-                            ) {
-                                Text(
-                                    text = if (blk.kind == BlockKind.LIST_ITEM) "•  $para" else para,
-                                    fontSize = (if (blk.kind == BlockKind.HEADING) rp.fontSizeSp * 1.15f else rp.fontSizeSp).sp,
-                                    lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
-                                    fontFamily = fontFamily,
-                                    fontWeight = if (blk.kind == BlockKind.HEADING) FontWeight.SemiBold else FontWeight.Normal,
-                                    fontStyle = if (blk.kind == BlockKind.QUOTE) FontStyle.Italic else FontStyle.Normal,
-                                    textAlign = if (blk.kind == BlockKind.SCENE_BREAK) TextAlign.Center else textAlign,
-                                    color = if (blk.kind == BlockKind.SCENE_BREAK) theme.muted else theme.fg,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
+                            ReaderScrollView(
+                                pb = pb,
+                                chapterIdx = chapterIdx,
+                                chapterTitle = currentChapter.title,
+                                blocks = currentBlocks,
+                                rp = rp,
+                                theme = theme,
+                                horizPadDp = horizPadDp,
+                                listState = listState,
+                                clippings = bookClippings,
+                                highlightInks = highlightInks,
+                                speakingParaIdx = if (tts.isActive && tts.speakingChapterIdx == chapterIdx) tts.speakingParaIdx else null,
+                                onToggleChrome = { chromeVisible = !chromeVisible },
+                                onLongPressParagraph = { ch, pIdx, pTxt -> highlightTarget = Triple(ch, pIdx, pTxt) },
+                                onTapImage = { path, alt -> zoomImage = path to alt },
+                                onTapLink = ::handleLinkTap,
+                                onJumpChapter = { targetCh -> jumpToPosition(targetCh, 0, targetFrac = 0f) }
+                            )
                         }
                     }
-                    item {
-                        Spacer(Modifier.height(Space.lg))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            if (chapterIdx > 0) {
-                                FolioButton(
-                                    text = "Previous Chapter",
-                                    style = ButtonStyle.Secondary,
-                                    compact = true,
-                                    onClick = { jumpToPosition(chapterIdx - 1, 0, targetFrac = 0f) }
-                                )
-                            } else Spacer(Modifier.width(1.dp))
-                            if (chapterIdx < pb.chapters.lastIndex) {
-                                FolioButton(
-                                    text = "Next Chapter",
-                                    style = ButtonStyle.Primary,
-                                    compact = true,
-                                    onClick = { jumpToPosition(chapterIdx + 1, 0, targetFrac = 0f) }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(Space.xl))
-                    }
+
+                    // Stationary footer anchored OUTSIDE horizontal pager & vertical scroll view
+                    ReaderStationaryFooter(
+                        theme = theme,
+                        chapterTitle = currentChapter.title,
+                        chapterIdx = chapterIdx,
+                        chaptersCount = pb.chapters.size,
+                        pageInChapter = livePageInChapter,
+                        totalPagesInChapter = liveTotalPages,
+                        livePct = livePct,
+                        chMinutesLeft = chMinLeft,
+                        bookMinutesLeft = bookMinLeft,
+                        pagedMode = rp.pagedMode,
+                        showTimeLeft = rp.showTimeLeft,
+                        horizPadDp = horizPadDp,
+                        onToggleChrome = { chromeVisible = !chromeVisible }
+                    )
                 }
             }
         }
@@ -638,37 +640,40 @@ fun ReaderScreen(
             ReaderOverlayChrome(
                 visible = chromeVisible,
                 theme = theme,
+                chapters = pb.chapters,
                 chapterTitle = currentChapter?.title.orEmpty(),
-                bookTitle = book.title,
+                bookTitle = pb.title.ifBlank { book.title },
                 chapterIdx = chapterIdx,
-                chaptersCount = pb.chapters.size,
                 pageInChapter = livePageInChapter,
                 totalPagesInChapter = liveTotalPages,
                 livePct = livePct,
                 isBookmarkedHere = isBookmarkedHere,
                 isConnected = isConnected,
                 canUndoJump = undoSpot != null,
+                ttsActive = tts.isActive,
+                ttsSpeaking = tts.isSpeaking,
+                ttsSpeed = tts.speed,
                 onBack = {
                     exitedOnBack = true
+                    tts.stop()
                     persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
                     onBack()
                 },
-                onToggleBookmark = {
-                    val next = if (isBookmarkedHere) {
-                        bookmarks.filterNot { it.chapterIdx == chapterIdx && abs(it.paraIdx - livePara) <= 1 }
-                    } else {
-                        val preview = currentBlocks?.getOrNull(livePara)?.text?.take(64).orEmpty()
-                        bookmarks + ReaderBookmark(chapterIdx, livePara, preview, System.currentTimeMillis() / 1000L)
-                    }
-                    bookmarks = next
-                    vm.saveBookBookmarks(book.relPath, next)
+                onToggleBookmark = ::toggleBookmarkAtCurrentSpot,
+                onOpenSearch = {
+                    searchPrefill = ""
+                    showSearch = true
                 },
-                onOpenSearch = { showSearch = true },
                 onOpenMarks = { showMarks = true },
                 onOpenAppearance = { showAppearance = true },
-                onSyncNow = {
-                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = true)
+                onToggleReadAloud = {
+                    if (tts.isActive) tts.stop() else tts.startAt(chapterIdx, livePara)
                 },
+                onTtsPlayPause = { tts.togglePlayPause() },
+                onTtsPrev = { tts.skipPrev() },
+                onTtsNext = { tts.skipNext() },
+                onTtsCycleSpeed = { tts.cycleSpeed() },
+                onTtsStop = { tts.stop() },
                 onPrevChapter = {
                     if (chapterIdx > 0) jumpToPosition(chapterIdx - 1, 0, targetFrac = 0f)
                 },
@@ -686,6 +691,25 @@ fun ReaderScreen(
                         jumpToPosition(spot.first, spot.second, recordUndo = false)
                     }
                 }
+            )
+        }
+
+        val activeZoom = zoomImage
+        if (activeZoom != null && pb != null) {
+            ReaderImageViewerOverlay(
+                sourceFile = pb.sourceFile,
+                imagePath = activeZoom.first,
+                altText = activeZoom.second,
+                onDismiss = { zoomImage = null }
+            )
+        }
+
+        // Play Books Night Light warm amber screen overlay (non-blocking)
+        if (rp.warmTint > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFFFF8F00).copy(alpha = (rp.warmTint * 0.42f).coerceIn(0f, 0.25f)))
             )
         }
     }

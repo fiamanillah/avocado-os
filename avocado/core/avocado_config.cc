@@ -6,8 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -62,134 +60,132 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
     std::string dst = settings_dir + "/sys_config.json";
     std::string tmp = dst + ".tmp";
 #ifdef AVOCADO_TARGET_ESP32S31
-    (void)nvs_set_secret("wifi_pass", c.wifi_pass);
-    (void)nvs_set_secret("kosync_pass", c.kosync_pass);
-    (void)nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token);
-    (void)nvs_set_secret("paired_dev", serialize_paired_devices(c));
-    const std::string json_wifi_pass;
-    const std::string json_kosync_pass;
-    const std::string json_gdrive_rtok;
-    const std::string json_paired;
+    const std::string paired_ser = serialize_paired_devices(c);
+    const std::string json_wifi_pass = nvs_set_secret("wifi_pass", c.wifi_pass) ? "" : c.wifi_pass;
+    const std::string json_kosync_pass = nvs_set_secret("kosync_pass", c.kosync_pass) ? "" : c.kosync_pass;
+    const std::string json_gdrive_rtok =
+        nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token) ? "" : c.gdrive_refresh_token;
+    const std::string json_gdrive_akey = nvs_set_secret("gdrive_akey", c.gdrive_api_key) ? "" : c.gdrive_api_key;
+    const std::string json_paired = nvs_set_secret("paired_dev", paired_ser) ? "" : paired_ser;
 #else
     const std::string& json_wifi_pass = c.wifi_pass;
     const std::string& json_kosync_pass = c.kosync_pass;
     const std::string& json_gdrive_rtok = c.gdrive_refresh_token;
+    const std::string& json_gdrive_akey = c.gdrive_api_key;
     const std::string json_paired = serialize_paired_devices(c);
 #endif
-    std::ostringstream f;
-    f << "{\n"
-          << "  \"version\": 4,\n"
-          << "  \"fl_enabled\": " << (c.frontlight.enabled ? "true" : "false") << ",\n"
-          << "  \"fl_brightness\": " << static_cast<int>(c.frontlight.brightness) << ",\n"
-          << "  \"fl_warmth\": " << static_cast<int>(c.frontlight.warmth) << ",\n"
-          << "  \"refresh_mode\": " << static_cast<int>(c.refresh_mode) << ",\n"
-          << "  \"full_refresh_interval\": " << static_cast<int>(c.full_refresh_interval) << ",\n"
-          << "  \"aa_scope\": " << static_cast<int>(c.aa_scope) << ",\n"
-          << "  \"one_flash_nav\": " << (c.one_flash_nav ? "true" : "false") << ",\n"
-          << "  \"ui_wave_anim\": " << (c.ui_wave_anim ? "true" : "false") << ",\n"
-          << "  \"reader_wave_anim\": " << (c.reader_wave_anim ? "true" : "false") << ",\n"
-          << "  \"image_contrast\": " << static_cast<int>(c.image_contrast) << ",\n"
-          << "  \"vcom_auto\": " << (c.vcom_auto ? "true" : "false") << ",\n"
-          << "  \"vcom_mv\": " << static_cast<int>(c.vcom_mv) << ",\n"
-          << "  \"epd_rail_autocut\": " << (c.epd_rail_autocut ? "true" : "false") << ",\n"
-          << "  \"sleep_style\": " << static_cast<int>(c.sleep_style) << ",\n"
-          << "  \"lock_show_clock\": " << (c.lock_show_clock ? "true" : "false") << ",\n"
-          << "  \"lock_show_progress\": " << (c.lock_show_progress ? "true" : "false") << ",\n"
-          << "  \"lock_show_owner\": " << (c.lock_show_owner ? "true" : "false") << ",\n"
-          << "  \"lock_show_battery\": " << (c.lock_show_battery ? "true" : "false") << ",\n"
-          << "  \"owner_info\": \"" << json_escape(c.owner_info) << "\",\n"
-          << "  \"owner_name\": \"" << json_escape(c.owner_name) << "\",\n"
-          << "  \"owner_contact\": \"" << json_escape(c.owner_contact) << "\",\n"
-          << "  \"owner_message\": \"" << json_escape(c.owner_message) << "\",\n"
-          << "  \"wallpaper_grid_view\": " << (c.wallpaper_grid_view ? "true" : "false") << ",\n"
-          << "  \"ui_font\": \"" << json_escape(c.ui_font) << "\",\n"
-          << "  \"system_font_weight\": " << static_cast<int>(c.system_font_weight) << ",\n"
-          << "  \"system_font_contrast\": " << static_cast<int>(c.system_font_contrast) << ",\n"
-          << "  \"reading_font\": \"" << json_escape(c.reading_font) << "\",\n"
-          << "  \"reading_font_size\": " << static_cast<int>(c.reading_font_size) << ",\n"
-          << "  \"line_spacing_pct\": " << static_cast<int>(c.line_spacing_pct) << ",\n"
-          << "  \"letter_spacing_px\": " << static_cast<int>(c.letter_spacing_px) << ",\n"
-          << "  \"word_spacing\": " << static_cast<int>(c.word_spacing) << ",\n"
-          << "  \"margin_px\": " << static_cast<int>(c.margin_px) << ",\n"
-          << "  \"margin_y_px\": " << static_cast<int>(c.margin_y_px) << ",\n"
-          << "  \"weight_boost\": " << static_cast<int>(c.weight_boost) << ",\n"
-          << "  \"anti_aliasing\": " << (c.anti_aliasing ? "true" : "false") << ",\n"
-          << "  \"contrast\": " << static_cast<int>(c.contrast) << ",\n"
-          << "  \"text_align\": " << static_cast<int>(c.text_align) << ",\n"
-          << "  \"first_line_indent\": " << (c.first_line_indent ? "true" : "false") << ",\n"
-          << "  \"paragraph_spacing\": " << (c.paragraph_spacing ? "true" : "false") << ",\n"
-          << "  \"para_spacing_px\": " << static_cast<int>(c.para_spacing_px) << ",\n"
-          << "  \"dark_mode\": " << (c.dark_mode ? "true" : "false") << ",\n"
-          << "  \"ruled_lines\": " << static_cast<int>(c.ruled_lines) << ",\n"
-          << "  \"page_frame\": " << static_cast<int>(c.page_frame) << ",\n"
-          << "  \"landscape_mode\": " << (c.landscape_mode ? "true" : "false") << ",\n"
-          << "  \"touch_zone_mode\": " << static_cast<int>(c.touch_zone_mode) << ",\n"
-          << "  \"next_on_left\": " << (c.next_on_left ? "true" : "false") << ",\n"
-          << "  \"volume_keys_turn\": " << (c.volume_keys_turn ? "true" : "false") << ",\n"
-          << "  \"hold_keep_turning\": " << (c.hold_keep_turning ? "true" : "false") << ",\n"
-          << "  \"auto_turn_sec\": " << static_cast<int>(c.auto_turn_sec) << ",\n"
-          << "  \"page_peek_enabled\": " << (c.page_peek_enabled ? "true" : "false") << ",\n"
-          << "  \"page_peek_target\": " << static_cast<int>(c.page_peek_target) << ",\n"
-          << "  \"auto_move_finished\": " << (c.auto_move_finished ? "true" : "false") << ",\n"
-          << "  \"orientation_auto\": " << (c.orientation_auto ? "true" : "false") << ",\n"
-          << "  \"scheduled_sync_enabled\": " << (c.scheduled_sync_enabled ? "true" : "false") << ",\n"
-          << "  \"scheduled_sync_hour\": " << static_cast<int>(c.scheduled_sync_hour) << ",\n"
-          << "  \"scheduled_sync_min\": " << static_cast<int>(c.scheduled_sync_min) << ",\n"
-          << "  \"status_show_all\": " << (c.reader_status.show_all ? "true" : "false") << ",\n"
-          << "  \"status_top_z\": \"" << StatusBarConfig::serialize_zones(c.reader_status.top) << "\",\n"
-          << "  \"status_footer_z\": \"" << StatusBarConfig::serialize_zones(c.reader_status.footer) << "\",\n"
-          << "  \"status_progress_line\": " << (c.reader_status.progress_line ? "true" : "false") << ",\n"
-          << "  \"status_style\": " << static_cast<int>(c.reader_status.style) << ",\n"
-          << "  \"status_font_size\": " << static_cast<int>(c.reader_status.font_size) << ",\n"
-          << "  \"library_grid_view\": " << (c.library_grid_view ? "true" : "false") << ",\n"
-          << "  \"audio_grid_view\": " << (c.audio_grid_view ? "true" : "false") << ",\n"
-          << "  \"audio_volume\": " << static_cast<int>(c.audio_volume) << ",\n"
-          << "  \"swipe_gestures\": " << (c.swipe_gestures ? "true" : "false") << ",\n"
-          << "  \"haptics_enabled\": " << ((c.button_haptics_enabled || c.touch_haptics_enabled) ? "true" : "false") << ",\n"
-          << "  \"button_haptics_enabled\": " << (c.button_haptics_enabled ? "true" : "false") << ",\n"
-          << "  \"touch_haptics_enabled\": " << (c.touch_haptics_enabled ? "true" : "false") << ",\n"
-          << "  \"haptic_strength\": " << static_cast<int>(c.haptic_strength) << ",\n"
-          << "  \"shake_to_turn\": " << (c.shake_to_turn ? "true" : "false") << ",\n"
-          << "  \"wifi_ssid\": \"" << json_escape(c.wifi_ssid) << "\",\n"
-          << "  \"wifi_pass\": \"" << json_escape(json_wifi_pass) << "\",\n"
-          << "  \"wifi_auto_off_sleep\": " << (c.wifi_auto_off_sleep ? "true" : "false") << ",\n"
-          << "  \"bt_audio_paired_addr\": \"" << json_escape(c.bt_audio_paired_addr) << "\",\n"
-          << "  \"bt_audio_paired_name\": \"" << json_escape(c.bt_audio_paired_name) << "\",\n"
-          << "  \"ble_pager_paired_addr\": \"" << json_escape(c.ble_pager_paired_addr) << "\",\n"
-          << "  \"ble_pager_paired_name\": \"" << json_escape(c.ble_pager_paired_name) << "\",\n"
-          << "  \"ntp_auto_sync\": " << (c.ntp_auto_sync ? "true" : "false") << ",\n"
-          << "  \"timezone_offset_hours\": " << static_cast<int>(c.timezone_offset_hours) << ",\n"
-          << "  \"clock_24h\": " << (c.clock_24h ? "true" : "false") << ",\n"
-          << "  \"kosync_enabled\": " << (c.kosync_enabled ? "true" : "false") << ",\n"
-          << "  \"kosync_url\": \"" << json_escape(c.kosync_url) << "\",\n"
-          << "  \"kosync_user\": \"" << json_escape(c.kosync_user) << "\",\n"
-          << "  \"kosync_pass\": \"" << json_escape(json_kosync_pass) << "\",\n"
-          << "  \"kosync_match_filename\": " << (c.kosync_match_filename ? "true" : "false") << ",\n";
+    StrBuf f;
+    f.add("{\n  \"version\": 4,\n")
+     .fmt("  \"fl_enabled\": %s,\n", c.frontlight.enabled ? "true" : "false")
+     .fmt("  \"fl_brightness\": %d,\n", static_cast<int>(c.frontlight.brightness))
+     .fmt("  \"fl_warmth\": %d,\n", static_cast<int>(c.frontlight.warmth))
+     .fmt("  \"refresh_mode\": %d,\n", static_cast<int>(c.refresh_mode))
+     .fmt("  \"full_refresh_interval\": %d,\n", static_cast<int>(c.full_refresh_interval))
+     .fmt("  \"aa_scope\": %d,\n", static_cast<int>(c.aa_scope))
+     .fmt("  \"one_flash_nav\": %s,\n", c.one_flash_nav ? "true" : "false")
+     .fmt("  \"ui_wave_anim\": %s,\n", c.ui_wave_anim ? "true" : "false")
+     .fmt("  \"reader_wave_anim\": %s,\n", c.reader_wave_anim ? "true" : "false")
+     .fmt("  \"image_contrast\": %d,\n", static_cast<int>(c.image_contrast))
+     .fmt("  \"vcom_auto\": %s,\n", c.vcom_auto ? "true" : "false")
+     .fmt("  \"vcom_mv\": %d,\n", static_cast<int>(c.vcom_mv))
+     .fmt("  \"epd_rail_autocut\": %s,\n", c.epd_rail_autocut ? "true" : "false")
+     .fmt("  \"sleep_style\": %d,\n", static_cast<int>(c.sleep_style))
+     .fmt("  \"lock_show_clock\": %s,\n", c.lock_show_clock ? "true" : "false")
+     .fmt("  \"lock_show_progress\": %s,\n", c.lock_show_progress ? "true" : "false")
+     .fmt("  \"lock_show_owner\": %s,\n", c.lock_show_owner ? "true" : "false")
+     .fmt("  \"lock_show_battery\": %s,\n", c.lock_show_battery ? "true" : "false")
+     .add("  \"owner_info\": \"").add(json_escape(c.owner_info)).add("\",\n")
+     .add("  \"owner_name\": \"").add(json_escape(c.owner_name)).add("\",\n")
+     .add("  \"owner_contact\": \"").add(json_escape(c.owner_contact)).add("\",\n")
+     .add("  \"owner_message\": \"").add(json_escape(c.owner_message)).add("\",\n")
+     .fmt("  \"wallpaper_grid_view\": %s,\n", c.wallpaper_grid_view ? "true" : "false")
+     .add("  \"ui_font\": \"").add(json_escape(c.ui_font)).add("\",\n")
+     .fmt("  \"system_font_weight\": %d,\n", static_cast<int>(c.system_font_weight))
+     .fmt("  \"system_font_contrast\": %d,\n", static_cast<int>(c.system_font_contrast))
+     .add("  \"reading_font\": \"").add(json_escape(c.reading_font)).add("\",\n")
+     .fmt("  \"reading_font_size\": %d,\n", static_cast<int>(c.reading_font_size))
+     .fmt("  \"line_spacing_pct\": %d,\n", static_cast<int>(c.line_spacing_pct))
+     .fmt("  \"letter_spacing_px\": %d,\n", static_cast<int>(c.letter_spacing_px))
+     .fmt("  \"word_spacing\": %d,\n", static_cast<int>(c.word_spacing))
+     .fmt("  \"margin_px\": %d,\n", static_cast<int>(c.margin_px))
+     .fmt("  \"margin_y_px\": %d,\n", static_cast<int>(c.margin_y_px))
+     .fmt("  \"weight_boost\": %d,\n", static_cast<int>(c.weight_boost))
+     .fmt("  \"anti_aliasing\": %s,\n", c.anti_aliasing ? "true" : "false")
+     .fmt("  \"contrast\": %d,\n", static_cast<int>(c.contrast))
+     .fmt("  \"text_align\": %d,\n", static_cast<int>(c.text_align))
+     .fmt("  \"first_line_indent\": %s,\n", c.first_line_indent ? "true" : "false")
+     .fmt("  \"paragraph_spacing\": %s,\n", c.paragraph_spacing ? "true" : "false")
+     .fmt("  \"para_spacing_px\": %d,\n", static_cast<int>(c.para_spacing_px))
+     .fmt("  \"dark_mode\": %s,\n", c.dark_mode ? "true" : "false")
+     .fmt("  \"ruled_lines\": %d,\n", static_cast<int>(c.ruled_lines))
+     .fmt("  \"page_frame\": %d,\n", static_cast<int>(c.page_frame))
+     .fmt("  \"landscape_mode\": %s,\n", c.landscape_mode ? "true" : "false")
+     .fmt("  \"touch_zone_mode\": %d,\n", static_cast<int>(c.touch_zone_mode))
+     .fmt("  \"next_on_left\": %s,\n", c.next_on_left ? "true" : "false")
+     .fmt("  \"volume_keys_turn\": %s,\n", c.volume_keys_turn ? "true" : "false")
+     .fmt("  \"hold_keep_turning\": %s,\n", c.hold_keep_turning ? "true" : "false")
+     .fmt("  \"auto_turn_sec\": %d,\n", static_cast<int>(c.auto_turn_sec))
+     .fmt("  \"page_peek_enabled\": %s,\n", c.page_peek_enabled ? "true" : "false")
+     .fmt("  \"page_peek_target\": %d,\n", static_cast<int>(c.page_peek_target))
+     .fmt("  \"auto_move_finished\": %s,\n", c.auto_move_finished ? "true" : "false")
+     .fmt("  \"orientation_auto\": %s,\n", c.orientation_auto ? "true" : "false")
+     .fmt("  \"scheduled_sync_enabled\": %s,\n", c.scheduled_sync_enabled ? "true" : "false")
+     .fmt("  \"scheduled_sync_hour\": %d,\n", static_cast<int>(c.scheduled_sync_hour))
+     .fmt("  \"scheduled_sync_min\": %d,\n", static_cast<int>(c.scheduled_sync_min))
+     .fmt("  \"status_show_all\": %s,\n", c.reader_status.show_all ? "true" : "false")
+     .add("  \"status_top_z\": \"").add(StatusBarConfig::serialize_zones(c.reader_status.top)).add("\",\n")
+     .add("  \"status_footer_z\": \"").add(StatusBarConfig::serialize_zones(c.reader_status.footer)).add("\",\n")
+     .fmt("  \"status_progress_line\": %s,\n", c.reader_status.progress_line ? "true" : "false")
+     .fmt("  \"status_style\": %d,\n", static_cast<int>(c.reader_status.style))
+     .fmt("  \"status_font_size\": %d,\n", static_cast<int>(c.reader_status.font_size))
+     .fmt("  \"library_grid_view\": %s,\n", c.library_grid_view ? "true" : "false")
+     .fmt("  \"audio_grid_view\": %s,\n", c.audio_grid_view ? "true" : "false")
+     .fmt("  \"audio_volume\": %d,\n", static_cast<int>(c.audio_volume))
+     .fmt("  \"swipe_gestures\": %s,\n", c.swipe_gestures ? "true" : "false")
+     .fmt("  \"haptics_enabled\": %s,\n", (c.button_haptics_enabled || c.touch_haptics_enabled) ? "true" : "false")
+     .fmt("  \"button_haptics_enabled\": %s,\n", c.button_haptics_enabled ? "true" : "false")
+     .fmt("  \"touch_haptics_enabled\": %s,\n", c.touch_haptics_enabled ? "true" : "false")
+     .fmt("  \"haptic_strength\": %d,\n", static_cast<int>(c.haptic_strength))
+     .fmt("  \"shake_to_turn\": %s,\n", c.shake_to_turn ? "true" : "false")
+     .add("  \"wifi_ssid\": \"").add(json_escape(c.wifi_ssid)).add("\",\n")
+     .add("  \"wifi_pass\": \"").add(json_escape(json_wifi_pass)).add("\",\n")
+     .fmt("  \"wifi_auto_off_sleep\": %s,\n", c.wifi_auto_off_sleep ? "true" : "false")
+     .add("  \"bt_audio_paired_addr\": \"").add(json_escape(c.bt_audio_paired_addr)).add("\",\n")
+     .add("  \"bt_audio_paired_name\": \"").add(json_escape(c.bt_audio_paired_name)).add("\",\n")
+     .add("  \"ble_pager_paired_addr\": \"").add(json_escape(c.ble_pager_paired_addr)).add("\",\n")
+     .add("  \"ble_pager_paired_name\": \"").add(json_escape(c.ble_pager_paired_name)).add("\",\n")
+     .fmt("  \"ntp_auto_sync\": %s,\n", c.ntp_auto_sync ? "true" : "false")
+     .fmt("  \"timezone_offset_hours\": %d,\n", static_cast<int>(c.timezone_offset_hours))
+     .fmt("  \"clock_24h\": %s,\n", c.clock_24h ? "true" : "false")
+     .fmt("  \"kosync_enabled\": %s,\n", c.kosync_enabled ? "true" : "false")
+     .add("  \"kosync_url\": \"").add(json_escape(c.kosync_url)).add("\",\n")
+     .add("  \"kosync_user\": \"").add(json_escape(c.kosync_user)).add("\",\n")
+     .add("  \"kosync_pass\": \"").add(json_escape(json_kosync_pass)).add("\",\n")
+     .fmt("  \"kosync_match_filename\": %s,\n", c.kosync_match_filename ? "true" : "false");
         std::string gdf_ser;
         for (size_t i = 0; i < c.gdrive_folders.size(); ++i) {
             if (i > 0) gdf_ser.push_back(';');
             gdf_ser += c.gdrive_folders[i].name + "|" + c.gdrive_folders[i].id;
         }
-        f << "  \"gdrive_folder_id\": \"" << json_escape(c.gdrive_folder_id) << "\",\n"
-          << "  \"gdrive_folders\": \"" << json_escape(gdf_ser) << "\",\n"
-          << "  \"gdrive_api_key\": \"" << json_escape(c.gdrive_api_key) << "\",\n"
-          << "  \"gdrive_client_id\": \"" << json_escape(c.gdrive_client_id) << "\",\n"
-          << "  \"gdrive_refresh_token\": \"" << json_escape(json_gdrive_rtok) << "\",\n"
-          << "  \"paired_devices\": \"" << json_escape(json_paired) << "\",\n"
-          << "  \"selected_wallpaper\": \"" << json_escape(c.selected_wallpaper) << "\",\n"
-          << "  \"standby_timeout_sec\": " << c.standby_timeout_sec << ",\n"
-          << "  \"poweroff_timeout_min\": " << c.poweroff_timeout_min << ",\n"
-          << "  \"face_down_sleep\": " << (c.face_down_sleep ? "true" : "false") << ",\n"
-          << "  \"fl_auto_off\": " << (c.fl_auto_off ? "true" : "false") << ",\n"
-          << "  \"fl_timeout_sec\": " << c.fl_timeout_sec << ",\n"
-          << "  \"fl_keep_on_reading\": " << (c.fl_keep_on_reading ? "true" : "false") << ",\n"
-          << "  \"cpu_mode\": " << static_cast<int>(c.cpu_mode) << ",\n"
-          << "  \"charge_limit_ma\": " << c.charge_limit_ma << ",\n"
-          << "  \"daily_goal_min\": " << c.daily_goal_min << ",\n"
-          << "  \"yearly_book_goal\": " << c.yearly_book_goal << ",\n"
-          << "  \"current_book_path\": \"" << json_escape(c.current_book_path) << "\"\n"
-          << "}\n";
-    const std::string payload = f.str();
+     f.add("  \"gdrive_folder_id\": \"").add(json_escape(c.gdrive_folder_id)).add("\",\n")
+      .add("  \"gdrive_folders\": \"").add(json_escape(gdf_ser)).add("\",\n")
+      .add("  \"gdrive_api_key\": \"").add(json_escape(json_gdrive_akey)).add("\",\n")
+      .add("  \"gdrive_client_id\": \"").add(json_escape(c.gdrive_client_id)).add("\",\n")
+      .add("  \"gdrive_refresh_token\": \"").add(json_escape(json_gdrive_rtok)).add("\",\n")
+      .add("  \"paired_devices\": \"").add(json_escape(json_paired)).add("\",\n")
+      .add("  \"selected_wallpaper\": \"").add(json_escape(c.selected_wallpaper)).add("\",\n")
+      .fmt("  \"standby_timeout_sec\": %u,\n", static_cast<unsigned>(c.standby_timeout_sec))
+      .fmt("  \"poweroff_timeout_min\": %u,\n", static_cast<unsigned>(c.poweroff_timeout_min))
+      .fmt("  \"face_down_sleep\": %s,\n", c.face_down_sleep ? "true" : "false")
+      .fmt("  \"fl_auto_off\": %s,\n", c.fl_auto_off ? "true" : "false")
+      .fmt("  \"fl_timeout_sec\": %u,\n", static_cast<unsigned>(c.fl_timeout_sec))
+      .fmt("  \"fl_keep_on_reading\": %s,\n", c.fl_keep_on_reading ? "true" : "false")
+      .fmt("  \"cpu_mode\": %d,\n", static_cast<int>(c.cpu_mode))
+      .fmt("  \"charge_limit_ma\": %u,\n", static_cast<unsigned>(c.charge_limit_ma))
+      .fmt("  \"daily_goal_min\": %u,\n", static_cast<unsigned>(c.daily_goal_min))
+      .fmt("  \"yearly_book_goal\": %u,\n", static_cast<unsigned>(c.yearly_book_goal))
+      .add("  \"current_book_path\": \"").add(json_escape(c.current_book_path)).add("\"\n}\n");
+    const std::string& payload = f.str();
     FILE* fp = std::fopen(tmp.c_str(), "wb");
     if (!fp) return false;
     const size_t wr = std::fwrite(payload.data(), 1, payload.size(), fp);
@@ -207,20 +203,18 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     const std::string dst = settings_dir + "/sys_config.json";
     const std::string tmp = dst + ".tmp";
     const std::string bak = dst + ".bak";
-    auto read_file_str = [](const std::string& p) -> std::string {
-        std::ifstream rf(p);
-        if (!rf.good()) return {};
-        std::ostringstream rss;
-        rss << rf.rdbuf();
-        return rss.str();
+    auto read_file_str_local = [](const std::string& p) -> std::string {
+        std::string out;
+        (void)read_file_str(p, out);
+        return out;
     };
-    std::string j = read_file_str(dst);
+    std::string j = read_file_str_local(dst);
     if (j.empty()) {
-        j = read_file_str(tmp);
+        j = read_file_str_local(tmp);
         if (!j.empty()) atomic_replace_file(tmp, dst);
     }
     if (j.empty()) {
-        j = read_file_str(bak);
+        j = read_file_str_local(bak);
         if (!j.empty()) atomic_replace_file(bak, dst);
     }
     if (j.empty()) return false;
@@ -368,19 +362,19 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     }
     bool migrated_secrets = false;
 #ifdef AVOCADO_TARGET_ESP32S31
-    if (!c.wifi_pass.empty()) { (void)nvs_set_secret("wifi_pass", c.wifi_pass); migrated_secrets = true; }
-    else { (void)nvs_get_secret("wifi_pass", c.wifi_pass); }
-    if (!c.kosync_pass.empty()) { (void)nvs_set_secret("kosync_pass", c.kosync_pass); migrated_secrets = true; }
-    else { (void)nvs_get_secret("kosync_pass", c.kosync_pass); }
-    if (!c.gdrive_refresh_token.empty()) {
-        (void)nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token);
-        migrated_secrets = true;
-    } else {
-        (void)nvs_get_secret("gdrive_rtok", c.gdrive_refresh_token);
-    }
+    auto migrate_secret = [&](const char* key, std::string& val) {
+        if (!val.empty()) {
+            if (nvs_set_secret(key, val)) migrated_secrets = true;
+        } else {
+            (void)nvs_get_secret(key, val);
+        }
+    };
+    migrate_secret("wifi_pass", c.wifi_pass);
+    migrate_secret("kosync_pass", c.kosync_pass);
+    migrate_secret("gdrive_rtok", c.gdrive_refresh_token);
+    migrate_secret("gdrive_akey", c.gdrive_api_key);
     if (!c.paired_devices.empty()) {
-        (void)nvs_set_secret("paired_dev", serialize_paired_devices(c));
-        migrated_secrets = true;
+        if (nvs_set_secret("paired_dev", serialize_paired_devices(c))) migrated_secrets = true;
     } else {
         std::string nvs_paired;
         if (nvs_get_secret("paired_dev", nvs_paired) && !nvs_paired.empty()) {

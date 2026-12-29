@@ -5,14 +5,87 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <string>
 #include <string_view>
 
 namespace avocado {
+
+class StrBuf {
+public:
+    StrBuf& add(std::string_view v) { s_.append(v.data(), v.size()); return *this; }
+    StrBuf& ch(char c) { s_.push_back(c); return *this; }
+    StrBuf& fmt(const char* f, ...) __attribute__((format(printf, 2, 3))) {
+        char buf[256];
+        va_list ap;
+        va_start(ap, f);
+        const int n = std::vsnprintf(buf, sizeof(buf), f, ap);
+        va_end(ap);
+        if (n <= 0) return *this;
+        if (static_cast<size_t>(n) < sizeof(buf)) {
+            s_.append(buf, static_cast<size_t>(n));
+        } else {
+            std::string tmp(static_cast<size_t>(n) + 1u, '\0');
+            va_start(ap, f);
+            std::vsnprintf(tmp.data(), tmp.size(), f, ap);
+            va_end(ap);
+            s_.append(tmp.data(), static_cast<size_t>(n));
+        }
+        return *this;
+    }
+    const std::string& str() const { return s_; }
+    std::string take() { return std::move(s_); }
+private:
+    std::string s_;
+};
+
+inline bool read_file_str(const std::string& path, std::string& out, size_t max_bytes = 64u * 1024u * 1024u) {
+    out.clear();
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    char io[4096];
+    for (;;) {
+        const size_t n = std::fread(io, 1, sizeof(io), fp);
+        if (n > 0) {
+            if (out.size() + n > max_bytes) {
+                std::fclose(fp);
+                out.clear();
+                return false;
+            }
+            out.append(io, n);
+        }
+        if (n < sizeof(io)) {
+            const bool ok = !std::ferror(fp);
+            std::fclose(fp);
+            return ok;
+        }
+    }
+}
+
+inline bool write_file_str(const std::string& path, std::string_view data, bool append = false) {
+    std::FILE* fp = std::fopen(path.c_str(), append ? "ab" : "wb");
+    if (!fp) return false;
+    const size_t wr = data.empty() ? 0u : std::fwrite(data.data(), 1, data.size(), fp);
+    const bool ok = (wr == data.size()) && (std::fflush(fp) == 0);
+    return (std::fclose(fp) == 0) && ok;
+}
+
+template <typename Fn>
+inline void for_each_line(std::string_view text, Fn&& fn) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string_view::npos)
+                               ? std::string(text.substr(pos))
+                               : std::string(text.substr(pos, nl - pos));
+        pos = (nl == std::string_view::npos) ? text.size() : (nl + 1u);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        fn(line);
+    }
+}
 
 inline uint64_t fnv1a_64(std::string_view s, uint64_t seed = 14695981039346656037ULL) {
     uint64_t h = seed;
@@ -270,17 +343,24 @@ inline std::string media_rel_key(std::string_view full_path) {
     for (char& c : p) {
         if (c == '\\') c = '/';
     }
-    static constexpr std::string_view kMarkers[] = {
-        "/metalio/e-ink/books/", "/books/", "/audiobooks/", "/music/", "/sdcard/"
+    static constexpr std::string_view kRootMarkers[] = {
+        "/metalio/e-ink/books/", "/books/", "/audiobooks/", "/music/"
     };
-    for (auto m : kMarkers) {
-        size_t pos = p.rfind(m);
+    for (auto m : kRootMarkers) {
+        size_t pos = p.find(m);
         if (pos != std::string::npos) {
             std::string rel = p.substr(pos + m.size());
             while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
             while (rel.size() > 1 && rel.back() == '/') rel.pop_back();
             if (!rel.empty()) return rel;
         }
+    }
+    size_t sd = p.rfind("/sdcard/");
+    if (sd != std::string::npos) {
+        std::string rel = p.substr(sd + 8);
+        while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+        while (rel.size() > 1 && rel.back() == '/') rel.pop_back();
+        if (!rel.empty()) return rel;
     }
     auto slash = p.rfind('/');
     return (slash == std::string::npos) ? p : p.substr(slash + 1);
@@ -386,15 +466,187 @@ inline std::string sha256_bytes(const void* data, size_t len) {
 }
 
 inline std::string sha256_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.good()) return "";
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return "";
     // Stream 4 KB chunks so large 3+ MB firmware OTAs verify without full-file heap buffering.
     Sha256Hasher h;
     char io[4096];
-    while (in.read(io, sizeof(io)) || in.gcount() > 0) {
-        h.update(reinterpret_cast<const uint8_t*>(io), static_cast<size_t>(in.gcount()));
+    for (;;) {
+        const size_t n = std::fread(io, 1, sizeof(io), fp);
+        if (n > 0) h.update(reinterpret_cast<const uint8_t*>(io), n);
+        if (n < sizeof(io)) break;
     }
+    std::fclose(fp);
     return h.hex_digest();
+}
+
+inline bool is_https_url(std::string_view url) {
+    if (url.size() < 9) return false;
+    const std::string_view p = url.substr(0, 8);
+    return (p[0] == 'h' || p[0] == 'H') && (p[1] == 't' || p[1] == 'T') &&
+           (p[2] == 't' || p[2] == 'T') && (p[3] == 'p' || p[3] == 'P') &&
+           (p[4] == 's' || p[4] == 'S') && p[5] == ':' && p[6] == '/' && p[7] == '/';
+}
+
+inline bool is_http_or_https_url(std::string_view url) {
+    return is_https_url(url) || url.rfind("http://", 0) == 0 || url.rfind("HTTP://", 0) == 0;
+}
+
+inline bool should_block_https_downgrade(std::string_view orig_url, std::string_view next_url) {
+    return is_https_url(orig_url) && !is_https_url(next_url);
+}
+
+inline bool is_valid_sha256_hex(std::string_view s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+inline bool ct_equal_hex(std::string_view a, std::string_view b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
+        unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b[i])));
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+// Iterate top-level JSON objects starting at `start_pos` (typically right after '['), respecting strings & nesting.
+template <typename Fn>
+inline void json_for_each_object(const std::string& json, size_t start_pos, Fn&& fn) {
+    size_t pos = start_pos;
+    while (pos < json.size()) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
+                                     json[pos] == '\n' || json[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] == ']') break;
+        if (json[pos] != '{') {
+            if (json[pos] == '"') {
+                std::string dummy;
+                size_t after = pos;
+                if (!json_read_string_at(json, pos, dummy, &after)) break;
+                pos = after;
+            } else {
+                ++pos;
+            }
+            continue;
+        }
+        const size_t ob = pos;
+        int depth = 0;
+        size_t cb = std::string::npos;
+        for (size_t i = ob; i < json.size(); ++i) {
+            if (json[i] == '"') {
+                std::string dummy;
+                size_t after = i;
+                if (!json_read_string_at(json, i, dummy, &after)) break;
+                i = after - 1;
+            } else if (json[i] == '{') {
+                ++depth;
+            } else if (json[i] == '}') {
+                --depth;
+                if (depth == 0) {
+                    cb = i;
+                    break;
+                }
+            }
+        }
+        if (cb == std::string::npos) break;
+        fn(std::string_view(json).substr(ob, cb - ob + 1));
+        pos = cb + 1;
+    }
+}
+
+inline std::string http_url_origin_host(std::string_view url) {
+    auto scheme = url.find("://");
+    size_t start = (scheme == std::string_view::npos) ? 0 : scheme + 3;
+    size_t end = url.find_first_of(":/?#", start);
+    std::string_view sv = (end == std::string_view::npos) ? url.substr(start) : url.substr(start, end - start);
+    return lower_ascii(sv);
+}
+
+inline bool should_strip_headers_on_redirect(std::string_view orig_host, std::string_view next_url) {
+    if (orig_host.empty()) return true;
+    return http_url_origin_host(next_url) != orig_host;
+}
+
+inline bool is_sensitive_http_header(std::string_view hdr_name) {
+    std::string low = lower_ascii(hdr_name);
+    return low == "authorization" || low == "x-auth-key" || low == "x-auth-user" || low == "cookie";
+}
+
+enum class BtUartEventKind : uint8_t {
+    None = 0,
+    DeviceFound,
+    ModeError,
+    Mode2Ready,
+    ModeNonTx,
+    InqStart,
+    InqComplete,
+    Disconnected,
+    ConnectFailed,
+    Connected,
+};
+
+struct BtUartEvent {
+    BtUartEventKind kind = BtUartEventKind::None;
+    std::string addr;
+    std::string name;
+};
+
+inline BtUartEvent parse_bt_uart_line(std::string_view line) {
+    BtUartEvent ev{};
+    const size_t bt_pos = line.find("AT+BT:");
+    if (bt_pos != std::string_view::npos && line.size() >= bt_pos + 18) {
+        std::string addr(line.substr(bt_pos + 6, 12));
+        bool valid_hex = true;
+        for (char& ch : addr) {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+                valid_hex = false;
+                break;
+            }
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+        if (valid_hex) {
+            std::string name(line.substr(bt_pos + 18));
+            while (!name.empty() && (name.front() == ' ' || name.front() == ',' || name.front() == ':')) {
+                name.erase(name.begin());
+            }
+            if (name.empty()) name = addr;
+            ev.kind = BtUartEventKind::DeviceFound;
+            ev.addr = std::move(addr);
+            ev.name = std::move(name);
+            return ev;
+        }
+    }
+    if (line.find("SET MODE ERR") != std::string_view::npos || line == "ERROR" || line == "FAIL") {
+        ev.kind = BtUartEventKind::ModeError;
+    } else if (line.find("SET MODE 2") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::Mode2Ready;
+    } else if (line.find("SET MODE 1") != std::string_view::npos || line.find("SET MODE 3") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::ModeNonTx;
+    } else if (line.find("INQUIRING START") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::InqStart;
+    } else if (line.find("INQ COMPLETE") != std::string_view::npos || line.find("INQ END") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::InqComplete;
+    } else if (line.find("DISCONNECT") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::Disconnected;
+    } else if (line.find("CONNECT TIMEOUT") != std::string_view::npos ||
+               line.find("CONNECT FAIL") != std::string_view::npos) {
+        ev.kind = BtUartEventKind::ConnectFailed;
+    } else if (line.find("CONNECT SUCCESS") != std::string_view::npos ||
+               line.find("A2DP CONNECT") != std::string_view::npos ||
+               (line.find("CONNECTED") != std::string_view::npos &&
+                line.find("UNCONNECTED") == std::string_view::npos &&
+                line.find("NOT CONNECTED") == std::string_view::npos)) {
+        ev.kind = BtUartEventKind::Connected;
+    }
+    return ev;
 }
 
 }  // namespace avocado

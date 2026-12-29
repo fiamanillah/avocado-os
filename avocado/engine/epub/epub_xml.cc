@@ -5,8 +5,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string_view>
 #include <unordered_map>
 
@@ -490,23 +488,27 @@ std::string find_opf_path_in_zip(const ZipReader& zip) {
 }
 
 std::string peek_txt_author_hint(const std::string& path) {
-    std::ifstream f(path);
-    if (!f.good()) return "";
-    std::string line;
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return "";
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+    std::fclose(fp);
+    std::string res;
     int lines_checked = 0;
-    while (lines_checked < 6 && std::getline(f, line)) {
+    for_each_line(std::string_view(buf, n), [&](const std::string& line) {
+        if (!res.empty() || lines_checked >= 6) return;
         ++lines_checked;
         std::string t = trim(line);
         std::string lt = to_lower(t);
         if (lt.rfind("author:", 0) == 0) {
             std::string a = normalize_space(t.substr(7));
-            if (!a.empty() && a.size() <= 80) return a;
+            if (!a.empty() && a.size() <= 80) res = a;
         } else if (lt.rfind("by ", 0) == 0 && t.size() <= 64) {
             std::string a = normalize_space(t.substr(3));
-            if (!a.empty()) return a;
+            if (!a.empty()) res = a;
         }
-    }
-    return "";
+    });
+    return res;
 }
 
 void fallback_title_from_filename(BookMeta& meta, const std::string& path) {

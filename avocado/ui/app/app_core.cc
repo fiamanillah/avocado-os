@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -31,6 +30,33 @@ AvocadoApp::AvocadoApp(Hal& hal)
       vocab_store_(paths_.settings_dir()),
       audio_player_(hal, paths_.settings_dir()),
       recorder_(hal) {}
+
+uint32_t AvocadoApp::app_now_ms() const {
+    const uint32_t hw_ms = hal_.monotonic_ms();
+    return (hw_ms != 0) ? hw_ms : lv_tick_get();
+}
+
+void AvocadoApp::wait_wifi_off_worker() {
+    if (wifi_off_worker_.joinable()) {
+        wifi_off_worker_.join();
+    }
+    wifi_off_busy_.store(false, std::memory_order_release);
+}
+
+void AvocadoApp::request_wifi_off_async() {
+    if (!hal_.wifi_enabled()) return;
+    if (wifi_off_busy_.exchange(true, std::memory_order_acq_rel)) return;
+    if (wifi_off_worker_.joinable()) {
+        wifi_off_worker_.join();
+    }
+    wifi_off_worker_ = std::thread([this]() {
+        if (hal_.wifi_enabled()) {
+            hal_.set_wifi_enabled(false);
+        }
+        wifi_off_done_.store(true, std::memory_order_release);
+        wifi_off_busy_.store(false, std::memory_order_release);
+    });
+}
 
 void AvocadoApp::log_event(const char* tag, const std::string& msg) {
     hal_.log(tag, msg);
@@ -61,7 +87,7 @@ void AvocadoApp::set_power_mode(CpuPowerMode mode) {
         }
         if (hal_.wifi_enabled()) {
             if (hal_.epd_busy()) pending_wifi_off_ = true;
-            else hal_.set_wifi_enabled(false);
+            else request_wifi_off_async();
         }
         if (hal_.ble_pager_enabled()) {
             hal_.set_ble_pager_enabled(false);
@@ -139,11 +165,12 @@ void AvocadoApp::sync_accel_power() {
 uint64_t AvocadoApp::rtc_epoch_sec() const {
     const auto t = hal_.get_time();
     const int64_t days = ReadingStatsStore::date_to_serial(t.year, t.month, t.day);
-    const int64_t sec = days * 86400ll +
-                        static_cast<int64_t>(t.hour) * 3600ll +
-                        static_cast<int64_t>(t.minute) * 60ll +
-                        static_cast<int64_t>(t.second);
-    return sec > 0 ? static_cast<uint64_t>(sec) : 0ull;
+    const int64_t local_sec = days * 86400ll +
+                              static_cast<int64_t>(t.hour) * 3600ll +
+                              static_cast<int64_t>(t.minute) * 60ll +
+                              static_cast<int64_t>(t.second);
+    const int64_t utc_sec = local_sec - static_cast<int64_t>(cfg_.timezone_offset_hours) * 3600ll;
+    return utc_sec > 0 ? static_cast<uint64_t>(utc_sec) : 0ull;
 }
 
 void AvocadoApp::sync_companion_cfg_snapshot() {
@@ -336,14 +363,13 @@ void AvocadoApp::init() {
     // Lazy-load offline StarDict dictionary on first lookup / Dictionary open for faster cold boot
     dict_attempted_ = false;
 
-    // Fast cold-boot index load; probe any new/modified EPUBs asynchronously after first frame
+    // Fast cold-boot index load; start async probe AFTER resolving hero metadata cleanly
     category_store_.load();
     progress_store_.preload_dir();
     refresh_library_cache(false);
-    start_library_probe_async(/*refresh_dir_scan=*/false, /*open_library_on_done=*/false);
     cached_audio_count_ = paths_.list_audiobooks().size();
 
-    // Ensure Home hero points to an existing book (works seamlessly across subfolders)
+    // Ensure Home hero points to an existing book BEFORE starting background probe thread
     std::error_code ec;
     if (cfg_.current_book_path.empty() || !fs::exists(cfg_.current_book_path, ec)) {
         if (!cached_library_books_.empty()) {
@@ -361,6 +387,12 @@ void AvocadoApp::init() {
         if (progress_store_.load(cfg_.current_book_path, bp)) {
             cfg_.current_book_progress = bp.progress_pct;
         }
+    }
+
+    start_cover_worker();
+    start_library_probe_async(/*refresh_dir_scan=*/false, /*open_library_on_done=*/false);
+    if (!library_probe_job_.active.load(std::memory_order_relaxed)) {
+        queue_uncached_media_precache();
     }
 
     root_ = lv_screen_active();
@@ -618,7 +650,10 @@ void AvocadoApp::tick(uint32_t now_ms) {
 
     if (pending_wifi_off_ && !hal_.epd_busy()) {
         pending_wifi_off_ = false;
-        hal_.set_wifi_enabled(false);
+        request_wifi_off_async();
+    }
+    if (wifi_off_done_.exchange(false, std::memory_order_acq_rel)) {
+        refresh_status_bar();
     }
     audio_player_.tick(now_ms);
     const bool now_playing = audio_player_.state().playing;
@@ -737,7 +772,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
     // Face-down auto-sleep (SC7A20H Z-axis sustained >= 1.2s after 2.5s post-wake grace; locks touch & bezel keys via Sleep)
-    const uint32_t guard_cur_ms = lv_tick_get();
+    const uint32_t guard_cur_ms = app_now_ms();
     const bool face_down_grace_ok =
         (sleep_toggle_guard_ms_ == 0 || guard_cur_ms < sleep_toggle_guard_ms_ ||
          (guard_cur_ms - sleep_toggle_guard_ms_) >= 2500u);
@@ -798,7 +833,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
     // External Bluetooth Audio (UART1) idle release after 180s when disconnected & not playing
-    const bool bt_connected = !hal_.bt_audio_connected_addr().empty() || !hal_.bt_audio_device().empty();
+    const bool bt_connected = hal_.bt_audio_is_connected();
     const bool bt_in_use = (now_playing || recorder_.state() != RecorderState::Idle ||
                             bt_connected || bt_job_.active.load(std::memory_order_relaxed) ||
                             (screen_ == ScreenId::SettingsDetail && settings_detail_ == 4));
@@ -813,18 +848,22 @@ void AvocadoApp::tick(uint32_t now_ms) {
     } else {
         bt_idle_since_ms_ = 0;
     }
-    // On-demand Wi-Fi auto-off after 90s idle outside Transfer / Sync / Wi-Fi Settings
-    const bool wifi_in_use = (web_drop_.is_running() || gdrive_job_.active.load(std::memory_order_relaxed) ||
+    // On-demand Wi-Fi auto-off after 90s idle outside Transfer / Sync / Wi-Fi Settings / active net jobs
+    const bool wifi_in_use = (web_drop_.is_running() ||
+                              wifi_scan_job_.active.load(std::memory_order_relaxed) ||
+                              wifi_connect_job_.active.load(std::memory_order_relaxed) ||
+                              ntp_job_.active.load(std::memory_order_relaxed) ||
+                              kosync_pull_job_.active.load(std::memory_order_relaxed) ||
+                              gdrive_job_.active.load(std::memory_order_relaxed) ||
                               screen_ == ScreenId::Transfer ||
                               screen_ == ScreenId::ReadingSync ||
                               (screen_ == ScreenId::SettingsDetail && settings_detail_ == 3));
     if (hal_.wifi_enabled() && !wifi_in_use) {
         if (wifi_idle_since_ms_ == 0) wifi_idle_since_ms_ = now_ms;
         else if (now_ms > wifi_idle_since_ms_ && now_ms - wifi_idle_since_ms_ >= 90000u) {
-            hal_.set_wifi_enabled(false);
+            request_wifi_off_async();
             wifi_idle_since_ms_ = 0;
-            refresh_status_bar();
-            log_event("power", "Wi-Fi idle 90s -> de-initialized on demand");
+            log_event("power", "Wi-Fi idle 90s -> de-initializing in background");
         }
     } else {
         wifi_idle_since_ms_ = 0;
@@ -862,6 +901,9 @@ void AvocadoApp::tick(uint32_t now_ms) {
     process_gdrive_list_tick();
     process_gdrive_download_tick(now_ms);
     process_async_radio_jobs_tick(now_ms);
+    if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty() && hal_.consume_plugin_exit_request()) {
+        open_plugin_store();
+    }
     process_kosync_pull_tick();
     process_kosync_push_tick();
     process_lazy_covers_tick();
@@ -1014,21 +1056,17 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         return sleep_sd_parked_ ? 200u : 5000u;
     }
     if (reader_has_pending_cache_work()) return 15u;
-    const bool http_cooldown_active =
-        web_drop_.is_running() && last_http_burst_ms_ > 0 && last_tick_ms_ >= last_http_burst_ms_ &&
-        (last_tick_ms_ - last_http_burst_ms_) < 5000u;
-    const bool precache_ready = !precache_jobs_.empty() && !http_cooldown_active &&
-                                !(last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
-                                  (last_tick_ms_ - last_activity_ms_) < 500u);
+    const bool cover_ready = cover_ready_flag_.load(std::memory_order_relaxed);
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::BookLoading || screen_ == ScreenId::Loading ||
         recorder_.state() != RecorderState::Idle ||
         reader_repaginate_pending_ || reader_refresh_only_pending_ ||
-        !pending_covers_.empty() || precache_ready || library_retry_render_ ||
+        cover_ready || library_retry_render_ ||
         transfer_start_pending_ ||
         (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
          (last_tick_ms_ - last_activity_ms_) < 350u)) {
         return 10u;
     }
+    if (!pending_covers_.empty()) return 45u;
     const bool any_net_job =
         transfer_start_job_.active.load(std::memory_order_relaxed) ||
         gdrive_job_.active.load(std::memory_order_relaxed) ||

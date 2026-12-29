@@ -2,6 +2,7 @@ package com.avocado.companion.data.sync
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.ClippingEntity
@@ -81,6 +82,72 @@ class UsbOtgDeviceTransport(
         }.getOrDefault(false)
     }
 
+    private data class SafChild(
+        val name: String,
+        val uri: Uri,
+        val isDir: Boolean,
+        val size: Long,
+        val lastModified: Long,
+        val doc: DocumentFile? = null
+    )
+
+    private fun listChildrenFast(dir: DocumentFile): List<SafChild> {
+        val treeUri = treeUriProvider()
+        if (treeUri != null) {
+            val queried = runCatching {
+                val dirId = DocumentsContract.getDocumentId(dir.uri)
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+                val proj = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                )
+                val out = mutableListOf<SafChild>()
+                context.contentResolver.query(childrenUri, proj, null, null, null)?.use { c ->
+                    val iId = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val iName = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val iMime = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val iSize = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val iMod = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    while (c.moveToNext()) {
+                        val cid = if (iId >= 0) c.getString(iId) else continue
+                        val nm = (if (iName >= 0) c.getString(iName) else null)?.takeIf { it.isNotBlank() } ?: continue
+                        val mime = if (iMime >= 0) c.getString(iMime) else ""
+                        val sz = if (iSize >= 0 && !c.isNull(iSize)) c.getLong(iSize) else 0L
+                        val mod = if (iMod >= 0 && !c.isNull(iMod)) c.getLong(iMod) else 0L
+                        val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cid)
+                        out += SafChild(
+                            name = nm,
+                            uri = childUri,
+                            isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR,
+                            size = sz,
+                            lastModified = mod
+                        )
+                    }
+                }
+                out
+            }.getOrNull()
+            if (queried != null) return queried
+        }
+        return dir.listFiles().mapNotNull { c ->
+            val nm = c.name ?: return@mapNotNull null
+            SafChild(
+                name = nm,
+                uri = c.uri,
+                isDir = c.isDirectory,
+                size = c.length(),
+                lastModified = c.lastModified(),
+                doc = c
+            )
+        }
+    }
+
+    private fun readText(uri: Uri): String? = runCatching {
+        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+    }.getOrNull()
+
     private fun posHashForRel(relPath: String, posMap: Map<String, ParsedPosRecord>? = null): String {
         val norm = relPath.replace('\\', '/').trimStart('/')
         val relHash = TsvSyncCodec.fnv1a64FilenameHex(norm)
@@ -91,27 +158,73 @@ class UsbOtgDeviceTransport(
 
     override suspend fun ping(): DeviceStatus? = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext null
-        val hasBooks = r.findFile("books") != null || r.findFile("metalio") != null
-        if (!hasBooks) return@withContext null
+        val topChildren = listChildrenFast(r)
+        val booksRoot = topChildren.firstOrNull { it.isDir && it.name == "books" }
+        val metalioRoot = topChildren.firstOrNull { it.isDir && it.name == "metalio" }
+        if (booksRoot == null && metalioRoot == null) return@withContext null
+
         var bookCount = 0
-        fun countBooks(dir: DocumentFile) {
-            for (c in dir.listFiles()) {
-                val nm = c.name ?: continue
-                if (nm.startsWith(".")) continue
-                if (c.isDirectory) {
-                    if (!nm.endsWith(".sdr", true)) countBooks(c)
-                } else if (nm.endsWith(".epub", true) || nm.endsWith(".txt", true)) {
+        val bookRows = ArrayList<String>()
+        fun walkMeta(dir: DocumentFile, prefix: String) {
+            for (c in listChildrenFast(dir)) {
+                if (c.name.startsWith(".")) continue
+                val rel = if (prefix.isEmpty()) c.name else "$prefix/${c.name}"
+                if (c.isDir) {
+                    if (!c.name.endsWith(".sdr", true)) {
+                        val subDoc = c.doc ?: DocumentFile.fromTreeUri(context, c.uri)
+                        if (subDoc != null) walkMeta(subDoc, rel)
+                    }
+                } else if (c.name.endsWith(".epub", true) || c.name.endsWith(".txt", true)) {
                     bookCount++
+                    bookRows += "$rel|${c.size}|${c.lastModified}"
                 }
             }
         }
-        r.findFile("books")?.let { countBooks(it) }
+        booksRoot?.let {
+            val bDoc = it.doc ?: DocumentFile.fromTreeUri(context, it.uri)
+            if (bDoc != null) walkMeta(bDoc, "")
+        }
+
+        val stateRows = ArrayList<String>()
+        val clipRows = ArrayList<String>()
+        var statsRaw = ""
+        val settingsDoc = findPath(r, "metalio/e-ink/settings")
+        if (settingsDoc != null) {
+            for (c in listChildrenFast(settingsDoc)) {
+                if (c.name == "categories.tsv") {
+                    stateRows += "cat|${c.size}|${c.lastModified}"
+                } else if (c.name == "reading_stats.tsv") {
+                    statsRaw = "usb:" + TsvSyncCodec.fnv1a64FilenameHex("${c.size}|${c.lastModified}")
+                } else if (c.isDir && c.name == "books") {
+                    val posDirDoc = c.doc ?: DocumentFile.fromTreeUri(context, c.uri)
+                    if (posDirDoc != null) {
+                        for (pf in listChildrenFast(posDirDoc)) {
+                            if (pf.name.endsWith(".pos")) {
+                                val row = "${pf.name}|${pf.size}|${pf.lastModified}"
+                                stateRows += row
+                                clipRows += row
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bookRows.sort()
+        stateRows.sort()
+        clipRows.sort()
+        val booksSig = "usb:" + TsvSyncCodec.fnv1a64FilenameHex(bookRows.joinToString("\n"))
+        val stateSig = "usb:" + TsvSyncCodec.fnv1a64FilenameHex(stateRows.joinToString("\n"))
+        val clipSig = "usb:" + TsvSyncCodec.fnv1a64FilenameHex(clipRows.joinToString("\n"))
         DeviceStatus(
             connected = true,
             transportLabel = "USB OTG · SD Mounted",
             mode = "USB Drive",
             battery = -1,
-            booksCount = bookCount
+            booksCount = bookCount,
+            booksSig = booksSig,
+            stateSig = stateSig,
+            clipSig = clipSig,
+            statsSig = statsRaw.ifBlank { "usb:0000000000000000" }
         )
     }
 
@@ -124,28 +237,28 @@ class UsbOtgDeviceTransport(
             .orEmpty()
 
         val posMap = mutableMapOf<String, ParsedPosRecord>()
-        settingsDir?.findFile("books")?.listFiles()?.forEach { f ->
-            if (f.name?.endsWith(".pos") == true) {
-                readText(f)?.let { txt ->
-                    val rec = TsvSyncCodec.parsePosFile(txt)
-                    val key = f.name!!.removeSuffix(".pos")
-                    posMap[key] = rec
+        settingsDir?.findFile("books")?.let { posDir ->
+            for (f in listChildrenFast(posDir)) {
+                if (!f.isDir && f.name.endsWith(".pos")) {
+                    readText(f.uri)?.let { txt ->
+                        posMap[f.name.removeSuffix(".pos")] = TsvSyncCodec.parsePosFile(txt)
+                    }
                 }
             }
         }
 
         val booksDir = r.findFile("books")
             ?: return@withContext Result.failure(java.io.IOException("USB OTG books directory unavailable"))
-        val allFiles = mutableListOf<Triple<DocumentFile, String, String>>()
+        val allFiles = mutableListOf<Triple<SafChild, String, String>>()
         fun collectWalk(dir: DocumentFile, prefix: String) {
-            for (child in dir.listFiles()) {
-                val nm = child.name ?: continue
-                if (nm.startsWith(".")) continue
-                val rel = if (prefix.isEmpty()) nm else "$prefix/$nm"
-                if (child.isDirectory) {
-                    collectWalk(child, rel)
-                } else if (nm.endsWith(".epub", true) || nm.endsWith(".txt", true)) {
-                    allFiles += Triple(child, nm, rel)
+            for (child in listChildrenFast(dir)) {
+                if (child.name.startsWith(".")) continue
+                val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+                if (child.isDir) {
+                    val subDoc = child.doc ?: DocumentFile.fromTreeUri(context, child.uri)
+                    if (subDoc != null) collectWalk(subDoc, rel)
+                } else if (child.name.endsWith(".epub", true) || child.name.endsWith(".txt", true)) {
+                    allFiles += Triple(child, child.name, rel)
                 }
             }
         }
@@ -174,10 +287,10 @@ class UsbOtgDeviceTransport(
                     pageIdx = pos?.pageIdx ?: 0,
                     readingSeconds = pos?.readingSeconds ?: 0L,
                     finished = pos?.finished ?: false,
-                    updatedTs = pos?.updatedTs ?: (child.lastModified() / 1000L),
+                    updatedTs = pos?.updatedTs ?: (child.lastModified / 1000L),
                     bookmarkCount = pos?.bookmarkCount ?: 0,
                     highlightCount = pos?.highlights?.size ?: 0,
-                    sizeBytes = child.length(),
+                    sizeBytes = child.size,
                     bookHash = relHash,
                     onDevice = true
                 )
@@ -192,10 +305,12 @@ class UsbOtgDeviceTransport(
         val r = rootDoc() ?: return@withContext emptyList()
         val booksPosDir = findPath(r, "metalio/e-ink/settings/books") ?: return@withContext emptyList()
         val out = mutableListOf<ClippingEntity>()
-        for (f in booksPosDir.listFiles()) {
-            if (f.name?.endsWith(".pos") != true) continue
-            val rec = readText(f)?.let { TsvSyncCodec.parsePosFile(it) } ?: continue
-            val rel = rec.bookPath.substringAfter("/books/", rec.bookPath.substringAfterLast('/'))
+        for (f in listChildrenFast(booksPosDir)) {
+            if (f.isDir || !f.name.endsWith(".pos")) continue
+            val rec = readText(f.uri)?.let { TsvSyncCodec.parsePosFile(it) } ?: continue
+            val rawPath = rec.bookPath.trim()
+            val rel = if (rawPath.isNotEmpty()) PosCodec.normalizeMediaRelKey(rawPath) else ""
+            if (rel.isBlank()) continue
             rec.highlights.forEachIndexed { idx, hl ->
                 out += ClippingEntity(
                     bookRelPath = rel,
@@ -446,10 +561,16 @@ class UsbOtgDeviceTransport(
         name: String,
         version: String,
         desc: String,
-        elfUrl: String
+        elfUrl: String,
+        expectedSha256: String
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
+        val cleanExpect = expectedSha256.trim().lowercase()
         val safeUrl = PosCodec.requireHttpsUnlessLan(elfUrl)
+        if (safeUrl.isBlank()) return@withContext false
+        if (!safeUrl.startsWith("https://", ignoreCase = true) && cleanExpect.length != 64) {
+            return@withContext false
+        }
         val elfBytes = runCatching {
             DeviceDiscovery.sharedInternetClient().newCall(Request.Builder().url(safeUrl).build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.bytes() else null
@@ -459,6 +580,10 @@ class UsbOtgDeviceTransport(
             elfBytes[2] != 'L'.code.toByte() || elfBytes[3] != 'F'.code.toByte()) {
             return@withContext false
         }
+        val sha = PosCodec.sha256Hex(elfBytes)
+        if (cleanExpect.isNotEmpty() && !sha.equals(cleanExpect, ignoreCase = true)) {
+            return@withContext false
+        }
         val appDir = ensureDir(r, "apps/$id") ?: return@withContext false
         val manifest = org.json.JSONObject()
             .put("id", id)
@@ -466,6 +591,7 @@ class UsbOtgDeviceTransport(
             .put("version", version)
             .put("description", desc)
             .put("entry", "app.elf")
+            .put("sha256", sha)
             .toString()
         val tmpElf = File.createTempFile("plugin_", ".elf", context.cacheDir)
         try {
@@ -510,6 +636,10 @@ class UsbOtgDeviceTransport(
         setKey("progress", pct.coerceIn(0, 100).toString())
         if (ch != null) setKey("chapter", ch.coerceAtLeast(0).toString())
         if (pg != null) setKey("page", pg.coerceAtLeast(0).toString())
+        if (ch == null && pg == null && chapterFrac == null) {
+            setKey("chapter", "0")
+            setKey("page", "0")
+        }
         if (chapterFrac != null) {
             setKey("cfrac", String.format(java.util.Locale.US, "%.4f", chapterFrac.coerceIn(0f, 1f)))
         } else {
@@ -563,23 +693,8 @@ class UsbOtgDeviceTransport(
         return total
     }
 
-    private fun resolveOpfCoverHref(opfXml: String): String {
-        val epub3 = Regex("""properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(opfXml)?.groupValues?.getOrNull(1)
-            ?: Regex("""href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']""", RegexOption.IGNORE_CASE)
-                .find(opfXml)?.groupValues?.getOrNull(1)
-        if (!epub3.isNullOrBlank()) return epub3.substringAfterLast('/')
-        val coverId = Regex("""<meta[^>]*name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(opfXml)?.groupValues?.getOrNull(1).orEmpty()
-        if (coverId.isNotBlank()) {
-            val hrefById = Regex("""<item[^>]*id=["']${Regex.escape(coverId)}["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(opfXml)?.groupValues?.getOrNull(1)
-                ?: Regex("""<item[^>]*href=["']([^"']+)["'][^>]*id=["']${Regex.escape(coverId)}["']""", RegexOption.IGNORE_CASE)
-                    .find(opfXml)?.groupValues?.getOrNull(1)
-            if (!hrefById.isNullOrBlank()) return hrefById.substringAfterLast('/')
-        }
-        return coverId
-    }
+    private fun resolveOpfCoverHref(opfXml: String): String =
+        com.avocado.companion.engine.EpubOpfHelper.resolveOpfCoverHref(opfXml).substringAfterLast('/')
 
     override suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
         withContext(Dispatchers.IO) {
@@ -593,7 +708,8 @@ class UsbOtgDeviceTransport(
                 var opfPath = ""
                 var opfXml = ""
                 var totalHtmlBytes = 0L
-                val images = mutableMapOf<String, ByteArray>()
+                var matchedCover: ByteArray? = null
+                var largestImg: ByteArray? = null
                 var coverHint = ""
                 context.contentResolver.openInputStream(doc.uri)?.use { inp ->
                     java.util.zip.ZipInputStream(inp).use { zis ->
@@ -614,7 +730,15 @@ class UsbOtgDeviceTransport(
                                     totalHtmlBytes += if (sz > 0) sz else countEntryBytes(zis)
                                 }
                                 nm.endsWith(".jpg") || nm.endsWith(".jpeg") || nm.endsWith(".png") -> {
-                                    if (e.size <= 1_500_000) images[e.name] = zis.readBytes()
+                                    if (e.size <= 1_500_000) {
+                                        val isCoverHint = (coverHint.isNotBlank() && nm.contains(coverHint.lowercase())) || nm.contains("cover")
+                                        if (isCoverHint && matchedCover == null) {
+                                            matchedCover = zis.readBytes()
+                                        } else if (matchedCover == null && (e.size < 0 || e.size > (largestImg?.size ?: 0))) {
+                                            val bytes = zis.readBytes()
+                                            if (bytes.size > (largestImg?.size ?: 0)) largestImg = bytes
+                                        }
+                                    }
                                 }
                             }
                             e = zis.nextEntry
@@ -638,10 +762,7 @@ class UsbOtgDeviceTransport(
                 estimatedPages = ((totalHtmlBytes + 1399L) / 1400L).toInt().coerceAtLeast(1),
                 description = opfMeta.description
             )
-            val cover = images.entries.firstOrNull { (k, _) ->
-                val kl = k.lowercase()
-                (coverHint.isNotBlank() && kl.contains(coverHint.lowercase())) || kl.contains("cover")
-            }?.value ?: images.values.maxByOrNull { it.size }
+            val cover = matchedCover ?: largestImg
             meta to cover
             }.getOrDefault(null to null)
         }

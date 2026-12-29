@@ -71,22 +71,74 @@ object EpubOpfHelper {
             .take(maxCount)
             .joinToString(", ")
 
+    const val OPTIMIZED_META_NAME = "avocado:optimized"
+
+    fun hasOptimizedMarker(opfXml: String): Boolean =
+        opfXml.contains(OPTIMIZED_META_NAME, ignoreCase = true)
+
+    fun inferCategory(explicitCategory: String, genresCsv: String, series: String): String {
+        val explicit = explicitCategory.trim()
+        if (explicit.isNotBlank() && !explicit.equals("Uncategorized", ignoreCase = true)) {
+            return explicit
+        }
+        val fromGenre = genresCsv.split(',', ';', '/')
+            .map { it.trim() }
+            .firstOrNull { it.length in 2..32 && !it.equals("general", ignoreCase = true) }
+        if (!fromGenre.isNullOrBlank()) return fromGenre
+        val fromSeries = series.trim().takeIf { it.length in 2..32 }
+        if (!fromSeries.isNullOrBlank()) return fromSeries
+        return "Uncategorized"
+    }
+
+    private fun isImageHref(href: String): Boolean {
+        val low = href.substringBefore('#').substringBefore('?').lowercase()
+        return low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp") || low.endsWith(".gif")
+    }
+
     fun resolveOpfCoverHref(opfXml: String): String {
         val epub3 = Regex("""properties=["'][^"']*cover-image[^"']*["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(opfXml)?.groupValues?.getOrNull(1)
             ?: Regex("""href=["']([^"']+)["'][^>]*properties=["'][^"']*cover-image[^"']*["']""", RegexOption.IGNORE_CASE)
                 .find(opfXml)?.groupValues?.getOrNull(1)
         if (!epub3.isNullOrBlank()) return epub3
-        val coverId = Regex("""<meta[^>]*name=["']cover["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .find(opfXml)?.groupValues?.getOrNull(1).orEmpty()
-        if (coverId.isNotBlank()) {
-            val hrefById = Regex("""<item[^>]*id=["']${Regex.escape(coverId)}["'][^>]*href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+        val coverId = Regex("""<meta\b[^>]*\bname=["']cover["'][^>]*\bcontent=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(opfXml)?.groupValues?.getOrNull(1)
+            ?: Regex("""<meta\b[^>]*\bcontent=["']([^"']+)["'][^>]*\bname=["']cover["']""", RegexOption.IGNORE_CASE)
                 .find(opfXml)?.groupValues?.getOrNull(1)
-                ?: Regex("""<item[^>]*href=["']([^"']+)["'][^>]*id=["']${Regex.escape(coverId)}["']""", RegexOption.IGNORE_CASE)
+            ?: ""
+        if (coverId.isNotBlank()) {
+            val hrefById = Regex("""<item\b[^>]*\bid=["']${Regex.escape(coverId)}["'][^>]*\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(opfXml)?.groupValues?.getOrNull(1)
+                ?: Regex("""<item\b[^>]*\bhref=["']([^"']+)["'][^>]*\bid=["']${Regex.escape(coverId)}["']""", RegexOption.IGNORE_CASE)
                     .find(opfXml)?.groupValues?.getOrNull(1)
             if (!hrefById.isNullOrBlank()) return hrefById
+            if (isImageHref(coverId)) return coverId
         }
-        return ""
+
+        // Fallback 1: OPF <guide><reference type="cover" href="..."/> (image or cover.html)
+        val guideHref = Regex("""<reference\b[^>]*\btype=["']cover(?:-image)?["'][^>]*\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(opfXml)?.groupValues?.getOrNull(1)
+            ?: Regex("""<reference\b[^>]*\bhref=["']([^"']+)["'][^>]*\btype=["']cover(?:-image)?["']""", RegexOption.IGNORE_CASE)
+                .find(opfXml)?.groupValues?.getOrNull(1)
+        if (!guideHref.isNullOrBlank()) return guideHref
+
+        // Fallback 2: manifest image item with id="cover" / "cover-image" / "coverimg"
+        val itemByCoverId = Regex("""<item\b[^>]*\bid=["']cover(?:[-_]?image|img)?["'][^>]*\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(opfXml)?.groupValues?.getOrNull(1)
+            ?: Regex("""<item\b[^>]*\bhref=["']([^"']+)["'][^>]*\bid=["']cover(?:[-_]?image|img)?["']""", RegexOption.IGNORE_CASE)
+                .find(opfXml)?.groupValues?.getOrNull(1)
+        if (!itemByCoverId.isNullOrBlank() && isImageHref(itemByCoverId)) return itemByCoverId
+
+        // Fallback 3: manifest image whose href ends cleanly with cover.(jpg|jpeg|png|webp)
+        val imgItemRe = Regex("""<item\b[^>]*\bhref=["']([^"']+\.(?:jpe?g|png|webp))["'][^>]*>""", RegexOption.IGNORE_CASE)
+        val imgMatch = imgItemRe.findAll(opfXml)
+            .map { it.groupValues[1] }
+            .firstOrNull { h ->
+                val base = h.substringAfterLast('/').lowercase()
+                base.startsWith("cover.") || (base.contains("cover") && !base.contains("thumb"))
+            }
+        return imgMatch.orEmpty()
     }
 
     fun parseOpfMetadata(opfXml: String, fallbackTitle: String): OpfMetadata {

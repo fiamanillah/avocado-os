@@ -13,15 +13,32 @@ import java.io.StringReader
 import java.net.URLDecoder
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-enum class BlockKind { HEADING, BODY, QUOTE, LIST_ITEM, SCENE_BREAK, IMAGE }
+enum class BlockKind { HEADING, BODY, QUOTE, LIST_ITEM, CODE_BLOCK, SCENE_BREAK, IMAGE }
+
+enum class SpanKind { BOLD, ITALIC, UNDERLINE, STRIKE, CODE, SUPERSCRIPT }
+
+data class InlineSpan(
+    val start: Int,
+    val end: Int,
+    val kind: SpanKind
+)
+
+data class InlineLink(
+    val start: Int,
+    val end: Int,
+    val href: String
+)
 
 data class ReaderBlock(
     val text: String,
     val kind: BlockKind = BlockKind.BODY,
     val imagePath: String = "",
-    val imageRatio: Float = 0f
+    val imageRatio: Float = 0f,
+    val spans: List<InlineSpan> = emptyList(),
+    val links: List<InlineLink> = emptyList()
 )
 
 data class ReaderChapter(
@@ -37,14 +54,25 @@ data class BookSearchHit(
     val chapterIdx: Int,
     val chapterTitle: String,
     val paraIdx: Int,
-    val snippet: String
+    val snippet: String,
+    val matchStart: Int = -1,
+    val matchLength: Int = 0
+)
+
+data class ResolvedBookLink(
+    val targetChapterIdx: Int,
+    val targetChapterTitle: String,
+    val targetParaIdx: Int,
+    val previewTitle: String,
+    val previewText: String,
+    val isSameChapter: Boolean
 )
 
 data class ReaderPage(
     val pageIndex: Int,
     val firstParaIdx: Int,
     val lastParaIdx: Int,
-    val segments: List<Pair<Int, String>> // (origParaIdx, textChunk)
+    val segments: List<Pair<Int, String>>
 )
 
 data class ParsedBook(
@@ -68,9 +96,11 @@ object EpubReaderEngine {
     private val IMG_TAG_RE = Regex("""<(?:img|image)\b[^>]*>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val SRC_ATTR_RE = Regex("""\b(?:src|xlink:href|href)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val ALT_ATTR_RE = Regex("""\balt=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
-    private val HEADING_BLOCK_RE = Regex("""<h[1-4]\b[^>]*>(.*?)</h[1-4]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val HREF_ATTR_RE = Regex("""\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val HEADING_BLOCK_RE = Regex("""<h[1-6]\b[^>]*>(.*?)</h[1-6]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val QUOTE_BLOCK_RE = Regex("""<blockquote\b[^>]*>(.*?)</blockquote>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val LI_BLOCK_RE = Regex("""<li\b[^>]*>(.*?)</li>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val PRE_BLOCK_RE = Regex("""<pre\b[^>]*>(.*?)</pre>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val BLOCK_END_RE = Regex("""</(p|div|h[1-6]|li|blockquote|section|article|tr|pre)>""", RegexOption.IGNORE_CASE)
     private val BLOCK_START_RE = Regex("""<(p|div|h[1-6]|li|blockquote|section|article|tr|pre)\b[^>]*>""", RegexOption.IGNORE_CASE)
     private val PARA_SPLIT_RE = Regex("\n{2,}")
@@ -80,6 +110,8 @@ object EpubReaderEngine {
     private val HEX_ENTITY_RE = Regex("&#x([0-9a-fA-F]+);")
     private val TXT_SPACE_RE = Regex("[ \t]+")
     private val SCENE_DIVIDER_RE = Regex("""^[*\-—–~•·.\s]{3,24}$""")
+
+    private const val CHARS_PER_MINUTE = 1300.0
 
     private val imageMemCache: LruCache<String, Bitmap> by lazy {
         object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
@@ -179,7 +211,7 @@ object EpubReaderEngine {
         loadChapterBlocks(book, chapterIdx).map { it.text }
     }
 
-    suspend fun searchBook(book: ParsedBook, query: String, maxResults: Int = 40): List<BookSearchHit> =
+    suspend fun searchBook(book: ParsedBook, query: String, maxResults: Int = 60): List<BookSearchHit> =
         withContext(Dispatchers.IO) {
             val q = query.trim()
             if (q.length < 2) return@withContext emptyList()
@@ -203,12 +235,20 @@ object EpubReaderEngine {
                         if (pos >= 0) {
                             val start = (pos - 36).coerceAtLeast(0)
                             val end = (pos + q.length + 72).coerceAtMost(p.length)
+                            val prefix = if (start > 0) "…" else ""
                             val snip = buildString {
-                                if (start > 0) append("…")
+                                append(prefix)
                                 append(p.substring(start, end))
                                 if (end < p.length) append("…")
                             }
-                            hits += BookSearchHit(ch.index, ch.title, pIdx, snip)
+                            hits += BookSearchHit(
+                                chapterIdx = ch.index,
+                                chapterTitle = ch.title,
+                                paraIdx = pIdx,
+                                snippet = snip,
+                                matchStart = prefix.length + (pos - start),
+                                matchLength = q.length
+                            )
                             if (hits.size >= maxResults) return@withContext hits
                         }
                     }
@@ -218,6 +258,95 @@ object EpubReaderEngine {
             }
             hits
         }
+
+    /**
+     * Resolves an internal EPUB link or footnote anchor (`#id` or `path.xhtml#id`) to a
+     * target chapter + human-readable preview text for Play Books footnote peek popups.
+     */
+    suspend fun resolveBookLink(book: ParsedBook, currentChapterIdx: Int, rawHref: String): ResolvedBookLink? =
+        withContext(Dispatchers.IO) {
+            val href = rawHref.trim()
+            if (href.isBlank() || href.startsWith("http://", true) || href.startsWith("https://", true) || href.startsWith("mailto:", true)) {
+                return@withContext null
+            }
+            val src = book.sourceFile ?: return@withContext null
+            if (!src.exists()) return@withContext null
+            val pathPart = decodeHref(href.substringBefore('#')).trim()
+            val fragment = decodeHref(href.substringAfter('#', "")).trim()
+            val curCh = book.chapters.getOrNull(currentChapterIdx)
+            val targetCh = if (pathPart.isBlank()) {
+                curCh
+            } else {
+                book.chapters.firstOrNull { c ->
+                    c.zipEntryPath.equals(pathPart, true) ||
+                        c.zipEntryPath.endsWith("/$pathPart", true) ||
+                        c.zipEntryPath.substringAfterLast('/') == pathPart.substringAfterLast('/')
+                }
+            }
+            val resolvedZipPath = targetCh?.zipEntryPath ?: pathPart
+
+            runCatching {
+                ZipFile(src).use { zip ->
+                    val ent = findZipEntry(zip, resolvedZipPath) ?: return@use null
+                    val xhtml = zip.getInputStream(ent).bufferedReader(Charsets.UTF_8).readText()
+                    var previewText = ""
+                    if (fragment.isNotBlank()) {
+                        val escFrag = Regex.escape(fragment)
+                        val anchorRe = Regex(
+                            """<([a-zA-Z0-9:_-]+)\b[^>]*(?:\bid|\bname)=["']$escFrag["'][^>]*>(.*?)</\1>""",
+                            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                        )
+                        val match = anchorRe.find(xhtml)
+                        previewText = match?.groupValues?.getOrNull(2)?.let(::stripTagsAndDecode).orEmpty()
+                        if (previewText.length < 4) {
+                            val nearIdx = Regex("""(?:\bid|\bname)=["']$escFrag["']""", RegexOption.IGNORE_CASE).find(xhtml)?.range?.first
+                            if (nearIdx != null) {
+                                val sliceEnd = (nearIdx + 1200).coerceAtMost(xhtml.length)
+                                val chunk = xhtml.substring(nearIdx, sliceEnd)
+                                previewText = extractStructuredFromXhtml(chunk, "")
+                                    .firstOrNull { it.kind != BlockKind.IMAGE && it.text.isNotBlank() }?.text.orEmpty()
+                            }
+                        }
+                    }
+                    val targetIdx = targetCh?.index ?: currentChapterIdx
+                    val targetTitle = targetCh?.title ?: "Note"
+                    val blocks = if (targetCh != null) loadChapterBlocks(book, targetIdx) else emptyList()
+                    val matchedPara = if (previewText.isNotBlank() && blocks.isNotEmpty()) {
+                        findParagraphMatchingClip(blocks.map { it.text }, previewText, 0)
+                    } else 0
+                    val finalText = previewText.ifBlank {
+                        blocks.firstOrNull { it.text.isNotBlank() }?.text?.take(320).orEmpty()
+                    }
+                    ResolvedBookLink(
+                        targetChapterIdx = targetIdx,
+                        targetChapterTitle = targetTitle,
+                        targetParaIdx = matchedPara,
+                        previewTitle = if (fragment.isNotBlank()) "Note · $targetTitle" else targetTitle,
+                        previewText = finalText.take(420),
+                        isSameChapter = (targetIdx == currentChapterIdx)
+                    )
+                }
+            }.getOrNull()
+        }
+
+    fun estimateMinutesLeft(
+        chapters: List<ReaderChapter>,
+        chapterIdx: Int,
+        chapterFrac: Float
+    ): Pair<Int, Int> {
+        if (chapters.isEmpty()) return 1 to 1
+        val ch = chapterIdx.coerceIn(0, chapters.lastIndex)
+        val cur = chapters[ch]
+        val frac = chapterFrac.coerceIn(0f, 1f)
+        val chRemainingBytes = (cur.byteLength.coerceAtLeast(1L) * (1.0 - frac)).coerceAtLeast(0.0)
+        var bookRemainingBytes = chRemainingBytes
+        for (i in (ch + 1) until chapters.size) {
+            bookRemainingBytes += chapters[i].byteLength.coerceAtLeast(1L)
+        }
+        val chMin = ceil(chRemainingBytes / CHARS_PER_MINUTE).toInt().coerceAtLeast(if (frac >= 0.99f) 0 else 1)
+        val bookMin = ceil(bookRemainingBytes / CHARS_PER_MINUTE).toInt().coerceAtLeast(if (ch == chapters.lastIndex && frac >= 0.99f) 0 else 1)
+        return chMin to bookMin
+    }
 
     fun paginateChapter(paragraphs: List<String>, maxCharsPerPage: Int = 1150): List<ReaderPage> {
         if (paragraphs.isEmpty()) return listOf(ReaderPage(0, 0, 0, emptyList()))
@@ -246,7 +375,6 @@ object EpubReaderEngine {
                 curSegs += idx to p
                 curChars += p.length + 40
             } else {
-                // Split long paragraphs cleanly along word boundaries
                 var start = 0
                 while (start < p.length) {
                     val room = (limit - curChars).coerceAtLeast(limit / 2)
@@ -556,6 +684,117 @@ object EpubReaderEngine {
         return map
     }
 
+    private data class OpenInlineStyle(
+        val tag: String,
+        val kind: SpanKind?,
+        val href: String?,
+        var start: Int = -1,
+        var lastVisibleEnd: Int = -1
+    )
+
+    private fun parseInlineHtml(rawHtml: String, chapterDir: String): Triple<String, List<InlineSpan>, List<InlineLink>> {
+        val sb = StringBuilder(rawHtml.length)
+        val spans = ArrayList<InlineSpan>()
+        val links = ArrayList<InlineLink>()
+        val stack = ArrayList<OpenInlineStyle>()
+        var pendingSpace = false
+
+        fun appendVisibleText(text: String) {
+            for (ch in text) {
+                if (ch.isWhitespace()) {
+                    if (sb.isNotEmpty()) pendingSpace = true
+                } else {
+                    if (pendingSpace) {
+                        sb.append(' ')
+                        pendingSpace = false
+                    }
+                    val idx = sb.length
+                    sb.append(ch)
+                    for (entry in stack) {
+                        if (entry.start < 0) entry.start = idx
+                        entry.lastVisibleEnd = sb.length
+                    }
+                }
+            }
+        }
+
+        var pos = 0
+        val len = rawHtml.length
+        while (pos < len) {
+            val lt = rawHtml.indexOf('<', pos)
+            if (lt < 0) {
+                appendVisibleText(decodeHtmlEntities(rawHtml.substring(pos)))
+                break
+            }
+            if (lt > pos) {
+                appendVisibleText(decodeHtmlEntities(rawHtml.substring(pos, lt)))
+            }
+            val gt = rawHtml.indexOf('>', lt + 1)
+            if (gt < 0) {
+                appendVisibleText(decodeHtmlEntities(rawHtml.substring(lt)))
+                break
+            }
+            val tagBody = rawHtml.substring(lt + 1, gt).trim()
+            pos = gt + 1
+            if (tagBody.isEmpty() || tagBody.startsWith("!") || tagBody.startsWith("?")) continue
+
+            val isClose = tagBody.startsWith("/")
+            val selfClose = tagBody.endsWith("/")
+            val nameToken = tagBody.removePrefix("/").removeSuffix("/").trim()
+            val tagName = nameToken.substringBefore(' ').substringBefore('\t').substringBefore('\n').lowercase()
+
+            if (isClose) {
+                val closeIdx = stack.indexOfLast { it.tag == tagName }
+                if (closeIdx >= 0) {
+                    val closed = stack.removeAt(closeIdx)
+                    if (closed.start >= 0 && closed.lastVisibleEnd > closed.start) {
+                        if (closed.kind != null) {
+                            spans += InlineSpan(closed.start, closed.lastVisibleEnd, closed.kind)
+                        }
+                        if (!closed.href.isNullOrBlank()) {
+                            links += InlineLink(closed.start, closed.lastVisibleEnd, closed.href)
+                        }
+                    }
+                }
+            } else if (!selfClose) {
+                val spanKind = when (tagName) {
+                    "b", "strong" -> SpanKind.BOLD
+                    "i", "em", "cite", "dfn" -> SpanKind.ITALIC
+                    "u", "ins" -> SpanKind.UNDERLINE
+                    "s", "del", "strike" -> SpanKind.STRIKE
+                    "code", "kbd", "tt", "samp" -> SpanKind.CODE
+                    "sup" -> SpanKind.SUPERSCRIPT
+                    else -> null
+                }
+                var linkHref: String? = null
+                if (tagName == "a") {
+                    val rawHref = HREF_ATTR_RE.find(tagBody)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    if (rawHref.isNotBlank() && !rawHref.startsWith("http://", true) && !rawHref.startsWith("https://", true)) {
+                        linkHref = if (rawHref.startsWith("#")) {
+                            rawHref
+                        } else {
+                            val p = decodeHref(rawHref.substringBefore('#'))
+                            val frag = rawHref.substringAfter('#', "")
+                            val resolved = resolveZipPath(chapterDir, p)
+                            if (frag.isNotBlank()) "$resolved#$frag" else resolved
+                        }
+                    }
+                }
+                if (spanKind != null || linkHref != null) {
+                    stack += OpenInlineStyle(tagName, spanKind, linkHref)
+                }
+            }
+        }
+        // Close any unclosed trailing tags cleanly
+        for (entry in stack.asReversed()) {
+            if (entry.start >= 0 && entry.lastVisibleEnd > entry.start) {
+                if (entry.kind != null) spans += InlineSpan(entry.start, entry.lastVisibleEnd, entry.kind)
+                if (!entry.href.isNullOrBlank()) links += InlineLink(entry.start, entry.lastVisibleEnd, entry.href)
+            }
+        }
+        return Triple(sb.toString().trim(), spans, links)
+    }
+
     internal fun extractStructuredFromXhtml(xhtml: String, chapterDir: String = ""): List<ReaderBlock> {
         fun imgMarker(rawHref: String, altRaw: String = ""): String {
             val href = decodeHref(rawHref.substringBefore('#')).trim()
@@ -595,6 +834,9 @@ object EpubReaderEngine {
             .replace(NONTEXT_BLOCK_RE, " ")
             .replace(HR_RE, "\n\n<<<AV_BRK>>>\n\n")
             .let { s ->
+                PRE_BLOCK_RE.replace(s) { m -> tagMarkedInner(m.groupValues[1], "<<<AV_PRE>>>") }
+            }
+            .let { s ->
                 HEADING_BLOCK_RE.replace(s) { m -> tagMarkedInner(m.groupValues[1], "<<<AV_H>>>") }
             }
             .let { s ->
@@ -621,25 +863,34 @@ object EpubReaderEngine {
                         out += ReaderBlock(alt, BlockKind.IMAGE, imagePath = path, imageRatio = 1.33f)
                     }
                 }
+                part.startsWith("<<<AV_PRE>>>") -> {
+                    val (clean, spans, links) = parseInlineHtml(part.removePrefix("<<<AV_PRE>>>"), chapterDir)
+                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.CODE_BLOCK, spans = spans, links = links)
+                }
                 part.startsWith("<<<AV_H>>>") -> {
-                    val clean = stripTagsAndDecode(part.removePrefix("<<<AV_H>>>"))
-                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.HEADING)
+                    val (clean, spans, links) = parseInlineHtml(part.removePrefix("<<<AV_H>>>"), chapterDir)
+                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.HEADING, spans = spans, links = links)
                 }
                 part.startsWith("<<<AV_Q>>>") -> {
-                    val clean = stripTagsAndDecode(part.removePrefix("<<<AV_Q>>>"))
-                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.QUOTE)
+                    val (clean, spans, links) = parseInlineHtml(part.removePrefix("<<<AV_Q>>>"), chapterDir)
+                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.QUOTE, spans = spans, links = links)
                 }
                 part.startsWith("<<<AV_LI>>>") -> {
-                    val clean = stripTagsAndDecode(part.removePrefix("<<<AV_LI>>>"))
-                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.LIST_ITEM)
+                    val (clean, spans, links) = parseInlineHtml(part.removePrefix("<<<AV_LI>>>"), chapterDir)
+                    if (clean.isNotBlank()) out += ReaderBlock(clean, BlockKind.LIST_ITEM, spans = spans, links = links)
                 }
                 else -> {
-                    val clean = stripTagsAndDecode(part)
+                    val (clean, spans, links) = parseInlineHtml(part, chapterDir)
                     if (clean.isNotBlank()) {
                         val kind = if (SCENE_DIVIDER_RE.matches(clean) && clean.any { !it.isLetterOrDigit() && !it.isWhitespace() }) {
                             BlockKind.SCENE_BREAK
                         } else BlockKind.BODY
-                        out += ReaderBlock(if (kind == BlockKind.SCENE_BREAK) "•  •  •" else clean, kind)
+                        out += ReaderBlock(
+                            text = if (kind == BlockKind.SCENE_BREAK) "•  •  •" else clean,
+                            kind = kind,
+                            spans = if (kind == BlockKind.SCENE_BREAK) emptyList() else spans,
+                            links = if (kind == BlockKind.SCENE_BREAK) emptyList() else links
+                        )
                     }
                 }
             }

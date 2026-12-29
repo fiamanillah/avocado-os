@@ -65,13 +65,23 @@ cp "$APP_SRC" "$RELEASE_DIR/$APP_NAME"
 [ -f "$BUILD_OUT/bootloader/bootloader.bin" ] && cp "$BUILD_OUT/bootloader/bootloader.bin" "$RELEASE_DIR/bootloader.bin"
 [ -f "$BUILD_OUT/partition_table/partition-table.bin" ] && cp "$BUILD_OUT/partition_table/partition-table.bin" "$RELEASE_DIR/partition-table.bin"
 [ -f "$BUILD_OUT/ota_data_initial.bin" ] && cp "$BUILD_OUT/ota_data_initial.bin" "$RELEASE_DIR/ota_data_initial.bin"
-[ -f "$BUILD_OUT/mmap_build/device/resources/resources.bin" ] && cp "$BUILD_OUT/mmap_build/device/resources/resources.bin" "$RELEASE_DIR/resources.bin"
+RES_SRC="$(find "$BUILD_OUT/mmap_build" -name 'resources.bin' | head -n 1)"
+[ -n "$RES_SRC" ] && [ -f "$RES_SRC" ] && cp "$RES_SRC" "$RELEASE_DIR/resources.bin"
 [ -f "$STAGE_DIR/main/assets/fonts/font.fontpack" ] && cp "$STAGE_DIR/main/assets/fonts/font.fontpack" "$RELEASE_DIR/font.fontpack"
 
 # Merge complete flash image using ESP-IDF esptool + flash_args
 if [ -f "$BUILD_OUT/flash_args" ]; then
   (cd "$BUILD_OUT" && python3 -m esptool --chip esp32s31 merge-bin -o "$RELEASE_DIR/$FULL_NAME" @flash_args)
 fi
+
+# Build and stamp SD plugin binaries + manifests cleanly into release dir
+if [ -f "$ROOT/plugins/calculator/Makefile" ]; then
+  if command -v riscv32-esp-elf-gcc >/dev/null 2>&1 || ls /home/*/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-gcc >/dev/null 2>&1; then
+    make -C "$ROOT/plugins/calculator"
+  fi
+fi
+[ -f "$ROOT/plugins/calculator/app.elf" ] && cp "$ROOT/plugins/calculator/app.elf" "$RELEASE_DIR/calculator-app.elf"
+[ -f "$ROOT/plugins/calculator/manifest.json" ] && cp "$ROOT/plugins/calculator/manifest.json" "$RELEASE_DIR/calculator-manifest.json"
 
 (cd "$RELEASE_DIR" && sha256sum *.bin *.fontpack 2>/dev/null > SHA256SUMS.txt)
 
@@ -120,6 +130,19 @@ PY
 echo ""
 echo "SUCCESS! Avocado OS v${VERSION} firmware built cleanly:"
 ls -lh "$RELEASE_DIR"
+python3 - "$RELEASE_DIR/$APP_NAME" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+sz = p.stat().st_size
+part = 0x500000  # 5 MiB ota_0 partition
+free = part - sz
+pct_used = (sz * 100.0) / part
+pct_free = (free * 100.0) / part
+print(f"ota_0 summary: {sz:,} B ({sz/1048576:.2f} MiB) used ({pct_used:.2f}%), {free:,} B ({free/1048576:.2f} MiB) free ({pct_free:.2f}%) out of {part:,} B")
+if sz > 3_400_000:
+    print(f"WARNING: app binary {sz:,} B exceeds 3,400,000 B size budget!", file=sys.stderr)
+PY
 echo ""
 echo "Open the Chrome Web Flasher to back up & flash safely:"
 echo "  ./web-flasher/serve.sh"

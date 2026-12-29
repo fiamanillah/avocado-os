@@ -1,10 +1,9 @@
 #include "avocado/core/key_bindings.h"
 #include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -115,29 +114,23 @@ bool KeyBindings::save(const std::string& settings_dir) const {
     fs::create_directories(settings_dir, ec);
     std::string dst = settings_dir + "/key_bindings.json";
     std::string tmp = dst + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) return false;
-        f << "{\n  \"version\": 2,\n  \"keys\": {\n";
-        for (size_t i = 0; i < kPhysicalCount; ++i) {
-            f << "    \"" << key_json_name(i) << "\": { \"short\": "
-              << static_cast<int>(bindings_[i].short_action)
-              << ", \"long\": " << static_cast<int>(bindings_[i].long_action)
-              << ", \"double\": " << static_cast<int>(bindings_[i].double_action) << " }"
-              << (i + 1 < kPhysicalCount ? "," : "") << "\n";
-        }
-        f << "  }\n}\n";
-        if (!f.good()) return false;
+    StrBuf f;
+    f.add("{\n  \"version\": 2,\n  \"keys\": {\n");
+    for (size_t i = 0; i < kPhysicalCount; ++i) {
+        f.add("    \"").add(key_json_name(i)).fmt("\": { \"short\": %d, \"long\": %d, \"double\": %d }%s\n",
+            static_cast<int>(bindings_[i].short_action),
+            static_cast<int>(bindings_[i].long_action),
+            static_cast<int>(bindings_[i].double_action),
+            (i + 1 < kPhysicalCount) ? "," : "");
     }
+    f.add("  }\n}\n");
+    if (!write_file_str(tmp, f.str())) return false;
     return atomic_replace_file(tmp, dst);
 }
 
 bool KeyBindings::load(const std::string& settings_dir) {
-    std::ifstream f(settings_dir + "/key_bindings.json");
-    if (!f.good()) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    std::string text = ss.str();
+    std::string text;
+    if (!read_file_str(settings_dir + "/key_bindings.json", text) || text.empty()) return false;
 
     KeyBindings candidate;
     for (size_t i = 0; i < kPhysicalCount; ++i) {

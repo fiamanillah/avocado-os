@@ -1,6 +1,7 @@
 #pragma once
 
 #include "avocado_esp_hal.h"
+#include "avocado/core/avocado_util.h"
 
 #include <sys/stat.h>
 
@@ -19,6 +20,7 @@
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_ota_ops.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>

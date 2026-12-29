@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/core/avocado_paths.h"
 #include "avocado/core/avocado_util.h"
@@ -312,11 +311,15 @@ bool CoverCache::decode_to_gray(const std::vector<uint8_t>& encoded,
 
 bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<uint8_t>& out_img) {
     out_img.clear();
-    std::ifstream f(mp3_path, std::ios::binary);
-    if (!f.good()) return false;
+    struct FileCloser {
+        std::FILE* fp;
+        ~FileCloser() { if (fp) std::fclose(fp); }
+    } fc{std::fopen(mp3_path.c_str(), "rb")};
+    std::FILE* f = fc.fp;
+    if (!f) return false;
 
     uint8_t hdr[10];
-    if (!f.read(reinterpret_cast<char*>(hdr), 10)) return false;
+    if (std::fread(hdr, 1, 10, f) != 10) return false;
     if (hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3') return false;
 
     const uint8_t ver = hdr[3];
@@ -337,7 +340,7 @@ bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<ui
     // Skip optional ID3v2.3 / v2.4 extended header
     if ((flags & 0x40) && ver >= 3 && pos + 4 <= tag_end) {
         uint8_t ext_sz[4];
-        if (!f.read(reinterpret_cast<char*>(ext_sz), 4)) return false;
+        if (std::fread(ext_sz, 1, 4, f) != 4) return false;
         uint32_t esz = (ver == 4)
                            ? ((static_cast<uint32_t>(ext_sz[0] & 0x7F) << 21) |
                               (static_cast<uint32_t>(ext_sz[1] & 0x7F) << 14) |
@@ -350,7 +353,7 @@ bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<ui
         uint64_t skip = (ver == 4) ? (esz >= 4 ? esz - 4 : 0) : esz;
         pos += 4 + skip;
         if (pos >= tag_end) return false;
-        f.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+        std::fseek(f, static_cast<long>(pos), SEEK_SET);
     }
 
     auto undo_unsync = [](std::vector<uint8_t>& buf) {
@@ -365,7 +368,7 @@ bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<ui
     const uint32_t fhdr_len = (ver == 2) ? 6u : 10u;
     while (pos + fhdr_len <= tag_end) {
         uint8_t fh[10]{};
-        if (!f.read(reinterpret_cast<char*>(fh), fhdr_len)) return false;
+        if (std::fread(fh, 1, fhdr_len, f) != fhdr_len) return false;
         if (fh[0] == 0) break;  // Padding reached
 
         uint32_t fsz = 0;
@@ -401,13 +404,13 @@ bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<ui
         if (!is_pic) {
             // Stream-skip non-artwork frames without allocating RAM
             pos += fsz;
-            f.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+            std::fseek(f, static_cast<long>(pos), SEEK_SET);
             continue;
         }
         if (fsz > kMaxArtBytes) return false;
 
         std::vector<uint8_t> payload(fsz);
-        if (!f.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(fsz))) {
+        if (std::fread(payload.data(), 1, fsz, f) != fsz) {
             return false;
         }
         if (frame_unsync) undo_unsync(payload);
@@ -458,6 +461,7 @@ bool CoverCache::extract_mp3_artwork(const std::string& mp3_path, std::vector<ui
 }
 
 void CoverCache::set_contrast_level(uint8_t level_0_to_10) {
+    std::lock_guard<std::mutex> lk(mu_);
     uint8_t clamped = std::min<uint8_t>(level_0_to_10, 10);
     if (clamped == contrast_level_) return;
     contrast_level_ = clamped;
@@ -539,11 +543,29 @@ void CoverCache::scale_and_dither(const std::vector<uint8_t>& src, int sw, int s
     }
 }
 
-std::string CoverCache::cached_signature(const std::string& book_path) const {
+void CoverCache::register_signature(const std::string& book_path, uint64_t size_bytes, uint64_t mtime_sec) {
+    if (book_path.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sig_cache_.size() > 1024) {
+        // Evict half instead of clearing everything
+        size_t target = sig_cache_.size() / 2;
+        for (auto it = sig_cache_.begin(); it != sig_cache_.end() && sig_cache_.size() > target;) {
+            it = sig_cache_.erase(it);
+        }
+    }
+    sig_cache_[book_path] = std::to_string(size_bytes) + ":" + std::to_string(mtime_sec);
+}
+
+std::string CoverCache::cached_signature_locked(const std::string& book_path) const {
     auto it = sig_cache_.find(book_path);
     if (it != sig_cache_.end()) return it->second;
     std::string sig = file_signature(book_path);
-    if (sig_cache_.size() > 512) sig_cache_.clear();
+    if (sig_cache_.size() > 1024) {
+        size_t target = sig_cache_.size() / 2;
+        for (auto sit = sig_cache_.begin(); sit != sig_cache_.end() && sig_cache_.size() > target;) {
+            sit = sig_cache_.erase(sit);
+        }
+    }
     sig_cache_[book_path] = sig;
     return sig;
 }
@@ -562,11 +584,56 @@ std::string CoverCache::make_mem_key(const std::string& book_path, const std::st
            std::to_string(w) + "x" + std::to_string(h) + "_c" + std::to_string(contrast_level_);
 }
 
-std::string CoverCache::disk_path(const std::string& book_path, const std::string& sig,
+std::string CoverCache::disk_name(const std::string& book_path, const std::string& sig,
                                   int w, int h, bool preserve_aspect) const {
     std::string key = book_path + "|" + sig + "|c" + std::to_string(contrast_level_);
-    return cache_dir_ + "/" + fnv1a_hex(key) + (preserve_aspect ? "_fit_" : "_") +
+    return fnv1a_hex(key) + (preserve_aspect ? "_fit_" : "_") +
            std::to_string(w) + "x" + std::to_string(h) + ".athm";
+}
+
+std::string CoverCache::disk_path(const std::string& book_path, const std::string& sig,
+                                  int w, int h, bool preserve_aspect) const {
+    return cache_dir_ + "/" + disk_name(book_path, sig, w, h, preserve_aspect);
+}
+
+std::string CoverCache::nocov_name(const std::string& book_path, const std::string& sig) const {
+    return fnv1a_hex(book_path + "|" + sig) + ".nocov";
+}
+
+void CoverCache::ensure_disk_index_locked() const {
+    if (disk_indexed_) return;
+    disk_indexed_ = true;
+    disk_files_.clear();
+    if (cache_dir_.empty()) return;
+    std::error_code ec;
+    if (!fs::exists(cache_dir_, ec) || !fs::is_directory(cache_dir_, ec)) return;
+    for (fs::directory_iterator it(cache_dir_, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string fn = it->path().filename().string();
+        if (fn.size() > 5 && (fn.rfind(".athm") == fn.size() - 5 || fn.rfind(".nocov") == fn.size() - 6)) {
+            disk_files_.insert(fn);
+        }
+    }
+}
+
+void CoverCache::record_nocov_locked(const std::string& book_path, const std::string& sig) {
+    no_cover_.insert(book_path + "|" + sig);
+    if (cache_dir_.empty()) return;
+    ensure_disk_index_locked();
+    const std::string nn = nocov_name(book_path, sig);
+    if (disk_files_.count(nn) > 0) return;
+    std::error_code ec;
+    fs::create_directories(cache_dir_, ec);
+    FILE* nf = std::fopen((cache_dir_ + "/" + nn).c_str(), "wb");
+    if (nf) {
+        std::fclose(nf);
+        disk_files_.insert(nn);
+    }
+}
+
+bool CoverCache::is_known_missing_locked(const std::string& book_path, const std::string& sig) const {
+    if (no_cover_.count(book_path + "|" + sig) > 0) return true;
+    ensure_disk_index_locked();
+    return disk_files_.count(nocov_name(book_path, sig)) > 0;
 }
 
 bool CoverCache::load_disk(const std::string& path, CachedCover& out) const {
@@ -621,14 +688,14 @@ bool CoverCache::save_disk(const std::string& path, const CachedCover& cov) cons
     return true;
 }
 
-void CoverCache::touch_lru(const std::string& key) {
+void CoverCache::touch_lru_locked(const std::string& key) {
     auto it = mem_.find(key);
     if (it == mem_.end()) return;
     lru_.splice(lru_.begin(), lru_, it->second.lru_it);
     it->second.lru_it = lru_.begin();
 }
 
-void CoverCache::evict_if_needed() {
+void CoverCache::evict_if_needed_locked() {
     constexpr size_t kLargePixels = 200000;
     constexpr size_t kMaxLargeUnpinned = 2;
     size_t large_unpinned = 0;
@@ -659,21 +726,42 @@ void CoverCache::evict_if_needed() {
     }
 }
 
+size_t CoverCache::cached_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return mem_.size();
+}
+
+size_t CoverCache::pinned_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pinned_.size();
+}
+
 void CoverCache::clear_pins() {
+    std::lock_guard<std::mutex> lk(mu_);
     pinned_.clear();
-    evict_if_needed();
+    evict_if_needed_locked();
 }
 
 void CoverCache::clear_memory_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
     pinned_.clear();
     lru_.clear();
     mem_.clear();
     no_cover_.clear();
+    disk_files_.clear();
+    disk_indexed_ = false;
     sig_cache_.clear();
 }
 
 void CoverCache::invalidate(const std::string& book_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string old_sig = cached_signature_locked(book_path);
     sig_cache_.erase(book_path);
+    disk_files_.erase(nocov_name(book_path, old_sig));
+    if (!cache_dir_.empty()) {
+        std::error_code ec;
+        fs::remove(cache_dir_ + "/" + nocov_name(book_path, old_sig), ec);
+    }
     std::string prefix = book_path + "|";
     for (auto it = no_cover_.begin(); it != no_cover_.end();) {
         if (it->rfind(prefix, 0) == 0) it = no_cover_.erase(it);
@@ -689,38 +777,78 @@ void CoverCache::invalidate(const std::string& book_path) {
     }
 }
 
+size_t CoverCache::prune_orphans(const std::unordered_set<std::string>& active_paths) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cache_dir_.empty()) return 0;
+    std::unordered_set<std::string> valid_athm_hashes;
+    std::unordered_set<std::string> valid_nocov_names;
+    valid_athm_hashes.reserve(active_paths.size());
+    valid_nocov_names.reserve(active_paths.size());
+    for (const auto& p : active_paths) {
+        const std::string sig = cached_signature_locked(p);
+        valid_athm_hashes.insert(fnv1a_hex(p + "|" + sig + "|c" + std::to_string(contrast_level_)));
+        valid_nocov_names.insert(nocov_name(p, sig));
+    }
+    ensure_disk_index_locked();
+    size_t removed = 0;
+    std::error_code ec;
+    for (auto it = disk_files_.begin(); it != disk_files_.end();) {
+        const std::string& fn = *it;
+        bool keep = false;
+        if (fn.size() > 6 && fn.rfind(".nocov") == fn.size() - 6) {
+            keep = valid_nocov_names.count(fn) > 0;
+        } else if (fn.size() > 16 && fn[16] == '_') {
+            keep = valid_athm_hashes.count(fn.substr(0, 16)) > 0;
+        }
+        if (!keep) {
+            fs::remove(cache_dir_ + "/" + fn, ec);
+            it = disk_files_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
+}
+
 bool CoverCache::is_known_missing(const std::string& book_path) const {
     if (book_path.empty()) return true;
-    std::string sig = cached_signature(book_path);
-    return no_cover_.count(book_path + "|" + sig) > 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string sig = cached_signature_locked(book_path);
+    return is_known_missing_locked(book_path, sig);
 }
 
 bool CoverCache::has_disk_cache(const std::string& book_path, int target_w, int target_h,
                                 bool preserve_aspect) const {
     if (book_path.empty() || target_w <= 0 || target_h <= 0) return false;
-    std::string sig = cached_signature(book_path);
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string sig = cached_signature_locked(book_path);
     if (sig.empty()) return false;
-    std::error_code ec;
-    return fs::exists(disk_path(book_path, sig, target_w, target_h, preserve_aspect), ec);
+    ensure_disk_index_locked();
+    return disk_files_.count(disk_name(book_path, sig, target_w, target_h, preserve_aspect)) > 0;
 }
 
 const lv_image_dsc_t* CoverCache::get_cached_only(const std::string& book_path,
                                                   int target_w, int target_h,
                                                   bool preserve_aspect) {
     if (book_path.empty() || target_w <= 0 || target_h <= 0) return nullptr;
-    std::string sig = cached_signature(book_path);
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string sig = cached_signature_locked(book_path);
     std::string mem_key = make_mem_key(book_path, sig, target_w, target_h, preserve_aspect);
 
     auto it = mem_.find(mem_key);
     if (it != mem_.end()) {
-        touch_lru(mem_key);
+        touch_lru_locked(mem_key);
         pinned_.insert(mem_key);
         return &it->second.cov->dsc;
     }
 
-    if (no_cover_.count(book_path + "|" + sig) > 0) return nullptr;
+    if (is_known_missing_locked(book_path, sig)) return nullptr;
+    ensure_disk_index_locked();
+    const std::string dname = disk_name(book_path, sig, target_w, target_h, preserve_aspect);
+    if (disk_files_.count(dname) == 0) return nullptr;
 
-    std::string dpath = disk_path(book_path, sig, target_w, target_h, preserve_aspect);
+    std::string dpath = cache_dir_ + "/" + dname;
     auto cov = std::make_unique<CachedCover>();
     if (!load_disk(dpath, *cov)) return nullptr;
     if (preserve_aspect) {
@@ -735,51 +863,28 @@ const lv_image_dsc_t* CoverCache::get_cached_only(const std::string& book_path,
     lru_.push_front(mem_key);
     mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
     pinned_.insert(mem_key);
-    evict_if_needed();
+    evict_if_needed_locked();
     return ptr;
 }
 
-bool CoverCache::decode_cover_pixels(const std::string& book_path, const std::string& miss_key,
+bool CoverCache::decode_cover_pixels(const std::string& book_path,
                                      int target_w, int target_h, bool preserve_aspect,
-                                     CachedCover& out) {
+                                     uint8_t contrast_level, CachedCover& out) {
     std::vector<uint8_t> raw_img;
     std::string ext = lower_ext(book_path);
     if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") {
-        std::ifstream f(book_path, std::ios::binary | std::ios::ate);
-        if (!f.good()) {
-            no_cover_.insert(miss_key);
-            return false;
-        }
-        auto sz = f.tellg();
-        if (sz <= 0 || sz > 16 * 1024 * 1024) {
-            no_cover_.insert(miss_key);
-            return false;
-        }
-        raw_img.resize(static_cast<size_t>(sz));
-        f.seekg(0);
-        if (!f.read(reinterpret_cast<char*>(raw_img.data()), sz)) {
-            no_cover_.insert(miss_key);
-            return false;
-        }
+        std::string tmp_raw;
+        if (!read_file_str(book_path, tmp_raw, 16u * 1024u * 1024u) || tmp_raw.empty()) return false;
+        raw_img.assign(tmp_raw.begin(), tmp_raw.end());
     } else if (ext == ".mp3") {
-        if (!extract_mp3_artwork(book_path, raw_img)) {
-            no_cover_.insert(miss_key);
-            return false;
-        }
+        if (!extract_mp3_artwork(book_path, raw_img)) return false;
     } else {
-        BookDocument doc;
-        if (!doc.open(book_path) || !doc.read_cover(raw_img)) {
-            no_cover_.insert(miss_key);
-            return false;
-        }
+        if (!BookDocument::extract_cover_bytes(book_path, raw_img)) return false;
     }
 
     std::vector<uint8_t> gray;
     int sw = 0, sh = 0;
-    if (!decode_to_gray(raw_img, gray, sw, sh, target_w, target_h)) {
-        no_cover_.insert(miss_key);
-        return false;
-    }
+    if (!decode_to_gray(raw_img, gray, sw, sh, target_w, target_h)) return false;
 
     int dw = target_w;
     int dh = target_h;
@@ -796,33 +901,43 @@ bool CoverCache::decode_cover_pixels(const std::string& book_path, const std::st
     }
     out.width = dw;
     out.height = dh;
-    scale_and_dither(gray, sw, sh, dw, dh, out.pixels, contrast_level_, preserve_aspect);
+    scale_and_dither(gray, sw, sh, dw, dh, out.pixels, contrast_level, preserve_aspect);
     return true;
 }
 
 bool CoverCache::warm_cover(const std::string& book_path, int target_w, int target_h,
                             bool preserve_aspect) {
     if (book_path.empty() || target_w <= 0 || target_h <= 0) return false;
-    std::string sig = cached_signature(book_path);
-    std::string miss_key = book_path + "|" + sig;
-    if (no_cover_.count(miss_key) > 0) return false;
-
-    std::string dpath = disk_path(book_path, sig, target_w, target_h, preserve_aspect);
+    std::string sig;
+    std::string dname;
+    std::string dpath;
+    uint8_t contrast = 5;
     {
-        std::ifstream chk(dpath, std::ios::binary | std::ios::ate);
-        if (chk.good()) {
-            auto fsz = chk.tellg();
-            if (fsz > 8) {
-                chk.seekg(0);
+        std::lock_guard<std::mutex> lk(mu_);
+        sig = cached_signature_locked(book_path);
+        if (is_known_missing_locked(book_path, sig)) return false;
+        contrast = contrast_level_;
+        dname = disk_name(book_path, sig, target_w, target_h, preserve_aspect);
+        dpath = cache_dir_ + "/" + dname;
+        ensure_disk_index_locked();
+        if (disk_files_.count(dname) > 0) {
+            std::FILE* chk = std::fopen(dpath.c_str(), "rb");
+            if (chk) {
+                struct stat st{};
+                const int fd = fileno(chk);
+                const uint64_t fsz = (fd >= 0 && ::fstat(fd, &st) == 0 && st.st_size > 0)
+                                         ? static_cast<uint64_t>(st.st_size)
+                                         : 0ull;
                 uint8_t hdr[8] = {};
-                if (chk.read(reinterpret_cast<char*>(hdr), 8) && std::memcmp(hdr, "ATH2", 4) == 0) {
+                const bool hdr_ok = (fsz > 8 && std::fread(hdr, 1, 8, chk) == 8 && std::memcmp(hdr, "ATH2", 4) == 0);
+                std::fclose(chk);
+                if (hdr_ok) {
                     uint16_t w = static_cast<uint16_t>(hdr[4] | (hdr[5] << 8));
                     uint16_t h = static_cast<uint16_t>(hdr[6] | (hdr[7] << 8));
                     const bool dims_ok = preserve_aspect
                                              ? (w > 0 && h > 0 && w <= target_w && h <= target_h)
                                              : (w == target_w && h == target_h);
-                    if (dims_ok &&
-                        static_cast<uint64_t>(fsz) == 8ull + static_cast<uint64_t>(w) * static_cast<uint64_t>(h)) {
+                    if (dims_ok && fsz == 8ull + static_cast<uint64_t>(w) * static_cast<uint64_t>(h)) {
                         return true;
                     }
                 }
@@ -830,9 +945,20 @@ bool CoverCache::warm_cover(const std::string& book_path, int target_w, int targ
         }
     }
 
+    // Heavy ZIP + JPEG/PNG decode + Bayer dither runs WITHOUT holding CoverCache::mu_!
     CachedCover cov;
-    if (!decode_cover_pixels(book_path, miss_key, target_w, target_h, preserve_aspect, cov)) return false;
-    return save_disk(dpath, cov);
+    const bool decoded = decode_cover_pixels(book_path, target_w, target_h, preserve_aspect, contrast, cov);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!decoded) {
+        record_nocov_locked(book_path, sig);
+        return false;
+    }
+    if (save_disk(dpath, cov)) {
+        ensure_disk_index_locked();
+        disk_files_.insert(dname);
+        return true;
+    }
+    return false;
 }
 
 const lv_image_dsc_t* CoverCache::get_cover(const std::string& book_path,
@@ -842,21 +968,38 @@ const lv_image_dsc_t* CoverCache::get_cover(const std::string& book_path,
         return dsc;
     }
     if (book_path.empty() || target_w <= 0 || target_h <= 0) return nullptr;
-    std::string sig = cached_signature(book_path);
-    std::string miss_key = book_path + "|" + sig;
-    if (no_cover_.count(miss_key) > 0) return nullptr;
+    std::string sig;
+    uint8_t contrast = 5;
+    std::string dname;
+    std::string dpath;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sig = cached_signature_locked(book_path);
+        if (is_known_missing_locked(book_path, sig)) return nullptr;
+        contrast = contrast_level_;
+        dname = disk_name(book_path, sig, target_w, target_h, preserve_aspect);
+        dpath = cache_dir_ + "/" + dname;
+    }
 
     auto cov = std::make_unique<CachedCover>();
-    if (!decode_cover_pixels(book_path, miss_key, target_w, target_h, preserve_aspect, *cov)) return nullptr;
-    save_disk(disk_path(book_path, sig, target_w, target_h, preserve_aspect), *cov);
+    if (!decode_cover_pixels(book_path, target_w, target_h, preserve_aspect, contrast, *cov)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        record_nocov_locked(book_path, sig);
+        return nullptr;
+    }
     init_dsc(*cov);
 
+    std::lock_guard<std::mutex> lk(mu_);
+    if (save_disk(dpath, *cov)) {
+        ensure_disk_index_locked();
+        disk_files_.insert(dname);
+    }
     std::string mem_key = make_mem_key(book_path, sig, target_w, target_h, preserve_aspect);
     const lv_image_dsc_t* ptr = &cov->dsc;
     lru_.push_front(mem_key);
     mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
     pinned_.insert(mem_key);
-    evict_if_needed();
+    evict_if_needed_locked();
     return ptr;
 }
 

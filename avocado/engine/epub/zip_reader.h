@@ -40,6 +40,7 @@ public:
     std::vector<std::string> list_entries() const;
 
 private:
+    bool prepare_entry_read(const std::string& name, ZipEntry& out_entry) const;
     bool read_entry_raw(const std::string& name, std::string* dst_str, std::vector<uint8_t>* dst_vec) const;
     FILE* fp_ = nullptr;
     uint64_t file_size_ = 0;

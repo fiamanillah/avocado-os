@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -32,6 +31,9 @@ void AvocadoApp::set_library_view(bool grid, LibraryTab tab, LibraryStatusFilter
 
 void AvocadoApp::library_turn_page(int delta) {
     if (!turn_list_page(library_query_.page, library_total_pages_, delta)) return;
+    if (screen_ == ScreenId::Library && library_cards_wrap_ && refresh_library_page_in_place(delta)) {
+        return;
+    }
     show_screen(ScreenId::Library, -1, false);
 }
 
@@ -42,6 +44,7 @@ void AvocadoApp::enqueue_book_precache(const std::string& book_path) {
 }
 
 AvocadoApp::~AvocadoApp() {
+    stop_cover_worker();
     gdrive_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_job_.worker.joinable()) gdrive_job_.worker.join();
     gdrive_list_job_.cancel.store(true, std::memory_order_relaxed);
@@ -62,6 +65,10 @@ AvocadoApp::~AvocadoApp() {
     if (library_probe_job_.worker.joinable()) library_probe_job_.worker.join();
     library_probe_job_.active.store(false, std::memory_order_release);
     library_probe_job_.done.store(false, std::memory_order_release);
+    plugin_job_.cancel.store(true, std::memory_order_relaxed);
+    if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
+    plugin_job_.active.store(false, std::memory_order_release);
+    plugin_job_.done.store(false, std::memory_order_release);
     transfer_start_pending_ = false;
     transfer_start_job_.cancel.store(true, std::memory_order_relaxed);
     if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
@@ -71,8 +78,10 @@ AvocadoApp::~AvocadoApp() {
     close_kosync_resume_dialog();
     close_library_sheet(false);
     close_quickbar(false);
+    close_apps_menu(false);
     close_reader_modal(false);
     recorder_.stop_all();
+    wait_wifi_off_worker();
     if (hal_.usb_msc_state() != UsbMscState::Off) hal_.set_usb_msc_enabled(false);
     stop_transfer_services();
     flush_pending_saves(true);
@@ -108,6 +117,11 @@ AvocadoApp::~AvocadoApp() {
 bool AvocadoApp::refresh_library_cache_unlocked(bool sync_index) {
     cached_library_books_ = paths_.list_books_recursive();
     cached_library_root_dirs_ = paths_.list_books("");
+    for (const auto& b : cached_library_books_) {
+        if (!b.is_dir) {
+            cover_cache_.register_signature(b.full_path, b.size_bytes, b.mtime_sec);
+        }
+    }
     if (sync_index) {
         library_index_.sync_from(cached_library_books_);
     } else {
@@ -115,7 +129,77 @@ bool AvocadoApp::refresh_library_cache_unlocked(bool sync_index) {
         library_index_.save();
     }
     library_cache_valid_ = true;
+    library_total_items_ = static_cast<int>(cached_library_books_.size());
+    ++library_data_rev_;
+    library_sorted_valid_ = false;
     return true;
+}
+
+void AvocadoApp::invalidate_library_sorted_cache() {
+    ++library_data_rev_;
+    library_sorted_valid_ = false;
+    library_sorted_items_.clear();
+}
+
+void AvocadoApp::start_cover_worker() {
+    std::lock_guard<std::mutex> lk(cover_bg_mu_);
+    cover_worker_paused_ = false;
+    if (cover_worker_.joinable()) {
+        cover_bg_cv_.notify_one();
+        return;
+    }
+    cover_worker_stop_ = false;
+    cover_worker_ = std::thread([this]() {
+        while (true) {
+            PrecacheJob job;
+            bool is_priority = false;
+            {
+                std::unique_lock<std::mutex> ul(cover_bg_mu_);
+                cover_bg_cv_.wait(ul, [&]() {
+                    return cover_worker_stop_ ||
+                           (!cover_worker_paused_ &&
+                            (!cover_priority_jobs_.empty() || !cover_idle_jobs_.empty()));
+                });
+                if (cover_worker_stop_) break;
+                if (!cover_priority_jobs_.empty()) {
+                    job = std::move(cover_priority_jobs_.front());
+                    cover_priority_jobs_.pop_front();
+                    is_priority = true;
+                } else {
+                    job = std::move(cover_idle_jobs_.front());
+                    cover_idle_jobs_.pop_front();
+                }
+            }
+            if (is_usb_msc_active()) continue;
+            if (!cover_cache_.has_disk_cache(job.path, job.w, job.h, job.preserve_aspect) &&
+                !cover_cache_.is_known_missing(job.path)) {
+                cover_cache_.warm_cover(job.path, job.w, job.h, job.preserve_aspect);
+                hal_.log("cache", "BG cached " + std::to_string(job.w) + "x" + std::to_string(job.h) +
+                                      " for " + fs::path(job.path).filename().string());
+            }
+            if (is_priority) {
+                cover_ready_flag_.store(true, std::memory_order_release);
+            }
+        }
+    });
+}
+
+void AvocadoApp::stop_cover_worker() {
+    {
+        std::lock_guard<std::mutex> lk(cover_bg_mu_);
+        cover_worker_stop_ = true;
+        cover_priority_jobs_.clear();
+        cover_idle_jobs_.clear();
+    }
+    cover_bg_cv_.notify_all();
+    if (cover_worker_.joinable()) {
+        cover_worker_.join();
+    }
+}
+
+void AvocadoApp::notify_cover_worker() {
+    start_cover_worker();
+    cover_bg_cv_.notify_one();
 }
 
 void AvocadoApp::refresh_library_cache(bool sync_index) {
@@ -124,6 +208,7 @@ void AvocadoApp::refresh_library_cache(bool sync_index) {
 }
 
 void AvocadoApp::release_all_sd_handles() {
+    stop_cover_worker();
     // Stop network/transfer workers that might touch /sdcard
     hal_.cancel_wifi_connect();
     web_drop_.stop();
@@ -143,6 +228,10 @@ void AvocadoApp::release_all_sd_handles() {
     if (library_probe_job_.worker.joinable()) library_probe_job_.worker.join();
     library_probe_job_.active.store(false, std::memory_order_release);
     library_probe_job_.done.store(false, std::memory_order_release);
+    plugin_job_.cancel.store(true, std::memory_order_relaxed);
+    if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
+    plugin_job_.active.store(false, std::memory_order_release);
+    plugin_job_.done.store(false, std::memory_order_release);
 
     // Detach ALL widgets & reset fonts to built-in flash Montserrat BEFORE deleting any FreeType font (zero UAF)
     detach_all_ui_for_font_swap();
@@ -179,7 +268,10 @@ void AvocadoApp::enqueue_precache_targets(const std::string& path) {
     auto push_if_missing = [&](int w, int h, bool preserve_aspect) {
         if (!cover_cache_.has_disk_cache(path, w, h, preserve_aspect) &&
             !cover_cache_.is_known_missing(path)) {
-            if (precache_jobs_.size() < 256) precache_jobs_.push_back({path, w, h, preserve_aspect});
+            for (const auto& j : precache_jobs_) {
+                if (j.path == path && j.w == w && j.h == h && j.preserve_aspect == preserve_aspect) return;
+            }
+            if (precache_jobs_.size() < 1024) precache_jobs_.push_back({path, w, h, preserve_aspect});
         }
     };
     if (ext == ".mp3") {
@@ -194,12 +286,62 @@ void AvocadoApp::enqueue_precache_targets(const std::string& path) {
 }
 
 void AvocadoApp::queue_uncached_media_precache() {
-    for (const auto& kv : library_index_.entries()) {
-        enqueue_precache_targets(kv.first);
+    std::unordered_set<std::string> active_paths;
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        library_index_.load();
+        active_paths.reserve(library_index_.entries().size() + 16);
+        for (const auto& kv : library_index_.entries()) {
+            cover_cache_.register_signature(kv.first, kv.second.size_bytes, kv.second.mtime_sec);
+            active_paths.insert(kv.first);
+            enqueue_precache_targets(kv.first);
+        }
     }
     for (const auto& a : paths_.list_audiobooks()) {
+        cover_cache_.register_signature(a.full_path, a.size_bytes, a.mtime_sec);
+        active_paths.insert(a.full_path);
         enqueue_precache_targets(a.full_path);
     }
+    if (!cfg_.current_book_path.empty()) active_paths.insert(cfg_.current_book_path);
+    for (const auto& w : get_wallpapers()) {
+        active_paths.insert(w.full_path);
+    }
+    (void)cover_cache_.prune_orphans(active_paths);
+    if (!precache_jobs_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(cover_bg_mu_);
+            while (!precache_jobs_.empty()) {
+                cover_idle_jobs_.push_back(std::move(precache_jobs_.front()));
+                precache_jobs_.pop_front();
+            }
+        }
+        notify_cover_worker();
+    }
+}
+
+void AvocadoApp::queue_next_page_covers(const std::vector<std::string>& next_page_covers) {
+    if (next_page_covers.empty()) return;
+    const int tw = cfg_.library_grid_view ? 192 : 76;
+    const int th = cfg_.library_grid_view ? 288 : 114;
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lk(cover_bg_mu_);
+        for (const auto& cpath : next_page_covers) {
+            if (cover_idle_jobs_.size() >= 256) break;
+            if (cover_cache_.has_disk_cache(cpath, tw, th) || cover_cache_.is_known_missing(cpath)) {
+                continue;
+            }
+            bool dup = false;
+            for (const auto& j : cover_idle_jobs_) {
+                if (j.path == cpath && j.w == tw && j.h == th) { dup = true; break; }
+            }
+            if (!dup) {
+                cover_idle_jobs_.push_front(PrecacheJob{cpath, tw, th});
+                added = true;
+            }
+        }
+    }
+    if (added) notify_cover_worker();
 }
 
 void AvocadoApp::process_lazy_covers_tick() {
@@ -226,11 +368,13 @@ void AvocadoApp::process_lazy_covers_tick() {
                 screen_ == ScreenId::AudiobookPlayer);
     };
 
-    // Priority 1: Attach all already-cached (RAM/.athm) pending slots in one pass, and decode at most 1 uncached file/tick.
+    cover_ready_flag_.store(false, std::memory_order_relaxed);
+    std::deque<PendingCoverSlot> remaining;
+    std::vector<PrecacheJob> missing_jobs;
     int attached = 0;
-    bool did_slow_decode = false;
+
+    // Batch-attach EVERY already-cached/background-finished thumbnail in one pass (zero UI-thread decode!).
     while (!pending_covers_.empty()) {
-        if (hal_.touch_active()) return;
         PendingCoverSlot slot = std::move(pending_covers_.front());
         pending_covers_.pop_front();
         if (!slot_valid(slot)) continue;
@@ -240,41 +384,44 @@ void AvocadoApp::process_lazy_covers_tick() {
             ++attached;
             continue;
         }
-        if (did_slow_decode) {
-            pending_covers_.push_front(std::move(slot));
-            break;
-        }
-        if (const lv_image_dsc_t* cov =
-                cover_cache_.get_cover(slot.book_path, slot.target_w, slot.target_h, slot.preserve_aspect)) {
-            attach_slot(slot, cov);
-            ++attached;
-        }
-        did_slow_decode = true;
-    }
-    if (attached > 0 || did_slow_decode) return;
-
-    // Priority 2: Transfer/pagination pre-caching (only when truly idle with no overlays or HTTP bursts)
-    if (quickbar_open() || keyboard_.is_open() || library_sheet_open() ||
-        reader_modal_ != ReaderModal::None ||
-        (web_drop_.is_running() && last_http_burst_ms_ > 0 && last_tick_ms_ >= last_http_burst_ms_ &&
-         (last_tick_ms_ - last_http_burst_ms_) < 5000u) ||
-        (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
-         (last_tick_ms_ - last_activity_ms_) < 500u)) {
-        return;
-    }
-    while (!precache_jobs_.empty()) {
-        if (hal_.touch_active()) return;
-        PrecacheJob job = std::move(precache_jobs_.front());
-        precache_jobs_.pop_front();
-        if (cover_cache_.has_disk_cache(job.path, job.w, job.h, job.preserve_aspect) ||
-            cover_cache_.is_known_missing(job.path)) {
+        if (cover_cache_.is_known_missing(slot.book_path)) {
             continue;
         }
-        cover_cache_.warm_cover(job.path, job.w, job.h, job.preserve_aspect);
-        hal_.log("cache", "Pre-cached " + std::to_string(job.w) + "x" + std::to_string(job.h) +
-                              " for " + fs::path(job.path).filename().string());
-        return;  // Strict 1-decode/tick budget so UI never freezes during or after transfer
+        missing_jobs.push_back(PrecacheJob{slot.book_path, slot.target_w, slot.target_h, slot.preserve_aspect});
+        remaining.push_back(std::move(slot));
     }
+    pending_covers_ = std::move(remaining);
+
+    // Push missing covers & any queued precache work to background worker (zero UI freeze).
+    const bool allow_idle = !(quickbar_open() || apps_drawer_open() || keyboard_.is_open() ||
+                              library_sheet_open() || reader_modal_ != ReaderModal::None ||
+                              (web_drop_.is_running() && last_http_burst_ms_ > 0 &&
+                               last_tick_ms_ >= last_http_burst_ms_ &&
+                               (last_tick_ms_ - last_http_burst_ms_) < 5000u));
+    if (!missing_jobs.empty() || (allow_idle && !precache_jobs_.empty())) {
+        {
+            std::lock_guard<std::mutex> lk(cover_bg_mu_);
+            for (auto& mj : missing_jobs) {
+                bool dup = false;
+                for (const auto& pj : cover_priority_jobs_) {
+                    if (pj.path == mj.path && pj.w == mj.w && pj.h == mj.h &&
+                        pj.preserve_aspect == mj.preserve_aspect) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) cover_priority_jobs_.push_back(std::move(mj));
+            }
+            if (allow_idle) {
+                while (!precache_jobs_.empty()) {
+                    cover_idle_jobs_.push_back(std::move(precache_jobs_.front()));
+                    precache_jobs_.pop_front();
+                }
+            }
+        }
+        notify_cover_worker();
+    }
+    (void)attached;
 }
 
 void AvocadoApp::open_keyboard(const KeyboardConfig& cfg) {

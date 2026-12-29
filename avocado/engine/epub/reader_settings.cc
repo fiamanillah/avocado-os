@@ -1,12 +1,11 @@
 #include "avocado/engine/epub/reader_settings.h"
 #include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -65,10 +64,12 @@ std::array<StatusSlot, 3> StatusBarConfig::parse_zones(const std::string& csv,
                                                        const std::array<StatusSlot, 3>& fallback) {
     if (csv.empty()) return fallback;
     std::array<StatusSlot, 3> out = fallback;
-    std::stringstream ss(csv);
-    std::string tok;
     int idx = 0;
-    while (std::getline(ss, tok, ',') && idx < 3) {
+    size_t pos = 0;
+    while (pos <= csv.size() && idx < 3) {
+        size_t comma = csv.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        pos = (comma == std::string::npos) ? (csv.size() + 1u) : (comma + 1u);
         if (tok.empty()) continue;
         int v = std::atoi(tok.c_str());
         if (v >= 0 && v < static_cast<int>(StatusSlot::Count)) {
@@ -98,12 +99,10 @@ void VocabularyStore::load() {
     loaded_ = true;
     entries_.clear();
 
-    std::ifstream f(file_path());
-    if (!f.good()) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+    std::string raw;
+    if (!read_file_str(file_path(), raw)) return;
+    for_each_line(raw, [&](const std::string& line) {
+        if (line.empty() || line[0] == '#') return;
         std::vector<std::string> cols;
         size_t start = 0;
         while (start <= line.size()) {
@@ -115,7 +114,7 @@ void VocabularyStore::load() {
             cols.push_back(line.substr(start, tab - start));
             start = tab + 1;
         }
-        if (cols.size() < 2 || cols[0].empty()) continue;
+        if (cols.size() < 2 || cols[0].empty()) return;
         VocabEntry e;
         e.word = std::move(cols[0]);
         e.definition = std::move(cols[1]);
@@ -129,7 +128,7 @@ void VocabularyStore::load() {
             e.ease_x100 = static_cast<uint16_t>(std::clamp<unsigned long>(ease == 0 ? 250ul : ease, 130ul, 300ul));
         }
         entries_.push_back(std::move(e));
-    }
+    });
 }
 
 bool VocabularyStore::contains(const std::string& word) const {
@@ -228,17 +227,16 @@ bool VocabularyStore::save() const {
     fs::create_directories(settings_dir_, ec);
     std::string dst = file_path();
     std::string tmp = dst + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) return false;
-        f << "# avocado vocabulary v2\n";
-        for (const auto& e : entries_) {
-            f << clean_tsv(e.word) << '\t' << clean_tsv(e.definition) << '\t'
-              << e.reps << '\t' << e.interval_days << '\t'
-              << e.due_serial << '\t' << e.ease_x100 << '\n';
-        }
-        if (!f.good()) return false;
+    StrBuf sb;
+    sb.add("# avocado vocabulary v2\n");
+    for (const auto& e : entries_) {
+        sb.add(clean_tsv(e.word)).ch('\t').add(clean_tsv(e.definition)).ch('\t')
+          .fmt("%u\t%u\t%lld\t%u\n", static_cast<unsigned>(e.reps),
+               static_cast<unsigned>(e.interval_days),
+               static_cast<long long>(e.due_serial),
+               static_cast<unsigned>(e.ease_x100));
     }
+    if (!write_file_str(tmp, sb.str())) return false;
     return atomic_replace_file(tmp, dst);
 }
 

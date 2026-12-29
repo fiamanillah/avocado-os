@@ -9,8 +9,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -197,13 +195,11 @@ void LibraryIndex::load() {
     loaded_ = true;
     entries_.clear();
 
-    std::ifstream f(index_path_);
-    if (!f.good()) return;
+    std::string raw;
+    if (!read_file_str(index_path_, raw)) return;
 
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+    for_each_line(raw, [&](const std::string& line) {
+        if (line.empty() || line[0] == '#') return;
         std::vector<std::string> cols;
         size_t start = 0;
         while (true) {
@@ -215,17 +211,17 @@ void LibraryIndex::load() {
             cols.push_back(line.substr(start, tab - start));
             start = tab + 1;
         }
-        if (cols.size() < 5) continue;
+        if (cols.size() < 5) return;
         CachedRow row;
         {
             char* end1 = nullptr;
             char* end2 = nullptr;
             errno = 0;
             row.size_bytes = std::strtoull(cols[1].c_str(), &end1, 10);
-            if (end1 == cols[1].c_str() || errno == ERANGE || cols[1].empty() || cols[1][0] == '-') continue;
+            if (end1 == cols[1].c_str() || errno == ERANGE || cols[1].empty() || cols[1][0] == '-') return;
             errno = 0;
             row.mtime_sec = std::strtoull(cols[2].c_str(), &end2, 10);
-            if (end2 == cols[2].c_str() || errno == ERANGE || cols[2].empty() || cols[2][0] == '-') continue;
+            if (end2 == cols[2].c_str() || errno == ERANGE || cols[2].empty() || cols[2][0] == '-') return;
         }
         row.title = cols[3];
         row.author = cols[4];
@@ -235,7 +231,7 @@ void LibraryIndex::load() {
         if (cols.size() >= 9) row.chapter_count = static_cast<uint32_t>(std::strtoul(cols[8].c_str(), nullptr, 10));
         if (cols.size() >= 10) row.genres = cols[9];
         entries_[cols[0]] = std::move(row);
-    }
+    });
 }
 
 bool LibraryIndex::save() {
@@ -245,25 +241,21 @@ bool LibraryIndex::save() {
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
     std::string tmp = index_path_ + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-        f << "# avocado library index v3\n";
+        StrBuf sb;
+        sb.add("# avocado library index v3\n");
         for (const auto& kv : entries_) {
-            f << sanitize_tsv(kv.first) << '\t'
-              << kv.second.size_bytes << '\t'
-              << kv.second.mtime_sec << '\t'
-              << sanitize_tsv(kv.second.title) << '\t'
-              << sanitize_tsv(kv.second.author) << '\t'
-              << sanitize_tsv(kv.second.series) << '\t'
-              << kv.second.series_index << '\t'
-              << kv.second.total_pages << '\t'
-              << kv.second.chapter_count << '\t'
-              << sanitize_tsv(kv.second.genres) << '\n';
+            sb.add(sanitize_tsv(kv.first)).ch('\t')
+              .fmt("%llu\t%llu\t", static_cast<unsigned long long>(kv.second.size_bytes),
+                   static_cast<unsigned long long>(kv.second.mtime_sec))
+              .add(sanitize_tsv(kv.second.title)).ch('\t')
+              .add(sanitize_tsv(kv.second.author)).ch('\t')
+              .add(sanitize_tsv(kv.second.series)).ch('\t')
+              .fmt("%g\t%u\t%u\t", static_cast<double>(kv.second.series_index),
+                   static_cast<unsigned>(kv.second.total_pages),
+                   static_cast<unsigned>(kv.second.chapter_count))
+              .add(sanitize_tsv(kv.second.genres)).ch('\n');
         }
-        if (!f.good()) {
+        if (!write_file_str(tmp, sb.str())) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -420,12 +412,10 @@ void CategoryStore::load(bool force) {
     entries_.clear();
     if (file_path_.empty()) return;
 
-    std::ifstream f(file_path_);
-    if (!f.good()) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
+    std::string raw;
+    if (!read_file_str(file_path_, raw)) return;
+    for_each_line(raw, [&](const std::string& line) {
+        if (line.empty() || line[0] == '#') return;
         std::vector<std::string> cols;
         size_t start = 0;
         while (true) {
@@ -437,7 +427,7 @@ void CategoryStore::load(bool force) {
             cols.push_back(line.substr(start, tab - start));
             start = tab + 1;
         }
-        if (cols.size() < 2 || cols[0].empty()) continue;
+        if (cols.size() < 2 || cols[0].empty()) return;
         Entry e;
         e.rel_path = cols[0];
         e.category = cols[1];
@@ -445,7 +435,7 @@ void CategoryStore::load(bool force) {
         if (cols.size() >= 4) e.series_index = std::strtof(cols[3].c_str(), nullptr);
         if (cols.size() >= 5) e.genres = cols[4];
         entries_[e.rel_path] = std::move(e);
-    }
+    });
     dirty_ = false;
 }
 
@@ -457,21 +447,16 @@ bool CategoryStore::save() {
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
     std::string tmp = file_path_ + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-        f << "# avocado categories v1\n";
+        StrBuf sb;
+        sb.add("# avocado categories v1\n");
         for (const auto& kv : entries_) {
-            f << sanitize_tsv(kv.second.rel_path) << '\t'
-              << sanitize_tsv(kv.second.category) << '\t'
-              << sanitize_tsv(kv.second.series) << '\t'
-              << kv.second.series_index << '\t'
-              << sanitize_tsv(kv.second.genres) << '\n';
+            sb.add(sanitize_tsv(kv.second.rel_path)).ch('\t')
+              .add(sanitize_tsv(kv.second.category)).ch('\t')
+              .add(sanitize_tsv(kv.second.series)).ch('\t')
+              .fmt("%g\t", static_cast<double>(kv.second.series_index))
+              .add(sanitize_tsv(kv.second.genres)).ch('\n');
         }
-        if (!f.good()) {
-            f.close();
+        if (!write_file_str(tmp, sb.str())) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -539,15 +524,14 @@ std::string CategoryStore::resolve_category(const std::string& rel_path, const s
     return "Uncategorized";
 }
 
-LibraryPageResult build_library_page(const PathResolver& paths,
-                                     const BookProgressStore& progress_store,
-                                     LibraryIndex& index,
-                                     const LibraryQuery& query,
-                                     const std::vector<MediaEntry>* pre_scanned_books,
-                                     std::vector<std::string>* out_next_page_covers,
-                                     const std::vector<MediaEntry>* pre_scanned_root_dirs,
-                                     const CategoryStore* categories,
-                                     bool allow_probe) {
+std::vector<LibraryItem> build_library_all(const PathResolver& paths,
+                                           const BookProgressStore& progress_store,
+                                           LibraryIndex& index,
+                                           const LibraryQuery& query,
+                                           const std::vector<MediaEntry>* pre_scanned_books,
+                                           const std::vector<MediaEntry>* pre_scanned_root_dirs,
+                                           const CategoryStore* categories,
+                                           bool allow_probe) {
     index.load();
     const std::string search_lower = ascii_lower(query.search);
     std::vector<LibraryItem> all;
@@ -725,37 +709,65 @@ LibraryPageResult build_library_page(const PathResolver& paths,
             }
             sort_items(all, query);
         } else {
-            // Inside a real subfolder: show nested subfolders (O(N) counts) + books in this folder
+            // Inside a subfolder: derive nested folders & direct books from RAM when pre_scanned_books exists (0 SD I/O!).
             std::string prefix = query.active_subdir + "/";
             std::unordered_map<std::string, int> sub_counts;
+            std::unordered_map<std::string, uint64_t> sub_latest;
+            std::vector<const MediaEntry*> direct_files;
             for (const auto& f : all_files) {
                 if (f.rel_path.rfind(prefix, 0) != 0) continue;
                 std::string tail = f.rel_path.substr(prefix.size());
                 auto slash = tail.find('/');
                 if (slash != std::string::npos) {
-                    sub_counts[query.active_subdir + "/" + tail.substr(0, slash)]++;
+                    std::string sub_rel = query.active_subdir + "/" + tail.substr(0, slash);
+                    sub_counts[sub_rel]++;
+                    sub_latest[sub_rel] = std::max(sub_latest[sub_rel], f.mtime_sec);
+                } else if (pre_scanned_books) {
+                    direct_files.push_back(&f);
                 }
             }
 
-            auto entries = paths.list_books(query.active_subdir);
-            all.reserve(entries.size());
-            std::unordered_set<std::string> seen_subdirs;
-            for (const auto& e : entries) {
-                if (e.is_dir) {
-                    if (!seen_subdirs.insert(e.rel_path).second) continue;
+            if (pre_scanned_books) {
+                all.reserve(sub_counts.size() + direct_files.size());
+                for (const auto& kv : sub_counts) {
                     LibraryItem dir;
                     dir.kind = LibraryItemKind::Folder;
-                    dir.entry = e;
-                    dir.title = e.name;
+                    dir.entry.name = fs::path(kv.first).filename().string();
+                    dir.entry.rel_path = kv.first;
+                    dir.entry.full_path = paths.books_dir() + "/" + kv.first;
+                    dir.entry.is_dir = true;
+                    dir.title = dir.entry.name;
                     dir.author = "Folder";
                     dir.ext_upper = "FOLDER";
-                    auto cit = sub_counts.find(e.rel_path);
-                    dir.child_count = (cit != sub_counts.end()) ? cit->second : 0;
-                    dir.sort_timestamp = e.mtime_sec;
+                    dir.child_count = kv.second;
+                    dir.sort_timestamp = sub_latest[kv.first];
                     if (matches_filters(dir, query, search_lower)) all.push_back(std::move(dir));
-                } else {
-                    LibraryItem it = make_book_item(e, progress_store, index, categories, allow_probe);
+                }
+                for (const MediaEntry* fp : direct_files) {
+                    LibraryItem it = make_book_item(*fp, progress_store, index, categories, allow_probe);
                     if (matches_filters(it, query, search_lower)) all.push_back(std::move(it));
+                }
+            } else {
+                auto entries = paths.list_books(query.active_subdir);
+                all.reserve(entries.size());
+                std::unordered_set<std::string> seen_subdirs;
+                for (const auto& e : entries) {
+                    if (e.is_dir) {
+                        if (!seen_subdirs.insert(e.rel_path).second) continue;
+                        LibraryItem dir;
+                        dir.kind = LibraryItemKind::Folder;
+                        dir.entry = e;
+                        dir.title = e.name;
+                        dir.author = "Folder";
+                        dir.ext_upper = "FOLDER";
+                        auto cit = sub_counts.find(e.rel_path);
+                        dir.child_count = (cit != sub_counts.end()) ? cit->second : 0;
+                        dir.sort_timestamp = e.mtime_sec;
+                        if (matches_filters(dir, query, search_lower)) all.push_back(std::move(dir));
+                    } else {
+                        LibraryItem it = make_book_item(e, progress_store, index, categories, allow_probe);
+                        if (matches_filters(it, query, search_lower)) all.push_back(std::move(it));
+                    }
                 }
             }
             sort_items(all, query);
@@ -763,21 +775,26 @@ LibraryPageResult build_library_page(const PathResolver& paths,
     }
 
     index.save();
+    return all;
+}
 
+LibraryPageResult slice_library_page(const std::vector<LibraryItem>& all,
+                                     int page, int page_size_in,
+                                     std::vector<std::string>* out_next_page_covers) {
     LibraryPageResult res;
     res.total_items = static_cast<int>(all.size());
-    int page_size = std::max(1, query.page_size);
+    const int page_size = std::max(1, page_size_in);
     res.total_pages = std::max(1, (res.total_items + page_size - 1) / page_size);
-    res.page = std::clamp(query.page, 0, res.total_pages - 1);
+    res.page = std::clamp(page, 0, res.total_pages - 1);
     res.has_prev = (res.page > 0);
     res.has_next = (res.page + 1 < res.total_pages);
 
-    int start = res.page * page_size;
-    int end = std::min(res.total_items, start + page_size);
+    const int start = res.page * page_size;
+    const int end = std::min(res.total_items, start + page_size);
     if (start < end) {
         res.items.reserve(static_cast<size_t>(end - start));
         for (int i = start; i < end; ++i) {
-            res.items.push_back(std::move(all[static_cast<size_t>(i)]));
+            res.items.push_back(all[static_cast<size_t>(i)]);
         }
     }
     if (out_next_page_covers) {
@@ -792,6 +809,20 @@ LibraryPageResult build_library_page(const PathResolver& paths,
         }
     }
     return res;
+}
+
+LibraryPageResult build_library_page(const PathResolver& paths,
+                                     const BookProgressStore& progress_store,
+                                     LibraryIndex& index,
+                                     const LibraryQuery& query,
+                                     const std::vector<MediaEntry>* pre_scanned_books,
+                                     std::vector<std::string>* out_next_page_covers,
+                                     const std::vector<MediaEntry>* pre_scanned_root_dirs,
+                                     const CategoryStore* categories,
+                                     bool allow_probe) {
+    auto all = build_library_all(paths, progress_store, index, query,
+                                 pre_scanned_books, pre_scanned_root_dirs, categories, allow_probe);
+    return slice_library_page(all, query.page, query.page_size, out_next_page_covers);
 }
 
 }  // namespace avocado

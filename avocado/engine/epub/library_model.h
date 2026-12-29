@@ -192,7 +192,20 @@ private:
     bool dirty_ = false;
 };
 
-// Pure query engine: builds filtered, sorted, grouped, paginated items for the Library UI.
+// Pure query engine: builds filtered, sorted, grouped items and slices pages in O(1).
+std::vector<LibraryItem> build_library_all(const PathResolver& paths,
+                                           const BookProgressStore& progress_store,
+                                           LibraryIndex& index,
+                                           const LibraryQuery& query,
+                                           const std::vector<MediaEntry>* pre_scanned_books = nullptr,
+                                           const std::vector<MediaEntry>* pre_scanned_root_dirs = nullptr,
+                                           const CategoryStore* categories = nullptr,
+                                           bool allow_probe = true);
+
+LibraryPageResult slice_library_page(const std::vector<LibraryItem>& all,
+                                     int page, int page_size,
+                                     std::vector<std::string>* out_next_page_covers = nullptr);
+
 LibraryPageResult build_library_page(const PathResolver& paths,
                                      const BookProgressStore& progress_store,
                                      LibraryIndex& index,

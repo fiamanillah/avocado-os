@@ -10,7 +10,6 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 namespace fs = std::filesystem;
 
@@ -113,40 +112,28 @@ void AudiobookPlayer::save_resume() const {
     fs::create_directories(settings_dir_ + "/audio", ec);
     std::string dst = resume_file_path(state_.book_dir);
     std::string tmp = dst + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) return;
-        f << "track=" << state_.track_idx << "\n";
-        f << "sec=" << state_.elapsed_sec << "\n";
-        f << "speed=" << state_.speed_x100 << "\n";
-        if (!f.good()) {
-            f.close();
-            fs::remove(tmp, ec);
-            return;
-        }
-    }
-    if (!atomic_replace_file(tmp, dst)) {
+    StrBuf sb;
+    sb.fmt("track=%d\nsec=%d\nspeed=%d\n", state_.track_idx, state_.elapsed_sec, state_.speed_x100);
+    if (!write_file_str(tmp, sb.str()) || !atomic_replace_file(tmp, dst)) {
         fs::remove(tmp, ec);
     }
 }
 
 bool AudiobookPlayer::load_resume(const std::string& key_dir, int& out_track, int& out_sec, int& out_speed) const {
-    std::ifstream f(resume_file_path(key_dir));
-    if (!f.good()) {
+    std::string raw;
+    if (!read_file_str(resume_file_path(key_dir), raw)) {
         std::string legacy = settings_dir_ + "/audio/" + fnv1a_64_hex(fs::path(key_dir).filename().string()) + ".pos";
-        f.open(legacy);
-        if (!f.good()) return false;
+        if (!read_file_str(legacy, raw)) return false;
     }
-    std::string line;
-    while (std::getline(f, line)) {
+    for_each_line(raw, [&](const std::string& line) {
         auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) return;
         std::string k = line.substr(0, eq);
         int v = std::atoi(line.substr(eq + 1).c_str());
         if (k == "track") out_track = std::max(0, v);
         else if (k == "sec") out_sec = std::max(0, v);
         else if (k == "speed") out_speed = std::clamp(v, 75, 200);
-    }
+    });
     return true;
 }
 

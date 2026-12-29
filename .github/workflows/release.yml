@@ -30,7 +30,13 @@ jobs:
             ./firmware/tools/build_firmware.sh
             RISCV_CC=$(which riscv32-esp-elf-gcc) make -C plugins/calculator
             cp plugins/calculator/app.elf build-fw/out/calculator-app.elf
-            cp plugins/calculator/manifest.json build-fw/out/calculator-manifest.json
+            python3 -c '
+import hashlib, json, pathlib
+digest = hashlib.sha256(pathlib.Path("build-fw/out/calculator-app.elf").read_bytes()).hexdigest()
+m = json.loads(pathlib.Path("plugins/calculator/manifest.json").read_text())
+m["sha256"] = digest
+pathlib.Path("build-fw/out/calculator-manifest.json").write_text(json.dumps(m, indent=2) + "\n")
+'
 
       - uses: actions/upload-artifact@v4
         with:

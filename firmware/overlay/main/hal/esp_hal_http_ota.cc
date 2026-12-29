@@ -21,13 +21,87 @@ void apply_http_headers(esp_http_client_handle_t client, const std::vector<std::
     }
 }
 
-std::string url_origin_host(const std::string& url) {
-    auto scheme = url.find("://");
-    size_t start = (scheme == std::string::npos) ? 0 : scheme + 3;
-    size_t end = url.find_first_of(":/?#", start);
-    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
-    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return host;
+void strip_sensitive_redirect_headers(esp_http_client_handle_t client) {
+    esp_http_client_delete_header(client, "Authorization");
+    esp_http_client_delete_header(client, "x-auth-key");
+    esp_http_client_delete_header(client, "x-auth-user");
+    esp_http_client_delete_header(client, "Cookie");
+}
+
+bool open_with_safe_redirects(esp_http_client_handle_t client,
+                              const std::string& orig_url,
+                              const std::string& orig_host,
+                              const std::string* write_body,
+                              int64_t& content_len,
+                              int& status,
+                              std::string* err_out) {
+    const int wlen = write_body ? static_cast<int>(write_body->size()) : 0;
+    esp_err_t err = esp_http_client_open(client, wlen);
+    if (err != ESP_OK) {
+        if (err_out) *err_out = esp_err_to_name(err);
+        return false;
+    }
+    if (write_body && !write_body->empty()) {
+        int wr = esp_http_client_write(client, write_body->data(), static_cast<int>(write_body->size()));
+        if (wr < 0) {
+            if (err_out) *err_out = "http write failed";
+            esp_http_client_close(client);
+            return false;
+        }
+    }
+    content_len = esp_http_client_fetch_headers(client);
+    status = esp_http_client_get_status_code(client);
+
+    int redirs = 0;
+    while ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && redirs < 5) {
+        ++redirs;
+        esp_err_t rerr = esp_http_client_set_redirection(client);
+        if (rerr != ESP_OK) {
+            if (err_out) *err_out = esp_err_to_name(rerr);
+            esp_http_client_close(client);
+            return false;
+        }
+        char url_buf[2048]{};
+        if (esp_http_client_get_url(client, url_buf, sizeof(url_buf)) != ESP_OK ||
+            !is_http_or_https_url(url_buf)) {
+            if (err_out) *err_out = "Invalid redirect URL";
+            esp_http_client_close(client);
+            return false;
+        }
+        if (should_block_https_downgrade(orig_url, url_buf)) {
+            if (err_out) *err_out = "Blocked HTTPS-to-HTTP redirect downgrade";
+            esp_http_client_close(client);
+            return false;
+        }
+        if (should_strip_headers_on_redirect(orig_host, url_buf)) {
+            strip_sensitive_redirect_headers(client);
+        }
+        esp_http_client_close(client);
+        // Switch 301/302/303 to GET without re-sending previous body; keep body only on same-origin 307/308
+        const bool preserve_body = write_body && !write_body->empty() &&
+                                   (status == 307 || status == 308) &&
+                                   !should_strip_headers_on_redirect(orig_host, url_buf);
+        if (!preserve_body && write_body) {
+            esp_http_client_set_method(client, HTTP_METHOD_GET);
+        }
+        rerr = esp_http_client_open(client, preserve_body ? static_cast<int>(write_body->size()) : 0);
+        if (rerr != ESP_OK) {
+            if (err_out) *err_out = esp_err_to_name(rerr);
+            esp_http_client_close(client);
+            return false;
+        }
+        if (preserve_body) {
+            int wr = esp_http_client_write(client, write_body->data(), static_cast<int>(write_body->size()));
+            if (wr < 0) {
+                if (err_out) *err_out = "http write failed";
+                esp_http_client_close(client);
+                return false;
+            }
+        }
+        content_len = esp_http_client_fetch_headers(client);
+        status = esp_http_client_get_status_code(client);
+    }
+    return true;
 }
 
 }  // namespace
@@ -36,6 +110,10 @@ HttpResponse EspHal::http_request(const std::string& method, const std::string& 
                                   const std::vector<std::string>& headers,
                                   const std::string& body) {
     HttpResponse out;
+    if (!is_http_or_https_url(url)) {
+        out.error = "Unsupported URL scheme";
+        return out;
+    }
     PowerNeedHold net_hold(PowerNeed::OtaDownload);
 
     esp_http_client_config_t cfg{};
@@ -44,6 +122,8 @@ HttpResponse EspHal::http_request(const std::string& method, const std::string& 
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.buffer_size = 4096;
     cfg.buffer_size_tx = 2048;
+    cfg.disable_auto_redirect = true;
+    cfg.max_redirection_count = 0;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
@@ -55,24 +135,14 @@ HttpResponse EspHal::http_request(const std::string& method, const std::string& 
     else esp_http_client_set_method(client, HTTP_METHOD_GET);
 
     apply_http_headers(client, headers);
-
-    esp_err_t err = esp_http_client_open(client, static_cast<int>(body.size()));
-    if (err != ESP_OK) {
-        out.error = esp_err_to_name(err);
+    const std::string orig_host = http_url_origin_host(url);
+    int64_t content_len = 0;
+    int status = 0;
+    if (!open_with_safe_redirects(client, url, orig_host, &body, content_len, status, &out.error)) {
         esp_http_client_cleanup(client);
         return out;
     }
-    if (!body.empty()) {
-        int wr = esp_http_client_write(client, body.data(), static_cast<int>(body.size()));
-        if (wr < 0) {
-            out.error = "http write failed";
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            return out;
-        }
-    }
-    int64_t content_len = esp_http_client_fetch_headers(client);
-    out.status_code = esp_http_client_get_status_code(client);
+    out.status_code = status;
 
     std::vector<char> buf(4096);
     constexpr size_t kMaxRespBytes = 512 * 1024;
@@ -81,6 +151,9 @@ HttpResponse EspHal::http_request(const std::string& method, const std::string& 
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return out;
+    }
+    if (content_len > 0) {
+        out.body.reserve(static_cast<size_t>(content_len));
     }
     while (out.body.size() < kMaxRespBytes) {
         int n = esp_http_client_read(client, buf.data(), static_cast<int>(buf.size()));
@@ -106,6 +179,10 @@ bool EspHal::http_download_file(const std::string& url,
                                 std::string* err_out,
                                 TransferProgressCb progress_cb,
                                 const std::atomic<bool>* cancel_flag) {
+    if (!is_http_or_https_url(url)) {
+        if (err_out) *err_out = "Unsupported URL scheme";
+        return false;
+    }
     PowerNeedHold net_hold(PowerNeed::OtaDownload);
     FILE* fp = std::fopen(dest_path.c_str(), "wb");
     if (!fp) {
@@ -118,6 +195,7 @@ bool EspHal::http_download_file(const std::string& url,
     cfg.timeout_ms = 30000;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.buffer_size = kHttpDownloadChunkBytes;
+    cfg.buffer_size_tx = 2048;
     cfg.disable_auto_redirect = true;
     cfg.max_redirection_count = 0;
 
@@ -128,49 +206,14 @@ bool EspHal::http_download_file(const std::string& url,
         return false;
     }
     apply_http_headers(client, headers);
-    const std::string orig_host = url_origin_host(url);
-
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        if (err_out) *err_out = esp_err_to_name(err);
+    const std::string orig_host = http_url_origin_host(url);
+    int64_t content_len = 0;
+    int status = 0;
+    if (!open_with_safe_redirects(client, url, orig_host, nullptr, content_len, status, err_out)) {
         esp_http_client_cleanup(client);
         std::fclose(fp);
         std::remove(dest_path.c_str());
         return false;
-    }
-
-    int64_t content_len = esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
-    // Handle HTTP 301/302/303/307/308 redirects explicitly and drop Authorization on cross-host hops
-    int redirs = 0;
-    while ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && redirs < 5) {
-        ++redirs;
-        esp_err_t rerr = esp_http_client_set_redirection(client);
-        if (rerr != ESP_OK) {
-            if (err_out) *err_out = esp_err_to_name(rerr);
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            std::fclose(fp);
-            std::remove(dest_path.c_str());
-            return false;
-        }
-        char url_buf[2048]{};
-        if (esp_http_client_get_url(client, url_buf, sizeof(url_buf)) != ESP_OK ||
-            url_origin_host(url_buf) != orig_host) {
-            esp_http_client_delete_header(client, "Authorization");
-        }
-        esp_http_client_close(client);
-        rerr = esp_http_client_open(client, 0);
-        if (rerr != ESP_OK) {
-            if (err_out) *err_out = esp_err_to_name(rerr);
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
-            std::fclose(fp);
-            std::remove(dest_path.c_str());
-            return false;
-        }
-        content_len = esp_http_client_fetch_headers(client);
-        status = esp_http_client_get_status_code(client);
     }
 
     if (status < 200 || status >= 300) {
@@ -354,6 +397,30 @@ bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
         std::fclose(fp);
         if (err_out) *err_out = "OTA image project mismatch or invalid app descriptor";
         return false;
+    }
+    if (have_running) {
+        if (new_desc.secure_version < running_desc.secure_version) {
+            std::fclose(fp);
+            if (err_out) *err_out = "Blocked firmware security rollback";
+            return false;
+        }
+        auto parse_semver = [](const char* s, uint32_t& maj, uint32_t& min, uint32_t& pat) -> bool {
+            if (!s) return false;
+            while (*s == 'v' || *s == 'V') ++s;
+            return std::sscanf(s, "%lu.%lu.%lu", reinterpret_cast<unsigned long*>(&maj),
+                               reinterpret_cast<unsigned long*>(&min),
+                               reinterpret_cast<unsigned long*>(&pat)) == 3;
+        };
+        uint32_t nm = 0, nn = 0, np = 0, rm = 0, rn = 0, rp = 0;
+        if (parse_semver(new_desc.version, nm, nn, np) &&
+            parse_semver(running_desc.version, rm, rn, rp)) {
+            const bool downgrade = (nm < rm) || (nm == rm && nn < rn) || (nm == rm && nn == rn && np < rp);
+            if (downgrade) {
+                std::fclose(fp);
+                if (err_out) *err_out = "Blocked firmware version downgrade";
+                return false;
+            }
+        }
     }
     std::fseek(fp, 0, SEEK_SET);
 

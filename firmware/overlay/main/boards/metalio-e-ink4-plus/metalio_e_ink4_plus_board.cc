@@ -146,88 +146,9 @@ void AvocadoFlushFactoryVcomCache() {
     ESP_LOGW(TAG, "Cached panel_cal to NVS (vcom_mv=%d probe_done=1)", IsValidFactoryVcomMv(mv) ? mv : 0);
 }
 
-class MetalioEInk4PlusBoard : public WifiBoard {
+class MetalioEInk4PlusBoard final : public WifiBoard {
 public:
-    MetalioEInk4PlusBoard() {
-        if (!EpdPanel_Init()) {
-            ESP_LOGE(TAG, "epd init fail");
-            return;
-        }
-        SdmmcStorage_Init();
-        if (!TouchFirmware_UpgradeOnBoot()) {
-            ESP_LOGW(TAG, "touch upgrade skipped; continuing with touch probe");
-        }
-        static const power_i2c_t s_power_bus = {I2C_NUM_1, shared_i2c_bus_lock, shared_i2c_bus_unlock,
-                                               shared_i2c_bus_device_locked};
-        FirmwareCreateTask(
-            [](void* arg) {
-                (void)BatteryGauge::GetInstance().Begin(static_cast<const power_i2c_t*>(arg));
-                vTaskDelete(nullptr);
-            },
-            "bq_init", 4096, const_cast<power_i2c_t*>(&s_power_bus), 2, nullptr, 0, 0);
-        ChargerControl_Init(&s_power_bus, "charger", "current_ma");
-
-        auto& fl = Frontlight::GetInstance();
-        fl.Init(FL_COOL_PIN, FL_WARM_PIN);
-        fl.SetOutputDeferred(false);
-        ApplySavedFrontlight();
-
-        NtpServer::GetInstance().Initialize();
-        RtcService_Init();
-        Accelerometer_Init(&s_power_bus, SubscribeAccelIrq);
-        Accelerometer_SetReadingTracking(false, false);
-        touch_input_init();
-        display_ = DisplaySetup_Create(/*cellular_hardware=*/false);
-
-        if (epd_board_adapter_ioexp_ok()) {
-            Vibration_Init({
-                .drive = VibrationDrive::Pwm,
-                .output = VibrationOutput::ExpandedPin,
-                .gpio = GPIO_NUM_NC,
-                .active_high = true,
-                .write_expanded = epd_board_adapter_motor_set,
-                .feedback_pulse_ms = BOARD_VIBRATION_FEEDBACK_PULSE_MS,
-                .pulse_ms = VIBRATION_MOTOR_PULSE_MS,
-            });
-        }
-        WifiConfigStorage_Init();
-        ExpanderButtonInput_Init();
-        PowerPolicy::GetInstance().Init(this);
-
-        if (display_ != nullptr) {
-            DisplaySetup_SetSystemReady(display_);
-        }
-        int cached_vcom = 0;
-        int probe_done = 0;
-        {
-            Settings cal_settings("panel_cal", false);
-            cached_vcom = static_cast<int>(cal_settings.GetInt("vcom_mv", 0));
-            probe_done = static_cast<int>(cal_settings.GetInt("probe_done", 0));
-        }
-        if (IsValidFactoryVcomMv(cached_vcom)) {
-            s_factory_vcom_mv.store(cached_vcom, std::memory_order_release);
-            EpdSetVcomMv(cached_vcom);
-            ESP_LOGW(TAG, "Applied cached factory VCOM: %d mV (BT/PanelVcom skipped)", cached_vcom);
-        } else if (probe_done != 0) {
-            EpdSetVcomMv(-1600);
-            ESP_LOGW(TAG, "Factory VCOM already probed (using -1600 mV; BT/PanelVcom skipped)");
-        } else {
-            // First boot only: bring up BT rail + UART1 so PanelVcomInit can read AT+RDATA=470.
-            // Note: never send AT+MODE=4 on this board (dead UART until rail reset).
-            if (!epd_board_adapter_bt_rail_is_on()) {
-                epd_board_adapter_bt_rail_set(true);
-                vTaskDelay(pdMS_TO_TICKS(80));
-            }
-            epd_board_adapter_audio_route_set(false);
-            BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, SharedBtUartObserver,
-                                 "METALIO-E-INK4-PLUS"},
-                                nullptr);
-            PanelVcomInit({ApplyFactoryVcom, EpdGetVcomMv, UiNotifyPanelVcom, EnableSavedBlackDepth});
-        }
-        ESP_LOGI(TAG, "board ready (Wi-Fi only, no camera/cellular): display=%s sd=%s gauge=%s",
-                 display_ ? "ok" : "FAIL", SdmmcStorage_Ok() ? "ok" : "FAIL",
-                 BatteryGauge::GetInstance().IsReady() ? "ok" : "N/A");
-    }
+    MetalioEInk4PlusBoard();
 
     void OnNetworkTimeSynced() override {
         TimeServiceStoreRtc();
@@ -258,5 +179,86 @@ public:
 private:
     Display* display_ = nullptr;
 };
+
+MetalioEInk4PlusBoard::MetalioEInk4PlusBoard() {
+    if (!EpdPanel_Init()) {
+        ESP_LOGE(TAG, "epd init fail");
+        return;
+    }
+    SdmmcStorage_Init();
+    if (!TouchFirmware_UpgradeOnBoot()) {
+        ESP_LOGW(TAG, "touch upgrade skipped; continuing with touch probe");
+    }
+    static const power_i2c_t s_power_bus = {I2C_NUM_1, shared_i2c_bus_lock, shared_i2c_bus_unlock,
+                                           shared_i2c_bus_device_locked};
+    FirmwareCreateTask(
+        [](void* arg) {
+            (void)BatteryGauge::GetInstance().Begin(static_cast<const power_i2c_t*>(arg));
+            vTaskDelete(nullptr);
+        },
+        "bq_init", 4096, const_cast<power_i2c_t*>(&s_power_bus), 2, nullptr, 0, 0);
+    ChargerControl_Init(&s_power_bus, "charger", "current_ma");
+
+    auto& fl = Frontlight::GetInstance();
+    fl.Init(FL_COOL_PIN, FL_WARM_PIN);
+    fl.SetOutputDeferred(false);
+    ApplySavedFrontlight();
+
+    NtpServer::GetInstance().Initialize();
+    RtcService_Init();
+    Accelerometer_Init(&s_power_bus, SubscribeAccelIrq);
+    Accelerometer_SetReadingTracking(false, false);
+    touch_input_init();
+    display_ = DisplaySetup_Create(/*cellular_hardware=*/false);
+
+    if (epd_board_adapter_ioexp_ok()) {
+        Vibration_Init({
+            .drive = VibrationDrive::Pwm,
+            .output = VibrationOutput::ExpandedPin,
+            .gpio = GPIO_NUM_NC,
+            .active_high = true,
+            .write_expanded = epd_board_adapter_motor_set,
+            .feedback_pulse_ms = BOARD_VIBRATION_FEEDBACK_PULSE_MS,
+            .pulse_ms = VIBRATION_MOTOR_PULSE_MS,
+        });
+    }
+    WifiConfigStorage_Init();
+    ExpanderButtonInput_Init();
+    PowerPolicy::GetInstance().Init(this);
+
+    if (display_ != nullptr) {
+        DisplaySetup_SetSystemReady(display_);
+    }
+    int cached_vcom = 0;
+    int probe_done = 0;
+    {
+        Settings cal_settings("panel_cal", false);
+        cached_vcom = static_cast<int>(cal_settings.GetInt("vcom_mv", 0));
+        probe_done = static_cast<int>(cal_settings.GetInt("probe_done", 0));
+    }
+    if (IsValidFactoryVcomMv(cached_vcom)) {
+        s_factory_vcom_mv.store(cached_vcom, std::memory_order_release);
+        EpdSetVcomMv(cached_vcom);
+        ESP_LOGW(TAG, "Applied cached factory VCOM: %d mV (BT/PanelVcom skipped)", cached_vcom);
+    } else if (probe_done != 0) {
+        EpdSetVcomMv(-1600);
+        ESP_LOGW(TAG, "Factory VCOM already probed (using -1600 mV; BT/PanelVcom skipped)");
+    } else {
+        // First boot only: bring up BT rail + UART1 so PanelVcomInit can read AT+RDATA=470.
+        // Note: never send AT+MODE=4 on this board (dead UART until rail reset).
+        if (!epd_board_adapter_bt_rail_is_on()) {
+            epd_board_adapter_bt_rail_set(true);
+            vTaskDelay(pdMS_TO_TICKS(80));
+        }
+        epd_board_adapter_audio_route_set(false);
+        BluetoothAudio_Init({UART_NUM_1, false, epd_board_adapter_pa_set, SharedBtUartObserver,
+                             "METALIO-E-INK4-PLUS"},
+                            nullptr);
+        PanelVcomInit({ApplyFactoryVcom, EpdGetVcomMv, UiNotifyPanelVcom, EnableSavedBlackDepth});
+    }
+    ESP_LOGI(TAG, "board ready (Wi-Fi only, no camera/cellular): display=%s sd=%s gauge=%s",
+             display_ ? "ok" : "FAIL", SdmmcStorage_Ok() ? "ok" : "FAIL",
+             BatteryGauge::GetInstance().IsReady() ? "ok" : "N/A");
+}
 
 DECLARE_BOARD(MetalioEInk4PlusBoard);

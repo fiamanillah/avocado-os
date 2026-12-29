@@ -81,7 +81,15 @@ def main() -> int:
         ws_h = (stage / "components" / "esp-wifi-connect" / "include" / "wifi_station.h").read_text(encoding="utf-8")
         ws_cc = (stage / "components" / "esp-wifi-connect" / "wifi_station.cc").read_text(encoding="utf-8")
         assert "ConnectDirect(" in ws_h and "WifiStation::ConnectDirect(" in ws_cc
+        assert "StopBackgroundScanTimer(" in ws_h and "WifiStation::StopBackgroundScanTimer(" in ws_cc
+        assert "WIFI_EVENT_DISCONNECTED_BIT" in ws_cc and "compat_fallback" in ws_cc
+        assert "WIFI_PROTOCOL_11AX" in ws_cc
         assert "WPA3_SAE_PWE_BOTH" in ws_cc and "pmf_cfg.capable = true" in ws_cc
+        sm_cc = (stage / "components" / "esp-wifi-connect" / "ssid_manager.cc").read_text(encoding="utf-8")
+        assert "CloudZao-Test" not in sm_cc
+        assert "if (!write_(text))" not in sm_cc
+        bta_cc = (stage / "main" / "boards" / "common" / "audio" / "bluetooth" / "bluetooth_audio.cc").read_text(encoding="utf-8")
+        assert "RecoverUnresponsiveChip" not in bta_cc
 
         # 5. Verify CMakelists & every source listed in avocado_sources.cmake exists in stage
         av_cmake = (stage / "main" / "avocado_sources.cmake").read_text(encoding="utf-8")

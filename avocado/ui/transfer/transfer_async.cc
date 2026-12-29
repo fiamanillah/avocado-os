@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -189,7 +188,7 @@ void AvocadoApp::start_storage_stats_async() {
 
 void AvocadoApp::start_library_probe_async(bool refresh_dir_scan, bool open_library_on_done) {
     if (library_probe_job_.active.load(std::memory_order_relaxed)) {
-        if (open_library_on_done) library_probe_job_.open_library_on_done = true;
+        if (open_library_on_done) library_probe_job_.open_library_on_done.store(true, std::memory_order_release);
         return;
     }
     if (library_probe_job_.worker.joinable()) library_probe_job_.worker.join();
@@ -217,7 +216,7 @@ void AvocadoApp::start_library_probe_async(bool refresh_dir_scan, bool open_libr
     library_probe_job_.cancel.store(false, std::memory_order_relaxed);
     library_probe_job_.active.store(true, std::memory_order_relaxed);
     library_probe_job_.done.store(false, std::memory_order_relaxed);
-    library_probe_job_.open_library_on_done = open_library_on_done;
+    library_probe_job_.open_library_on_done.store(open_library_on_done, std::memory_order_release);
     library_probe_job_.refresh_dir_scan = refresh_dir_scan;
     library_probe_job_.input_books = std::move(uncached);
     library_probe_job_.scanned_books.clear();
@@ -255,6 +254,146 @@ void AvocadoApp::start_library_probe_async(bool refresh_dir_scan, bool open_libr
     });
 }
 
+void AvocadoApp::start_plugin_catalog_fetch_async() {
+    if (plugin_job_.active.load(std::memory_order_relaxed)) return;
+    if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
+    if (is_power_saver()) set_power_mode(CpuPowerMode::Normal);
+    plugin_job_.cancel.store(false, std::memory_order_relaxed);
+    plugin_job_.active.store(true, std::memory_order_relaxed);
+    plugin_job_.done.store(false, std::memory_order_relaxed);
+    plugin_job_.kind = 0;
+    plugin_job_.ok = false;
+    plugin_job_.catalog.clear();
+    plugin_job_.status.clear();
+    plugin_status_ = "Fetching plugin catalog from GitHub…";
+    if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
+        show_screen(ScreenId::Calculator, -1, false);
+    }
+    plugin_job_.worker = std::thread([this]() {
+        bool turned_on = false;
+        if (!ensure_wifi_connected_brief(turned_on)) {
+            plugin_job_.status = "Wi-Fi not connected.";
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
+        auto r = hal_.http_request("GET",
+            "https://raw.githubusercontent.com/fiamanillah/avocado-os/main/plugins/plugins.json",
+            {{"User-Agent: AvocadoOS"}}, "");
+        if (turned_on) hal_.set_wifi_enabled(false);
+        if (plugin_job_.cancel.load(std::memory_order_relaxed)) {
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
+        if (r.status_code >= 200 && r.status_code < 300) {
+            plugin_job_.catalog = PluginManager::parse_catalog_json(r.body);
+            plugin_job_.ok = true;
+            plugin_job_.status = "Found " + std::to_string(plugin_job_.catalog.size()) + " plugin(s) on GitHub.";
+        } else {
+            plugin_job_.status = !r.error.empty()
+                                     ? ("GitHub fetch failed: " + r.error)
+                                     : ("GitHub fetch failed (HTTP " + std::to_string(r.status_code) + ").");
+        }
+        plugin_job_.done.store(true, std::memory_order_release);
+    });
+}
+
+void AvocadoApp::start_plugin_install_async(const RemotePluginEntry& plugin) {
+    if (plugin_job_.active.load(std::memory_order_relaxed)) return;
+    if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
+    if (is_power_saver()) set_power_mode(CpuPowerMode::Normal);
+    plugin_job_.cancel.store(false, std::memory_order_relaxed);
+    plugin_job_.active.store(true, std::memory_order_relaxed);
+    plugin_job_.done.store(false, std::memory_order_relaxed);
+    plugin_job_.kind = 1;
+    plugin_job_.ok = false;
+    plugin_job_.status.clear();
+    plugin_status_ = "Downloading " + plugin.name + "…";
+    if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
+        show_screen(ScreenId::Calculator, -1, false);
+    }
+    const std::string apps_dir = paths_.apps_dir();
+    const std::string tmp_elf = paths_.cache_dir() + "/plugin_dl.elf";
+    plugin_job_.worker = std::thread([this, plugin, apps_dir, tmp_elf]() {
+        bool turned_on = false;
+        auto finish_wifi = [&]() {
+            if (turned_on) hal_.set_wifi_enabled(false);
+        };
+        if (!ensure_wifi_connected_brief(turned_on)) {
+            plugin_job_.status = "Wi-Fi not connected.";
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
+        std::string mj = "{\"id\":\"" + json_escape(plugin.id) + "\",\"name\":\"" +
+                         json_escape(plugin.name) + "\",\"version\":\"" + json_escape(plugin.version) +
+                         "\",\"description\":\"" + json_escape(plugin.description) +
+                         "\",\"entry\":\"app.elf\"";
+        if (is_valid_sha256_hex(plugin.sha256)) mj += ",\"sha256\":\"" + json_escape(plugin.sha256) + "\"";
+        mj += "}";
+        if (!plugin.manifest_url.empty()) {
+            auto mr = hal_.http_request("GET", plugin.manifest_url, {{"User-Agent: AvocadoOS"}}, "");
+            if (mr.status_code >= 200 && mr.status_code < 300 && !mr.body.empty()) {
+                std::string m_sha;
+                const bool has_m_sha = json_extract_str(mr.body, "sha256", m_sha) && is_valid_sha256_hex(m_sha);
+                if (is_valid_sha256_hex(plugin.sha256)) {
+                    if (has_m_sha && !ct_equal_hex(m_sha, plugin.sha256)) {
+                        finish_wifi();
+                        plugin_job_.status = "Manifest SHA-256 mismatch with catalog.";
+                        plugin_job_.done.store(true, std::memory_order_release);
+                        return;
+                    }
+                    mj = mr.body;
+                    if (!has_m_sha) {
+                        const size_t rb = mj.rfind('}');
+                        if (rb != std::string::npos) {
+                            mj.insert(rb, ",\"sha256\":\"" + json_escape(plugin.sha256) + "\"");
+                        }
+                    }
+                } else {
+                    mj = mr.body;
+                }
+            }
+        }
+        std::string check_sha;
+        if (!json_extract_str(mj, "sha256", check_sha) || !is_valid_sha256_hex(check_sha)) {
+            finish_wifi();
+            plugin_job_.status = "Plugin manifest missing valid SHA-256 digest.";
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
+        std::string err;
+        const bool dl_ok = hal_.http_download_file(plugin.elf_url, {{"User-Agent: AvocadoOS"}},
+                                                   tmp_elf, &err, nullptr, &plugin_job_.cancel);
+        finish_wifi();
+        if (!dl_ok || plugin_job_.cancel.load(std::memory_order_relaxed)) {
+            std::remove(tmp_elf.c_str());
+            plugin_job_.status = plugin_job_.cancel.load(std::memory_order_relaxed)
+                                     ? "Download cancelled."
+                                     : ("Download failed: " + err);
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
+        std::string elf_bytes;
+        if (!read_file_str(tmp_elf, elf_bytes, 512u * 1024u)) {
+            std::error_code ec;
+            if (fs::exists(tmp_elf, ec) && fs::file_size(tmp_elf, ec) > 512u * 1024u) {
+                err = "Plugin ELF exceeds 512 KB limit";
+            }
+        }
+        std::remove(tmp_elf.c_str());
+        if (!err.empty()) {
+            plugin_job_.status = err;
+        } else if (elf_bytes.empty()) {
+            plugin_job_.status = "Downloaded plugin ELF was empty or unreadable";
+        } else if (PluginManager::install_files(apps_dir, plugin.id, mj, elf_bytes, &err)) {
+            plugin_job_.ok = true;
+            plugin_job_.status = "Installed " + plugin.name + " to /apps/" + plugin.id;
+        } else {
+            plugin_job_.status = err;
+        }
+        plugin_job_.done.store(true, std::memory_order_release);
+    });
+}
+
 void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
     // 0a. Async microSD storage scan completion
     if (storage_stats_job_.done.exchange(false, std::memory_order_acquire)) {
@@ -274,27 +413,75 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
         if (library_probe_job_.worker.joinable()) library_probe_job_.worker.join();
         library_probe_job_.active.store(false, std::memory_order_relaxed);
         const bool was_cancelled = library_probe_job_.cancel.load(std::memory_order_relaxed);
-        const bool open_lib = library_probe_job_.open_library_on_done && !was_cancelled;
+        const bool open_lib = library_probe_job_.open_library_on_done.exchange(false, std::memory_order_acq_rel) && !was_cancelled;
         const bool had_probes = !library_probe_job_.probed.empty();
+        bool list_changed = had_probes;
         if (!was_cancelled) {
-            std::lock_guard<std::mutex> lk(companion_mu_);
-            if (library_probe_job_.refresh_dir_scan) {
-                cached_library_books_ = std::move(library_probe_job_.scanned_books);
-                cached_library_root_dirs_ = std::move(library_probe_job_.scanned_root_dirs);
-                library_index_.prune_missing(cached_library_books_);
-                library_cache_valid_ = true;
+            {
+                std::lock_guard<std::mutex> lk(companion_mu_);
+                if (library_probe_job_.refresh_dir_scan) {
+                    if (cached_library_books_.size() != library_probe_job_.scanned_books.size()) {
+                        list_changed = true;
+                    } else {
+                        for (size_t i = 0; i < cached_library_books_.size(); ++i) {
+                            if (cached_library_books_[i].full_path != library_probe_job_.scanned_books[i].full_path ||
+                                cached_library_books_[i].size_bytes != library_probe_job_.scanned_books[i].size_bytes ||
+                                cached_library_books_[i].mtime_sec != library_probe_job_.scanned_books[i].mtime_sec) {
+                                list_changed = true;
+                                break;
+                            }
+                        }
+                    }
+                    cached_library_books_ = std::move(library_probe_job_.scanned_books);
+                    cached_library_root_dirs_ = std::move(library_probe_job_.scanned_root_dirs);
+                    for (const auto& b : cached_library_books_) {
+                        if (!b.is_dir) cover_cache_.register_signature(b.full_path, b.size_bytes, b.mtime_sec);
+                    }
+                    library_index_.prune_missing(cached_library_books_);
+                    library_cache_valid_ = true;
+                    library_total_items_ = static_cast<int>(cached_library_books_.size());
+                }
+                for (const auto& p : library_probe_job_.probed) {
+                    library_index_.put_probed(p.full_path, p.size_bytes, p.mtime_sec, p.meta);
+                }
+                library_index_.save();
+                if (list_changed) invalidate_library_sorted_cache();
             }
-            for (const auto& p : library_probe_job_.probed) {
-                library_index_.put_probed(p.full_path, p.size_bytes, p.mtime_sec, p.meta);
-            }
-            library_index_.save();
+            // Automatically warm missing covers in background once library index finishes syncing
+            queue_uncached_media_precache();
         }
         library_probe_job_.probed.clear();
         if (open_lib && screen_ == ScreenId::Loading) {
             show_screen(ScreenId::Library, -1, false);
-        } else if (!was_cancelled && had_probes && screen_ == ScreenId::Library) {
+        } else if (!was_cancelled && list_changed && screen_ == ScreenId::Library) {
             show_screen(ScreenId::Library, -1, false);
         }
+    }
+
+    // 0c. Async GitHub plugin catalog / installer completion
+    if (plugin_job_.done.exchange(false, std::memory_order_acquire)) {
+        if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
+        plugin_job_.active.store(false, std::memory_order_relaxed);
+        const bool was_cancelled = plugin_job_.cancel.load(std::memory_order_relaxed);
+        if (!was_cancelled) {
+            if (plugin_job_.kind == 0 && plugin_job_.ok) {
+                remote_plugins_ = std::move(plugin_job_.catalog);
+                plugins_page_ = 0;
+            }
+            if (plugin_job_.kind == 1 && plugin_job_.ok) {
+                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+                haptic(HapticEvent::Confirm, HapticSource::Any);
+            }
+            if (!plugin_job_.status.empty()) plugin_status_ = plugin_job_.status;
+            if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
+                show_screen(ScreenId::Calculator, -1, false);
+            } else if (apps_drawer_open() && apps_drawer_body_) {
+                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+                lv_obj_clean(apps_drawer_body_);
+                render_apps_drawer_body();
+            }
+        }
+        plugin_job_.catalog.clear();
     }
 
     // 1. Async Wi-Fi scan completion

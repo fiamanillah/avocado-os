@@ -12,6 +12,7 @@ struct PluginInfo {
     std::string description;
     std::string elf_path;
     std::string dir_path;
+    std::string sha256;
 };
 
 struct RemotePluginEntry {
@@ -21,6 +22,7 @@ struct RemotePluginEntry {
     std::string description;
     std::string elf_url;
     std::string manifest_url;
+    std::string sha256;
 };
 
 class PluginManager {

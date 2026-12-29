@@ -7,7 +7,6 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -27,15 +26,15 @@ std::string WebDropServer::auto_dest_for_filename(const std::string& filename) {
 bool WebDropServer::validate_file_suitability(const std::string& dest, const std::string& filename,
                                               const std::string& path_on_disk, std::string& out_note) {
     std::string ext = lower_ext(filename);
-    std::ifstream f(path_on_disk, std::ios::binary);
-    if (!f.good()) {
+    std::FILE* fp = std::fopen(path_on_disk.c_str(), "rb");
+    if (!fp) {
         out_note = "Could not read uploaded file";
         return false;
     }
     unsigned char hdr[16] = {};
-    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    std::streamsize n = f.gcount();
-    if (n <= 0) {
+    const size_t n = std::fread(hdr, 1, sizeof(hdr), fp);
+    std::fclose(fp);
+    if (n == 0) {
         out_note = "Empty file rejected";
         return false;
     }
@@ -49,7 +48,7 @@ bool WebDropServer::validate_file_suitability(const std::string& dest, const std
         return false;
     }
     if (ext == ".txt") {
-        for (std::streamsize i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             if (hdr[i] == 0) {
                 out_note = "Unsuitable TXT (binary data detected)";
                 return false;
@@ -69,7 +68,7 @@ bool WebDropServer::validate_file_suitability(const std::string& dest, const std
         return false;
     }
     if (ext == ".m3u" || ext == ".m3u8") {
-        for (std::streamsize i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             if (hdr[i] == 0) {
                 out_note = "Unsuitable playlist (binary data detected)";
                 return false;

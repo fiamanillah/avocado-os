@@ -68,12 +68,7 @@ class AvocadoApp : Application(), ImageLoaderFactory {
     private fun isPrivateDeviceHost(host: String): Boolean {
         val configured = wifiHostProvider().trim()
         if (configured.isNotEmpty() && host.equals(configured, ignoreCase = true)) return true
-        if (host.startsWith("192.168.") || host.startsWith("10.")) return true
-        if (host.startsWith("172.")) {
-            val second = host.removePrefix("172.").substringBefore('.').toIntOrNull()
-            return second != null && second in 16..31
-        }
-        return false
+        return com.avocado.companion.data.sync.PosCodec.isLocalOrLanHost("http://$host")
     }
 
     override fun newImageLoader(): ImageLoader {

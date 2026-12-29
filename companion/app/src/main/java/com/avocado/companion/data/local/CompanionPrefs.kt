@@ -15,12 +15,16 @@ data class ReaderPrefs(
     val fontSizeSp: Float = 18f,
     val lineHeightMult: Float = 1.55f,
     val useSerif: Boolean = true,
+    val fontId: String = "SERIF", // SERIF | LITERARY | SANS | MONO
     val marginMode: Int = 1, // 0=Compact, 1=Balanced, 2=Wide
     val justified: Boolean = false,
     val pagedMode: Boolean = true,
     val keepScreenOn: Boolean = true,
     val volumeKeysTurn: Boolean = false,
-    val brightness: Float = -1f // <0 uses system brightness
+    val brightness: Float = -1f, // <0 uses system brightness
+    val warmTint: Float = 0f, // 0f..0.45f Night Light amber filter
+    val showRunningHeader: Boolean = true,
+    val showTimeLeft: Boolean = true
 )
 
 data class ReaderBookmark(
@@ -37,7 +41,7 @@ data class ReaderBookmark(
 class CompanionPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("avocado_prefs", Context.MODE_PRIVATE)
 
-    private fun encryptSecret(plain: String): String {
+    private fun encryptSecret(plain: String): String? {
         if (plain.isEmpty()) return ""
         return runCatching {
             val alias = "avocado_prefs_secret_v1"
@@ -61,7 +65,17 @@ class CompanionPrefs(context: Context) {
             val iv = android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP)
             val ct = android.util.Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
             "encv1:$iv:$ct"
-        }.getOrElse { plain }
+        }.getOrNull()
+    }
+
+    private fun putEncryptedSecret(ed: android.content.SharedPreferences.Editor, key: String, plain: String) {
+        if (plain.isEmpty()) {
+            ed.putString(key, "")
+            return
+        }
+        val enc = encryptSecret(plain)
+        if (enc != null) ed.putString(key, enc)
+        else ed.remove(key)
     }
 
     private fun decryptSecret(stored: String?): String {
@@ -86,7 +100,11 @@ class CompanionPrefs(context: Context) {
 
     var wifiToken: String
         get() = decryptSecret(prefs.getString("wifi_token", ""))
-        set(v) = prefs.edit().putString("wifi_token", encryptSecret(v)).apply()
+        set(v) {
+            val ed = prefs.edit()
+            putEncryptedSecret(ed, "wifi_token", v)
+            ed.apply()
+        }
 
     var usbTreeUri: Uri?
         get() = prefs.getString("usb_tree_uri", null)?.let { Uri.parse(it) }
@@ -155,14 +173,14 @@ class CompanionPrefs(context: Context) {
             .filter { it.isNotBlank() }
             .distinct()
             .take(5)
-        prefs.edit()
+        val ed = prefs.edit()
             .putBoolean("kosync_enabled", cfg.enabled)
             .putString("kosync_url", cfg.serverUrl)
             .putString("kosync_user", cfg.user)
-            .putString("kosync_pass", encryptSecret(cfg.pass))
             .putBoolean("kosync_match_filename", cfg.matchByFilename)
             .putString("kosync_url_history", updatedHist.joinToString("\n"))
-            .apply()
+        putEncryptedSecret(ed, "kosync_pass", cfg.pass)
+        ed.apply()
         return updatedHist
     }
 
@@ -213,18 +231,25 @@ class CompanionPrefs(context: Context) {
         return if (savedCh == ch && savedPct == pct) savedFrac else null
     }
 
-    fun loadReaderPrefs(): ReaderPrefs = ReaderPrefs(
-        themeId = prefs.getString("rp_theme", "PAPER") ?: "PAPER",
-        fontSizeSp = prefs.getFloat("rp_font_sp", 18f),
-        lineHeightMult = prefs.getFloat("rp_line_h", 1.55f),
-        useSerif = prefs.getBoolean("rp_serif", true),
-        marginMode = prefs.getInt("rp_margin", 1),
-        justified = prefs.getBoolean("rp_justify", false),
-        pagedMode = prefs.getBoolean("rp_paged", true),
-        keepScreenOn = prefs.getBoolean("rp_keep_on", true),
-        volumeKeysTurn = prefs.getBoolean("rp_vol_turn", false),
-        brightness = prefs.getFloat("rp_bright", -1f)
-    )
+    fun loadReaderPrefs(): ReaderPrefs {
+        val serif = prefs.getBoolean("rp_serif", true)
+        return ReaderPrefs(
+            themeId = prefs.getString("rp_theme", "PAPER") ?: "PAPER",
+            fontSizeSp = prefs.getFloat("rp_font_sp", 18f),
+            lineHeightMult = prefs.getFloat("rp_line_h", 1.55f),
+            useSerif = serif,
+            fontId = prefs.getString("rp_font_id", if (serif) "SERIF" else "SANS") ?: "SERIF",
+            marginMode = prefs.getInt("rp_margin", 1),
+            justified = prefs.getBoolean("rp_justify", false),
+            pagedMode = prefs.getBoolean("rp_paged", true),
+            keepScreenOn = prefs.getBoolean("rp_keep_on", true),
+            volumeKeysTurn = prefs.getBoolean("rp_vol_turn", false),
+            brightness = prefs.getFloat("rp_bright", -1f),
+            warmTint = prefs.getFloat("rp_warm_tint", 0f),
+            showRunningHeader = prefs.getBoolean("rp_running_hdr", true),
+            showTimeLeft = prefs.getBoolean("rp_time_left", true)
+        )
+    }
 
     fun saveReaderPrefs(rp: ReaderPrefs) {
         prefs.edit()
@@ -232,13 +257,45 @@ class CompanionPrefs(context: Context) {
             .putFloat("rp_font_sp", rp.fontSizeSp)
             .putFloat("rp_line_h", rp.lineHeightMult)
             .putBoolean("rp_serif", rp.useSerif)
+            .putString("rp_font_id", rp.fontId)
             .putInt("rp_margin", rp.marginMode)
             .putBoolean("rp_justify", rp.justified)
             .putBoolean("rp_paged", rp.pagedMode)
             .putBoolean("rp_keep_on", rp.keepScreenOn)
             .putBoolean("rp_vol_turn", rp.volumeKeysTurn)
             .putFloat("rp_bright", rp.brightness)
+            .putFloat("rp_warm_tint", rp.warmTint)
+            .putBoolean("rp_running_hdr", rp.showRunningHeader)
+            .putBoolean("rp_time_left", rp.showTimeLeft)
             .apply()
+    }
+
+    fun loadHighlightInks(relPath: String): Map<String, String> {
+        val raw = prefs.getString("hlc_$relPath", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, String>()
+            obj.keys().forEach { k ->
+                val v = obj.optString(k, "")
+                if (v.isNotBlank()) map[k] = v
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveHighlightInk(relPath: String, cleanText: String, inkId: String) {
+        val normKey = cleanText.trim().take(48)
+        if (normKey.isBlank()) return
+        val existing = loadHighlightInks(relPath).toMutableMap()
+        existing[normKey] = inkId
+        // Keep bounded per book
+        while (existing.size > 200) {
+            val firstKey = existing.keys.firstOrNull() ?: break
+            existing.remove(firstKey)
+        }
+        val obj = JSONObject()
+        existing.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("hlc_$relPath", obj.toString()).apply()
     }
 
     fun loadBookmarks(relPath: String): List<ReaderBookmark> {
@@ -425,6 +482,25 @@ class CompanionPrefs(context: Context) {
             }
             prefs.edit().putString(key, a.toString()).apply()
         }
+    }
+
+    fun loadCachedHlSigs(): MutableMap<String, String> {
+        val raw = prefs.getString("cache_book_hl_sigs", null) ?: return mutableMapOf()
+        return runCatching {
+            val o = JSONObject(raw)
+            val map = mutableMapOf<String, String>()
+            o.keys().forEach { k ->
+                val v = o.optString(k, "")
+                if (v.isNotBlank()) map[k] = v
+            }
+            map
+        }.getOrDefault(mutableMapOf())
+    }
+
+    fun saveCachedHlSigs(map: Map<String, String>) {
+        val o = JSONObject()
+        map.forEach { (k, v) -> if (v.isNotBlank()) o.put(k, v) }
+        prefs.edit().putString("cache_book_hl_sigs", o.toString()).apply()
     }
 
     fun loadCachedMediaList(key: String): List<RemoteFsItem> {

@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <sstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -203,14 +202,13 @@ bool KoSyncClient::push_progress(Hal& hal, const std::string& server_url,
     const float safe_pct = std::isfinite(prog.percentage) ? prog.percentage : 0.0f;
     char pct_buf[32];
     std::snprintf(pct_buf, sizeof(pct_buf), "%.4f", safe_pct);
-    std::ostringstream ss;
-    ss << "{\"document\":\"" << json_escape(prog.document_hash)
-       << "\",\"progress\":\"" << json_escape(prog.progress_xpath)
-       << "\",\"percentage\":" << pct_buf
-       << ",\"device\":\"" << json_escape(prog.device)
-       << "\",\"device_id\":\"avocado-s31\"}";
+    std::string payload = "{\"document\":\"" + json_escape(prog.document_hash) +
+                          "\",\"progress\":\"" + json_escape(prog.progress_xpath) +
+                          "\",\"percentage\":" + pct_buf +
+                          ",\"device\":\"" + json_escape(prog.device) +
+                          "\",\"device_id\":\"avocado-s31\"}";
 
-    auto res = hal.http_request("PUT", url, headers, ss.str());
+    auto res = hal.http_request("PUT", url, headers, payload);
     if (res.status_code >= 200 && res.status_code < 300) return true;
     if (err_out) {
         *err_out = !res.error.empty() ? res.error

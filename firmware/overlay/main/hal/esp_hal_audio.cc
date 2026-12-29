@@ -77,14 +77,18 @@ void EspHal::audio_tx_loop() {
                 continue;
             }
             if (!codec->HardwareReady()) {
-                codec->Start();
-                codec->EnableOutput(true);
+                std::lock_guard<std::mutex> clk(codec_hw_mu_);
+                if (!codec->HardwareReady()) {
+                    codec->Start();
+                    codec->EnableOutput(true);
+                }
                 applied_vol = -1;
                 vTaskDelay(pdMS_TO_TICKS(15));
                 continue;
             }
             const int target_vol = static_cast<int>(audio_volume_.load(std::memory_order_relaxed));
             if (applied_vol != target_vol) {
+                std::lock_guard<std::mutex> clk(codec_hw_mu_);
                 codec->SetOutputVolume(target_vol);
                 applied_vol = target_vol;
             }
@@ -113,6 +117,7 @@ void EspHal::audio_tx_loop() {
             const int target_vol = static_cast<int>(audio_volume_.load(std::memory_order_relaxed));
             if (applied_vol != target_vol) {
                 if (auto* codec = BluetoothAudio_GetCodec()) {
+                    std::lock_guard<std::mutex> clk(codec_hw_mu_);
                     codec->SetOutputVolume(target_vol);
                 }
                 applied_vol = target_vol;
@@ -462,15 +467,22 @@ void EspHal::audio_pause(bool paused) {
     }
 }
 
+void EspHal::release_codec_if_idle() {
+    std::lock_guard<std::mutex> clk(codec_hw_mu_);
+    if (rec_active_ || audio_task_.load(std::memory_order_acquire) != nullptr ||
+        rec_task_.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    if (auto* codec = BluetoothAudio_GetCodec()) {
+        codec->ReleaseHardware();
+    }
+}
+
 void EspHal::audio_stop() {
     stop_audio_task_only();
     if (bt_audio_inited_) {
         BluetoothAudio_SetPa(false);
-        if (!rec_active_) {
-            if (auto* codec = BluetoothAudio_GetCodec()) {
-                codec->ReleaseHardware();
-            }
-        }
+        release_codec_if_idle();
     }
     // Keep BT chip mode alive (do NOT send AT+MODE=4!); only release idle power holds.
     if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Speaker) {
@@ -485,6 +497,7 @@ void EspHal::set_audio_volume(uint8_t pct) {
     audio_volume_.store(clamped, std::memory_order_relaxed);
     if (bt_audio_inited_) {
         if (auto* codec = BluetoothAudio_GetCodec()) {
+            std::lock_guard<std::mutex> clk(codec_hw_mu_);
             codec->SetOutputVolume(static_cast<int>(clamped));
         }
     }
@@ -569,11 +582,10 @@ bool EspHal::audio_rec_start(int sample_rate) {
 
     auto abort_rec_start = [&](decltype(BluetoothAudio_GetCodec()) codec) -> bool {
         if (codec) {
+            std::lock_guard<std::mutex> clk(codec_hw_mu_);
             codec->EnableInput(false);
-            if (!audio_running_.load(std::memory_order_relaxed)) {
-                codec->ReleaseHardware();
-            }
         }
+        release_codec_if_idle();
         if (rec_was_tx_) {
             rec_was_tx_ = false;
             set_bt_audio_mode(BtAudioMode::HeadphonesTx);
@@ -601,7 +613,10 @@ bool EspHal::audio_rec_start(int sample_rate) {
     if (!codec) {
         return abort_rec_start(nullptr);
     }
-    codec->EnableInput(true);
+    {
+        std::lock_guard<std::mutex> clk(codec_hw_mu_);
+        codec->EnableInput(true);
+    }
     {
         std::lock_guard<std::mutex> lk(rec_mu_);
         rec_ring_.assign(kMaxRecFifoSamples, 0);
@@ -659,10 +674,11 @@ void EspHal::audio_rec_stop() {
         }
     }
     if (auto* codec = BluetoothAudio_GetCodec()) {
-        codec->EnableInput(false);
-        if (!audio_running_.load(std::memory_order_relaxed)) {
-            codec->ReleaseHardware();
+        {
+            std::lock_guard<std::mutex> clk(codec_hw_mu_);
+            codec->EnableInput(false);
         }
+        release_codec_if_idle();
     }
     if (!audio_running_.load(std::memory_order_relaxed)) {
         BluetoothAudio_SetPa(false);

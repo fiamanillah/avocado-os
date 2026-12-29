@@ -5,11 +5,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "avocado/core/avocado_paths.h"
 #include "avocado/engine/epub/book_progress.h"
 #include "avocado/engine/epub/cover_cache.h"
+#include "avocado/engine/epub/epub_book.h"
 #include "avocado/engine/epub/library_model.h"
 #include "tests/test_common.h"
 
@@ -260,9 +262,93 @@ static void test_cover_preserve_aspect_fit() {
     TEST_CHECK(d_tall2 && d_tall2->header.w == 150 && d_tall2->header.h == 300);
 }
 
+void test_cover_nocov_orphans_extract_and_slice() {
+    avocado::test::TempDir tmp("avocado_cover_nocov");
+    avocado::PathResolver paths(tmp.str());
+    paths.ensure_directories();
+
+    const std::string cov_a = (tmp.path() / "books" / "SubA" / "Active.png").string();
+    const std::string cov_orphan = (tmp.path() / "books" / "SubB" / "Orphan.png").string();
+    const std::string nocov_book = (tmp.path() / "books" / "SubB" / "NoCover.txt").string();
+    tmp.write_file("books/SubA/Active.txt", "Active book text.\n");
+    tmp.write_file("books/SubB/Orphan.txt", "Orphan book text.\n");
+    tmp.write_file("books/SubB/NoCover.txt", "Coverless plain text book.\n");
+
+    TEST_CHECK(make_test_png_wh(cov_a, 160, 240, 120));
+    TEST_CHECK(make_test_png_wh(cov_orphan, 160, 240, 180));
+
+    {
+        avocado::CoverCache cc(paths.cache_dir(), 8);
+        TEST_CHECK(cc.warm_cover(cov_a, 96, 144, true));
+        TEST_CHECK(cc.warm_cover(cov_orphan, 96, 144, true));
+        TEST_CHECK(!cc.warm_cover(nocov_book, 96, 144, true));
+        TEST_CHECK(cc.is_known_missing(nocov_book));
+
+        // clear_memory_cache keeps persisted .nocov negative markers intact
+        cc.clear_memory_cache();
+        TEST_CHECK(cc.is_known_missing(nocov_book));
+    }
+
+    // Fresh CoverCache loads .nocov filenames from disk into memory index
+    avocado::CoverCache cc_reloaded(paths.cache_dir(), 8);
+    TEST_CHECK(cc_reloaded.is_known_missing(nocov_book));
+
+    // prune_orphans removes stale .athm and .nocov while preserving active entries
+    std::unordered_set<std::string> active{cov_a};
+    const size_t pruned = cc_reloaded.prune_orphans(active);
+    TEST_CHECK(pruned >= 2);
+    TEST_CHECK(cc_reloaded.get_cached_only(cov_a, 96, 144, true) != nullptr);
+    TEST_CHECK(cc_reloaded.get_cached_only(cov_orphan, 96, 144, true) == nullptr);
+    TEST_CHECK(!cc_reloaded.is_known_missing(nocov_book));
+
+    // clear_thumbnail_cache cleans both .athm and .nocov
+    TEST_CHECK(!cc_reloaded.warm_cover(nocov_book, 96, 144, true));
+    TEST_CHECK(cc_reloaded.is_known_missing(nocov_book));
+    (void)paths.clear_thumbnail_cache();
+    avocado::CoverCache cc_clean(paths.cache_dir(), 8);
+    TEST_CHECK(!cc_clean.is_known_missing(nocov_book));
+
+    // Fast ZIP-only cover byte extraction works without opening full spine/CSS
+    const std::string sample_epub = "simulator/sim_sdcard/books/English/Deep Work.epub";
+    if (fs::exists(sample_epub)) {
+        std::vector<uint8_t> cover_bytes;
+        TEST_CHECK(avocado::BookDocument::extract_cover_bytes(sample_epub, cover_bytes));
+        TEST_CHECK(!cover_bytes.empty());
+    }
+
+    // Pre-scanned RAM subfolder derivation + pagination slicing
+    avocado::LibraryIndex idx((tmp.path() / "lib_index.tsv").string());
+    avocado::BookProgressStore prog(paths.settings_dir());
+    avocado::CategoryStore cats((tmp.path() / "cats.tsv").string());
+    std::vector<avocado::MediaEntry> scanned = paths.list_books_recursive();
+    TEST_CHECK(scanned.size() == 3);
+
+    avocado::LibraryQuery q;
+    q.tab = avocado::LibraryTab::Folders;
+    std::vector<avocado::LibraryItem> all_folders =
+        avocado::build_library_all(paths, prog, idx, q, &scanned, nullptr, &cats, true);
+    TEST_CHECK(all_folders.size() == 2);
+    TEST_CHECK(all_folders[0].kind == avocado::LibraryItemKind::Folder &&
+               all_folders[1].kind == avocado::LibraryItemKind::Folder);
+
+    avocado::LibraryQuery qb;
+    qb.tab = avocado::LibraryTab::Books;
+    qb.sort = avocado::LibrarySort::Title;
+    std::vector<avocado::LibraryItem> all_books =
+        avocado::build_library_all(paths, prog, idx, qb, &scanned, nullptr, &cats, true);
+    TEST_CHECK(all_books.size() == 3);
+    std::vector<std::string> next_covers;
+    auto page0 = avocado::slice_library_page(all_books, 0, 2, &next_covers);
+    TEST_CHECK(page0.total_pages == 2);
+    TEST_CHECK(page0.items.size() == 2);
+    TEST_CHECK(next_covers.size() == 1 &&
+               next_covers[0] == (tmp.path() / "books" / "SubB" / "Orphan.txt").string());
+}
+
 int main() {
     TEST_CASE("cover_cache_lru_pins_corrupt_and_large_cap", test_cover_cache_lru_pins_corrupt_and_large_cap);
     TEST_CASE("cover_preserve_aspect_fit", test_cover_preserve_aspect_fit);
     TEST_CASE("library_model_index_filters_sorts_and_folders", test_library_model_index_filters_sorts_and_folders);
+    TEST_CASE("cover_nocov_orphans_extract_and_slice", test_cover_nocov_orphans_extract_and_slice);
     return avocado::test::finish("test_library_covers");
 }

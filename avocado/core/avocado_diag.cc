@@ -1,5 +1,6 @@
 #include "avocado/core/avocado_diag.h"
 #include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -11,8 +12,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -172,12 +171,10 @@ void DiagLogger::append_disk(LogLevel level, const char* tag, const std::string&
     if (cur_sz >= kMaxLogBytes) {
         atomic_replace_file(path, path + ".prev");
     }
-    std::ofstream f(path, std::ios::app);
-    if (!f.good()) return;
     char buf[40];
     std::snprintf(buf, sizeof(buf), "[%05us][%s][%-9s] ",
                   static_cast<unsigned>(uptime_sec), level == LogLevel::Error ? "ERR" : "WRN", tag);
-    f << buf << msg << "\n";
+    (void)write_file_str(path, std::string(buf) + msg + "\n", true);
 }
 
 bool DiagLogger::has_crash_report() const {
@@ -188,12 +185,9 @@ bool DiagLogger::has_crash_report() const {
 
 std::string DiagLogger::read_crash_report() const {
     std::string p = crash_path();
-    if (p.empty()) return "";
-    std::ifstream f(p);
-    if (!f.good()) return "";
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
+    std::string out;
+    if (p.empty() || !read_file_str(p, out)) return "";
+    return out;
 }
 
 bool DiagLogger::clear_crash_report() {
@@ -206,15 +200,12 @@ bool DiagLogger::clear_crash_report() {
 bool DiagLogger::write_test_crash_report(const char* reason) {
     std::string p = crash_path();
     if (p.empty()) return false;
-    std::ofstream f(p, std::ios::trunc);
-    if (!f.good()) return false;
-    f << "=== Avocado OS Crash Report ===\n"
-      << "Signal: " << (reason ? reason : "Self-Test") << "\n"
-      << "Uptime(s): " << g_uptime_sec.load(std::memory_order_relaxed) << "\n"
-      << "Screen: " << g_bc_screen << "\n"
-      << "Context: " << g_bc_detail << "\n"
-      << "LastError: " << g_last_err << "\n";
-    return f.good();
+    StrBuf sb;
+    sb.add("=== Avocado OS Crash Report ===\nSignal: ").add(reason ? reason : "Self-Test")
+      .fmt("\nUptime(s): %u\nScreen: ", static_cast<unsigned>(g_uptime_sec.load(std::memory_order_relaxed)))
+      .add(g_bc_screen).add("\nContext: ").add(g_bc_detail)
+      .add("\nLastError: ").add(g_last_err).ch('\n');
+    return write_file_str(p, sb.str());
 }
 
 void DiagLogger::clear_logs() {

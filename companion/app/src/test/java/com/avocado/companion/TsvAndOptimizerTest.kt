@@ -580,4 +580,155 @@ class TsvAndOptimizerTest {
         assertEquals("Foundation Series", parsed.series)
         assertEquals(2.0f, parsed.seriesIndex)
     }
+
+    @Test
+    fun epubReaderInlineSpansLinksAndTimeLeft() {
+        val xhtml = """
+            <html><body>
+              <p>Hello <b>bold</b> and <i>italic</i> <a href="notes.xhtml#fn1"><sup>1</sup></a> end.</p>
+              <pre>val x = 1</pre>
+            </body></html>
+        """.trimIndent()
+        val blocks = EpubReaderEngine.extractStructuredFromXhtml(xhtml, "OEBPS/text")
+        assertEquals(2, blocks.size)
+        val p = blocks[0]
+        assertEquals("Hello bold and italic 1 end.", p.text)
+        assertEquals(3, p.spans.size)
+        assertEquals("bold", p.text.substring(p.spans[0].start, p.spans[0].end))
+        assertEquals("italic", p.text.substring(p.spans[1].start, p.spans[1].end))
+        assertEquals("1", p.text.substring(p.spans[2].start, p.spans[2].end))
+        assertEquals(1, p.links.size)
+        assertEquals("OEBPS/text/notes.xhtml#fn1", p.links[0].href)
+        assertEquals("1", p.text.substring(p.links[0].start, p.links[0].end))
+        assertEquals(com.avocado.companion.engine.BlockKind.CODE_BLOCK, blocks[1].kind)
+        assertEquals("val x = 1", blocks[1].text)
+
+        val chs = listOf(
+            ReaderChapter(0, "One", byteLength = 2600L),
+            ReaderChapter(1, "Two", byteLength = 1300L)
+        )
+        val (chMin, bookMin) = EpubReaderEngine.estimateMinutesLeft(chs, 0, 0.5f)
+        assertEquals(1, chMin)
+        assertEquals(2, bookMin)
+    }
+
+    @Test
+    fun opfCoverHrefSupportsReversedMetaAndGuideFallbacks() {
+        val reversedMetaOpf = """
+            <package><metadata>
+              <meta content="cover-image" name="cover"/>
+            </metadata><manifest>
+              <item href="images/9780316092791.jpg" id="cover-image" media-type="image/jpeg"/>
+            </manifest></package>
+        """.trimIndent()
+        assertEquals("images/9780316092791.jpg", EpubOpfHelper.resolveOpfCoverHref(reversedMetaOpf))
+
+        val guideCoverOpf = """
+            <package><metadata><dc:title>6 Glasses</dc:title></metadata><manifest>
+              <item href="images/cover.jpg" id="Image45" media-type="image/jpeg"/>
+            </manifest><guide>
+              <reference href="images/cover.jpg" title="Cover Page" type="cover"/>
+            </guide></package>
+        """.trimIndent()
+        assertEquals("images/cover.jpg", EpubOpfHelper.resolveOpfCoverHref(guideCoverOpf))
+
+        // Verify probeMetaAndCover extracts cover.html -> <img src="..."> too
+        val tmp = java.io.File.createTempFile("guide_html_cover", ".epub")
+        try {
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(tmp)).use { z ->
+                z.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+                z.write("""<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>""".toByteArray())
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("OEBPS/content.opf"))
+                z.write(
+                    """<package><metadata><dc:title>Note Cover</dc:title></metadata><manifest><item href="cover.html" id="c" media-type="application/xhtml+xml"/><item href="images/front.jpg" id="img" media-type="image/jpeg"/></manifest><guide><reference href="cover.html" type="cover"/></guide></package>""".toByteArray()
+                )
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("OEBPS/cover.html"))
+                z.write("""<html><body><img src="images/front.jpg"/></body></html>""".toByteArray())
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("OEBPS/images/front.jpg"))
+                z.write(ByteArray(128) { 0x5A })
+                z.closeEntry()
+            }
+            val probe = EpubOptimizer.probeMetaAndCover(tmp)!!
+            assertEquals("Note Cover", probe.title)
+            assertEquals(128, probe.coverBytes?.size)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun colorOptimizerDetectionCategoryInferenceAndEta() {
+        // Default optimizer options preserve color and strip embedded fonts
+        val defaults = EpubOptimizationOptions()
+        assertTrue(!defaults.grayscaleImages)
+        assertTrue(defaults.stripEmbeddedFonts)
+        assertTrue(defaults.downscaleImagesForEink)
+
+        // Category inference picks primary genre or series when explicit category is missing
+        assertEquals("Sci-Fi", EpubOpfHelper.inferCategory("Uncategorized", "Sci-Fi, Classic", "Dune"))
+        assertEquals("Dune", EpubOpfHelper.inferCategory("", "", "Dune"))
+        assertEquals("History", EpubOpfHelper.inferCategory("History", "Nonfiction", ""))
+        assertEquals("Uncategorized", EpubOpfHelper.inferCategory("", "", ""))
+
+        // ETA estimator uses observed pace when done > 0 and fallback before first completion
+        assertEquals(6, BookSyncRepository.estimateRemainingSeconds(0, 4, 0L, fallbackPerItemMs = 1500L))
+        assertEquals(6, BookSyncRepository.estimateRemainingSeconds(2, 5, 4000L))
+        assertEquals(0, BookSyncRepository.estimateRemainingSeconds(5, 5, 5000L))
+
+        // needsReaderOptimization triggers for embedded fonts and clears once optimized marker is patched
+        val rawEpub = java.io.File.createTempFile("raw_book", ".epub")
+        val optEpub = java.io.File.createTempFile("opt_book", ".epub")
+        try {
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(rawEpub)).use { z ->
+                z.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+                z.write("""<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>""".toByteArray())
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("content.opf"))
+                z.write("""<package><metadata><dc:title>Book</dc:title><dc:subject>Physics</dc:subject></metadata><manifest><item href="font.ttf" id="f" media-type="application/x-font-ttf"/></manifest></package>""".toByteArray())
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("OEBPS/Fonts/Lora.ttf"))
+                z.write(ByteArray(256) { 1 })
+                z.closeEntry()
+            }
+            assertTrue(EpubOptimizer.needsReaderOptimization(rawEpub))
+
+            java.util.zip.ZipOutputStream(java.io.FileOutputStream(optEpub)).use { z ->
+                z.putNextEntry(java.util.zip.ZipEntry("META-INF/container.xml"))
+                z.write("""<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>""".toByteArray())
+                z.closeEntry()
+                z.putNextEntry(java.util.zip.ZipEntry("content.opf"))
+                val patched = EpubOptimizer.patchOpfMetadata(
+                    """<package><metadata><dc:title>Book</dc:title></metadata></package>""",
+                    EpubOptimizationOptions(stripEmbeddedFonts = true)
+                )
+                assertTrue(EpubOpfHelper.hasOptimizedMarker(patched))
+                z.write(patched.toByteArray())
+                z.closeEntry()
+            }
+            assertTrue(!EpubOptimizer.needsReaderOptimization(optEpub))
+        } finally {
+            rawEpub.delete()
+            optEpub.delete()
+        }
+    }
+
+    @Test
+    fun lanHostUserinfoBypassBlockedAndMediaRelKeyMatchesFirmware() {
+        assertTrue(!PosCodec.isLocalOrLanHost("http://192.168.1.1@evil.com/path"))
+        assertTrue(!PosCodec.isLocalOrLanHost("http://sync.koreader.rocks"))
+        assertTrue(PosCodec.isLocalOrLanHost("http://192.168.4.1:8080/api/status"))
+        assertTrue(PosCodec.isLocalOrLanHost("http://172.16.0.5:8080"))
+        assertTrue(!PosCodec.isLocalOrLanHost("http://172.32.0.5:8080"))
+        assertEquals(
+            "Classics/books/Dune.epub",
+            PosCodec.normalizeMediaRelKey("/sdcard/books/Classics/books/Dune.epub")
+        )
+        assertEquals(
+            "SciFi/Dune.epub",
+            PosCodec.normalizeMediaRelKey("/metalio/e-ink/books/SciFi/Dune.epub")
+        )
+    }
 }

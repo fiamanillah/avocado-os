@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -583,7 +582,7 @@ void AvocadoApp::open_quickbar() {
                     break;
                 case 10:
                     a->close_quickbar(false);
-                    a->show_screen(ScreenId::AppsMenu);
+                    a->open_apps_menu();
                     break;
                 case 11:
                     a->close_quickbar(false);

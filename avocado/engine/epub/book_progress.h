@@ -116,10 +116,11 @@ public:
     std::vector<GlobalHighlight> list_all_highlights(
         const std::unordered_map<std::string, std::pair<std::string, std::string>>& fallback_by_hash = {}) const;
 
-    bool remove_highlight(const std::string& book_path, size_t highlight_idx) const;
+    bool remove_highlight(const std::string& book_path, size_t highlight_idx, uint64_t now_ts = 0) const;
     bool remove_highlight_match(const std::string& book_path, size_t fallback_idx,
                                 int chapter_idx, const std::string& text,
-                                const std::string& direct_pos_path = "") const;
+                                const std::string& direct_pos_path = "",
+                                uint64_t now_ts = 0) const;
     bool remove_record(const std::string& book_path) const;
     bool remove_record_and_sdr(const std::string& book_path) const;
     bool rename_record(const std::string& old_path, const std::string& new_path) const;

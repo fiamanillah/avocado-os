@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,6 +51,12 @@ public:
     bool has_disk_cache(const std::string& book_path, int target_w, int target_h,
                         bool preserve_aspect = false) const;
 
+    // Fast O(1) signature registration from LibraryIndex / MediaEntry (skips redundant SD stat() calls).
+    void register_signature(const std::string& book_path, uint64_t size_bytes, uint64_t mtime_sec);
+
+    // Prune orphaned .athm / .nocov files whose hashed key is not in active_book_hashes.
+    size_t prune_orphans(const std::unordered_set<std::string>& active_paths);
+
     // Release active screen pins (call immediately after lv_obj_clean(root_)) and enforce LRU cap.
     void clear_pins();
 
@@ -57,8 +64,8 @@ public:
     void invalidate(const std::string& book_path);
 
     void clear_memory_cache();
-    size_t cached_count() const { return mem_.size(); }
-    size_t pinned_count() const { return pinned_.size(); }
+    size_t cached_count() const;
+    size_t pinned_count() const;
     size_t max_entries() const { return max_mem_entries_; }
 
     // Adjust Bayer/grayscale contrast curve for covers & wallpapers (0..10, 5=Normal).
@@ -79,23 +86,30 @@ private:
         std::list<std::string>::iterator lru_it;
     };
 
-    std::string cached_signature(const std::string& book_path) const;
+    std::string cached_signature_locked(const std::string& book_path) const;
     static std::string file_signature(const std::string& book_path);
     std::string make_mem_key(const std::string& book_path, const std::string& sig, int w, int h,
                              bool preserve_aspect = false) const;
+    std::string disk_name(const std::string& book_path, const std::string& sig, int w, int h,
+                          bool preserve_aspect = false) const;
     std::string disk_path(const std::string& book_path, const std::string& sig, int w, int h,
                           bool preserve_aspect = false) const;
+    std::string nocov_name(const std::string& book_path, const std::string& sig) const;
+    void ensure_disk_index_locked() const;
+    void record_nocov_locked(const std::string& book_path, const std::string& sig);
+    bool is_known_missing_locked(const std::string& book_path, const std::string& sig) const;
     bool load_disk(const std::string& path, CachedCover& out) const;
     bool save_disk(const std::string& path, const CachedCover& cov) const;
-    void touch_lru(const std::string& key);
-    void evict_if_needed();
-    bool decode_cover_pixels(const std::string& book_path, const std::string& miss_key,
-                             int target_w, int target_h, bool preserve_aspect, CachedCover& out);
+    void touch_lru_locked(const std::string& key);
+    void evict_if_needed_locked();
+    static bool decode_cover_pixels(const std::string& book_path, int target_w, int target_h,
+                                    bool preserve_aspect, uint8_t contrast_level, CachedCover& out);
 
     static void scale_and_dither(const std::vector<uint8_t>& src, int sw, int sh,
                                  int dw, int dh, std::vector<uint8_t>& dst,
                                  uint8_t contrast_level = 5, bool preserve_aspect = false);
 
+    mutable std::mutex mu_;
     std::string cache_dir_;
     size_t max_mem_entries_ = 18;
     uint8_t contrast_level_ = 5;
@@ -103,6 +117,8 @@ private:
     std::unordered_map<std::string, LruEntry> mem_;
     std::unordered_set<std::string> pinned_;
     std::unordered_set<std::string> no_cover_;  // keyed by book_path + "|" + sig
+    mutable std::unordered_set<std::string> disk_files_;  // cached filenames in cache_dir_ (.athm / .nocov)
+    mutable bool disk_indexed_ = false;
     mutable std::unordered_map<std::string, std::string> sig_cache_;
 };
 

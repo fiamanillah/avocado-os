@@ -61,6 +61,7 @@ public:
     bool wifi_enabled() const override;
     bool set_wifi_hotspot(bool on, const std::string& ssid = "Avocado-EInk4") override;
     bool wifi_hotspot_active() const override;
+    std::string hotspot_password() const override;
     std::string wifi_ssid() const override;
     std::string local_ip() const override;
     std::vector<WifiNetwork> scan_wifi() override;
@@ -74,6 +75,7 @@ public:
     BtAudioMode bt_audio_mode() const override;
     std::string bt_audio_device() const override;
     std::string bt_audio_connected_addr() const override;
+    bool bt_audio_is_connected() const override;
     std::vector<BtDevice> scan_bt_audio() override;
     std::vector<BtDevice> peek_bt_audio_scan() const override;
     bool connect_bt_audio(const std::string& addr) override;
@@ -98,6 +100,7 @@ public:
     RtcDateTime get_time() const override;
     bool set_time(const RtcDateTime& dt) override;
     bool time_is_trusted() const override { return clock_trusted_.load(std::memory_order_acquire); }
+    uint32_t monotonic_ms() const override;
     void set_timezone_offset(int8_t offset_hours) override;
     void set_ntp_auto_sync(bool on) override;
     bool sync_time_ntp() override;
@@ -161,6 +164,8 @@ public:
     bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                        std::string* err_out = nullptr) override;
     void close_plugin() override;
+    bool consume_plugin_exit_request() override;
+    void request_plugin_exit() { plugin_exit_requested_.store(true, std::memory_order_release); }
 
     // Diagnostics logging (ESP_LOGI)
     void log(const char* tag, const std::string& msg) override;
@@ -185,8 +190,20 @@ private:
     RefreshMode refresh_mode_ = RefreshMode::Balanced;
     int16_t vcom_mv_ = -1600;
     bool epd_rail_autocut_ = true;
+    std::atomic<bool> plugin_exit_requested_{false};
+
+    struct WifiApCacheEntry {
+        std::string ssid;
+        int8_t rssi = -127;
+        uint8_t channel = 0;
+        uint8_t authmode = 0;
+        bool multi_bssid = false;
+        int64_t seen_us = 0;
+    };
 
     mutable std::mutex wifi_mu_;
+    std::vector<WifiApCacheEntry> wifi_scan_cache_;
+    std::string hotspot_pass_;
     std::atomic<bool> wifi_abort_{false};
     std::atomic<bool> wifi_on_{false};
     std::atomic<bool> wifi_power_held_{false};
@@ -229,9 +246,14 @@ private:
     bool accel_armed_ = false;
     mutable int64_t last_bat_poll_us_ = 0;
     mutable BatteryState cached_bat_{};
+    mutable std::mutex battery_mu_;
+
+    void restore_or_seed_rtc();
+    void release_codec_if_idle();
 
     // Bounded flat PCM playback ring buffer for smooth background I2S streaming
     mutable std::mutex audio_mu_;
+    mutable std::mutex codec_hw_mu_;
     std::vector<int16_t> pcm_ring_;
     size_t pcm_head_ = 0;
     size_t pcm_tail_ = 0;

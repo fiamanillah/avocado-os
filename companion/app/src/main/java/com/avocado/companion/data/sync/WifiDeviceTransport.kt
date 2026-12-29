@@ -131,38 +131,55 @@ class WifiDeviceTransport(
         TsvSyncCodec.parseSyncManifestTsv(body)
     }
 
+    private fun parseLibraryJsonArray(body: String): List<BookEntity> {
+        val arr = json.parseToJsonElement(body).jsonArray
+        return arr.mapNotNull { el ->
+            val o = el.jsonObject
+            val rel = o["rel_path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            BookEntity(
+                relPath = rel,
+                fileName = rel.substringAfterLast('/'),
+                title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { rel.substringAfterLast('/') },
+                author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Unknown Author" },
+                category = o["category"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Uncategorized" },
+                series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
+                genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                progressPct = o["progress_pct"]?.jsonPrimitive?.intOrNull ?: 0,
+                chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
+                readingSeconds = o["reading_seconds"]?.jsonPrimitive?.longOrNull ?: 0L,
+                finished = o["finished"]?.jsonPrimitive?.booleanOrNull ?: false,
+                updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
+                bookmarkCount = o["bookmark_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                highlightCount = o["highlight_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                sizeBytes = o["size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                bookHash = o["hash"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                onDevice = true
+            )
+        }
+    }
+
     override suspend fun fetchLibraryResult(offset: Int, limit: Int): Result<List<BookEntity>> =
         withContext(Dispatchers.IO) {
-            val url = if (limit > 0) "${baseUrl()}/api/library?offset=$offset&limit=$limit" else "${baseUrl()}/api/library"
-            val body = getResult(url).getOrElse { return@withContext Result.failure(it) }
-            runCatching {
-                val arr = json.parseToJsonElement(body).jsonArray
-                arr.mapNotNull { el ->
-                    val o = el.jsonObject
-                    val rel = o["rel_path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    BookEntity(
-                        relPath = rel,
-                        fileName = rel.substringAfterLast('/'),
-                        title = o["title"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { rel.substringAfterLast('/') },
-                        author = o["author"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Unknown Author" },
-                        category = o["category"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { "Uncategorized" },
-                        series = o["series"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        seriesIndex = o["series_index"]?.jsonPrimitive?.floatOrNull ?: 0f,
-                        genresCsv = o["genres"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        progressPct = o["progress_pct"]?.jsonPrimitive?.intOrNull ?: 0,
-                        chapterIdx = o["chapter_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                        pageIdx = o["page_idx"]?.jsonPrimitive?.intOrNull ?: 0,
-                        readingSeconds = o["reading_seconds"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        finished = o["finished"]?.jsonPrimitive?.booleanOrNull ?: false,
-                        updatedTs = o["updated_ts"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        bookmarkCount = o["bookmark_count"]?.jsonPrimitive?.intOrNull ?: 0,
-                        highlightCount = o["highlight_count"]?.jsonPrimitive?.intOrNull ?: 0,
-                        sizeBytes = o["size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
-                        bookHash = o["hash"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                        onDevice = true
-                    )
-                }
+            if (limit > 0) {
+                val url = "${baseUrl()}/api/library?offset=$offset&limit=$limit"
+                val body = getResult(url).getOrElse { return@withContext Result.failure(it) }
+                return@withContext runCatching { parseLibraryJsonArray(body) }
             }
+            // Page large full-library fetches so single requests do not hold device locks for seconds.
+            val chunkSize = 40
+            val out = ArrayList<BookEntity>()
+            var curOff = offset.coerceAtLeast(0)
+            while (true) {
+                val url = "${baseUrl()}/api/library?offset=$curOff&limit=$chunkSize"
+                val body = getResult(url).getOrElse { return@withContext Result.failure(it) }
+                val page = runCatching { parseLibraryJsonArray(body) }.getOrElse { return@withContext Result.failure(it) }
+                out += page
+                if (page.size < chunkSize) break
+                curOff += page.size
+            }
+            Result.success(out)
         }
 
     override suspend fun fetchLibrary(offset: Int, limit: Int): List<BookEntity> =
@@ -363,7 +380,10 @@ class WifiDeviceTransport(
     }
 
     override suspend fun saveSettings(pairs: Map<String, String>): Boolean = withContext(Dispatchers.IO) {
-        val body = pairs.entries.joinToString("\n") { "${it.key}=${it.value.replace('\n', ' ')}" }
+        val body = pairs.entries.joinToString("\n") {
+            val clean = it.value.replace('\r', ' ').replace('\n', ' ')
+            "${it.key}=$clean"
+        }
         postText("${baseUrl()}/api/settings", body) != null
     }
 
@@ -524,9 +544,21 @@ class WifiDeviceTransport(
         runCatching { json.decodeFromString<List<PluginInfoDto>>(body) }.getOrDefault(emptyList())
     }
 
-    override suspend fun installPluginFromUrl(id: String, name: String, version: String, desc: String, elfUrl: String): Boolean =
+    override suspend fun installPluginFromUrl(
+        id: String,
+        name: String,
+        version: String,
+        desc: String,
+        elfUrl: String,
+        expectedSha256: String
+    ): Boolean =
         withContext(Dispatchers.IO) {
+            val cleanExpect = expectedSha256.trim().lowercase()
             val safeElfUrl = PosCodec.requireHttpsUnlessLan(elfUrl)
+            if (safeElfUrl.isBlank()) return@withContext false
+            if (!safeElfUrl.startsWith("https://", ignoreCase = true) && cleanExpect.length != 64) {
+                return@withContext false
+            }
             val elfBytes = runCatching {
                 internetHttp.newCall(Request.Builder().url(safeElfUrl).build()).execute().use { r ->
                     if (r.isSuccessful) r.body?.bytes() else null
@@ -537,6 +569,9 @@ class WifiDeviceTransport(
                 return@withContext false
             }
             val sha = PosCodec.sha256Hex(elfBytes)
+            if (cleanExpect.isNotEmpty() && !sha.equals(cleanExpect, ignoreCase = true)) {
+                return@withContext false
+            }
             val url = "${baseUrl()}/api/plugins/install?id=${enc(id)}&name=${enc(name)}&version=${enc(version)}&description=${enc(desc)}"
             runCatching {
                 val req = reqBuilder(url)

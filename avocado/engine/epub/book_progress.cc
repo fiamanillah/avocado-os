@@ -8,8 +8,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -119,14 +117,12 @@ namespace {
 
 bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
     out = BookProgress{};
-    std::ifstream f(pos_path);
-    if (!f.good()) return false;
+    std::string raw;
+    if (!read_file_str(pos_path, raw)) return false;
 
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    for_each_line(raw, [&](const std::string& line) {
         auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) return;
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
         if (k == "path") out.book_path = v;
@@ -212,7 +208,7 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
                 }
             }
         }
-    }
+    });
     return true;
 }
 
@@ -225,11 +221,19 @@ std::string sanitize_single_line(std::string s) {
 
 uint64_t compute_hl_sig(const BookProgress& bp) {
     uint64_t h = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(bp.highlights.size());
+    auto mix_u64 = [&](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL;
+        h *= 1099511628211ULL;
+        h ^= (h >> 31);
+    };
     for (const auto& hl : bp.highlights) {
-        h ^= static_cast<uint64_t>(hl.chapter_idx) * 0x9e3779b97f4a7c15ULL;
+        mix_u64(static_cast<uint64_t>(hl.chapter_idx));
+        mix_u64(static_cast<uint64_t>(hl.page_idx));
+        mix_u64(hl.created_ts);
         for (unsigned char c : hl.text) { h ^= c; h *= 1099511628211ULL; }
         h ^= 0xffULL;
         for (unsigned char c : hl.note) { h ^= c; h *= 1099511628211ULL; }
+        h = (h << 13) | (h >> 51);
     }
     return h;
 }
@@ -263,6 +267,11 @@ bool BookProgressStore::load(const std::string& book_path, BookProgress& out) co
                 (legacy_bp.book_path.empty() || legacy_bp.book_path == book_path)) {
                 out = std::move(legacy_bp);
                 ok = true;
+                // Migrate legacy basename-hashed .pos to canonical path once so subsequent loads stay single-stat.
+                if (!book_path.empty()) {
+                    out.book_path = book_path;
+                    (void)save(book_path, out);
+                }
             }
         }
     }
@@ -383,36 +392,28 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
     std::string tmp = dst + ".tmp";
 
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) {
-            f.close();
-            fs::remove(tmp, ec);
-            return false;
-        }
-        f << "version=1\n";
+        StrBuf f;
+        f.add("version=1\n");
         std::string saved_path = prog.book_path.empty() ? book_path : prog.book_path;
         std::string saved_title = prog.book_title.empty() ? fs::path(saved_path).stem().string() : prog.book_title;
-        f << "path=" << sanitize_single_line(saved_path) << "\n";
-        f << "title=" << sanitize_single_line(saved_title) << "\n";
-        f << "chapter=" << prog.chapter_idx << "\n";
-        f << "page=" << prog.page_idx << "\n";
+        f.add("path=").add(sanitize_single_line(saved_path)).ch('\n')
+         .add("title=").add(sanitize_single_line(saved_title)).ch('\n')
+         .fmt("chapter=%d\npage=%d\n", prog.chapter_idx, prog.page_idx);
         if (prog.chapter_frac >= 0.0f) {
-            f << "cfrac=" << prog.chapter_frac << "\n";
+            f.fmt("cfrac=%g\n", static_cast<double>(prog.chapter_frac));
         }
-        f << "progress=" << static_cast<int>(prog.progress_pct) << "\n";
-        if (prog.finished) f << "finished=1\n";
-        if (prog.finish_prompted) f << "finish_prompted=1\n";
+        f.fmt("progress=%d\n", static_cast<int>(prog.progress_pct));
+        if (prog.finished) f.add("finished=1\n");
+        if (prog.finish_prompted) f.add("finish_prompted=1\n");
         if (prog.fmt.enabled) {
-            f << "fmt_custom=1\n";
+            f.add("fmt_custom=1\n");
             if (!prog.fmt.reading_font.empty()) {
-                f << "fmt_font=" << sanitize_single_line(prog.fmt.reading_font) << "\n";
+                f.add("fmt_font=").add(sanitize_single_line(prog.fmt.reading_font)).ch('\n');
             }
-            f << "fmt_size=" << static_cast<int>(prog.fmt.font_size) << "\n";
-            f << "fmt_line=" << static_cast<int>(prog.fmt.line_spacing_pct) << "\n";
-            f << "fmt_mx=" << static_cast<int>(prog.fmt.margin_px) << "\n";
-            f << "fmt_my=" << static_cast<int>(prog.fmt.margin_y_px) << "\n";
-            f << "fmt_weight=" << static_cast<int>(prog.fmt.weight_boost) << "\n";
-            f << "fmt_align=" << static_cast<int>(prog.fmt.text_align) << "\n";
+            f.fmt("fmt_size=%d\nfmt_line=%d\nfmt_mx=%d\nfmt_my=%d\nfmt_weight=%d\nfmt_align=%d\n",
+                  static_cast<int>(prog.fmt.font_size), static_cast<int>(prog.fmt.line_spacing_pct),
+                  static_cast<int>(prog.fmt.margin_px), static_cast<int>(prog.fmt.margin_y_px),
+                  static_cast<int>(prog.fmt.weight_boost), static_cast<int>(prog.fmt.text_align));
         }
         const bool started = (prog.progress_pct > 0 || prog.chapter_idx > 0 || prog.page_idx > 0 || prog.finished);
         uint64_t ts = prog.updated_ts;
@@ -421,14 +422,14 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
                      std::chrono::system_clock::now().time_since_epoch())
                      .count());
         }
-        f << "seconds=" << prog.reading_seconds << "\n";
-        f << "updated_ts=" << ts << "\n";
+        f.fmt("seconds=%u\nupdated_ts=%llu\n", static_cast<unsigned>(prog.reading_seconds),
+              static_cast<unsigned long long>(ts));
         for (const auto& bm : prog.bookmarks) {
             std::string ex = bm.excerpt;
             for (char& c : ex) {
                 if (c == '\n' || c == '\r' || c == '|') c = ' ';
             }
-            f << "bookmark=" << bm.chapter_idx << "|" << bm.page_idx << "|" << ex << "\n";
+            f.fmt("bookmark=%d|%d|", bm.chapter_idx, bm.page_idx).add(ex).ch('\n');
         }
         for (size_t hi = 0; hi < prog.highlights.size(); ++hi) {
             const auto& hl = prog.highlights[hi];
@@ -437,20 +438,20 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
                 if (c == '\n' || c == '\r' || c == '|') c = ' ';
             }
             if (hl.created_ts > 0 && hl.start_word >= 0 && hl.end_word >= 0) {
-                f << "highlight_c=" << hl.chapter_idx << "|" << hl.page_idx << "|" << hl.line_idx
-                  << "|" << hl.start_word << "|" << hl.end_word << "|" << hl.created_ts << "|" << tx << "\n";
+                f.fmt("highlight_c=%d|%d|%d|%d|%d|%llu|", hl.chapter_idx, hl.page_idx, hl.line_idx,
+                      hl.start_word, hl.end_word, static_cast<unsigned long long>(hl.created_ts))
+                 .add(tx).ch('\n');
             } else if (hl.start_word >= 0 && hl.end_word >= 0) {
-                f << "highlight_w=" << hl.chapter_idx << "|" << hl.page_idx << "|" << hl.line_idx
-                  << "|" << hl.start_word << "|" << hl.end_word << "|" << tx << "\n";
+                f.fmt("highlight_w=%d|%d|%d|%d|%d|", hl.chapter_idx, hl.page_idx, hl.line_idx,
+                      hl.start_word, hl.end_word).add(tx).ch('\n');
             } else {
-                f << "highlight=" << hl.chapter_idx << "|" << hl.page_idx << "|" << hl.line_idx << "|" << tx << "\n";
+                f.fmt("highlight=%d|%d|%d|", hl.chapter_idx, hl.page_idx, hl.line_idx).add(tx).ch('\n');
             }
             if (!hl.note.empty()) {
-                f << "highlight_note=" << hi << "|" << sanitize_single_line(hl.note) << "\n";
+                f.fmt("highlight_note=%zu|", hi).add(sanitize_single_line(hl.note)).ch('\n');
             }
         }
-        if (!f.good()) {
-            f.close();
+        if (!write_file_str(tmp, f.str())) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -530,17 +531,22 @@ std::vector<GlobalHighlight> BookProgressStore::list_all_highlights(
     return out;
 }
 
-bool BookProgressStore::remove_highlight(const std::string& book_path, size_t highlight_idx) const {
+bool BookProgressStore::remove_highlight(const std::string& book_path, size_t highlight_idx,
+                                         uint64_t now_ts) const {
     if (book_path.empty()) return false;
     BookProgress bp;
     if (!load(book_path, bp) || highlight_idx >= bp.highlights.size()) return false;
     bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(highlight_idx));
+    const uint64_t fallback_ts = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    bp.updated_ts = std::max(bp.updated_ts, now_ts > 0 ? now_ts : fallback_ts);
     return save(book_path, bp);
 }
 
 bool BookProgressStore::remove_highlight_match(const std::string& book_path, size_t fallback_idx,
                                                int chapter_idx, const std::string& text,
-                                               const std::string& direct_pos_path) const {
+                                               const std::string& direct_pos_path,
+                                               uint64_t now_ts) const {
     BookProgress bp;
     std::string target_pos;
     if (!direct_pos_path.empty() && parse_pos_file(direct_pos_path, bp)) {
@@ -603,6 +609,9 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
         if (fallback_idx >= bp.highlights.size()) return false;
         bp.highlights.erase(bp.highlights.begin() + static_cast<ptrdiff_t>(fallback_idx));
     }
+    const uint64_t fallback_ts = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    bp.updated_ts = std::max(bp.updated_ts, now_ts > 0 ? now_ts : fallback_ts);
     const std::string canonical_pos = !save_book_key.empty() ? record_path(save_book_key) : target_pos;
     if (!save_to_path(canonical_pos, save_book_key, bp)) return false;
     if (canonical_pos != target_pos) {
@@ -686,8 +695,7 @@ bool BookProgressStore::export_my_clippings(const std::string& out_path) const {
     std::string tmp = out_path + ".tmp";
     size_t count = 0;
     {
-        std::ofstream out(tmp, std::ios::trunc);
-        if (!out.good()) return false;
+        StrBuf out;
         fs::path dir = settings_dir_ + "/books";
         if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
             std::error_code it_ec;
@@ -700,27 +708,24 @@ bool BookProgressStore::export_my_clippings(const std::string& out_path) const {
                 std::string title = bp.book_title.empty() ? fs::path(bp.book_path).stem().string() : bp.book_title;
                 if (title.empty()) title = "Book";
                 for (const auto& hl : bp.highlights) {
-                    out << title << "\r\n";
-                    out << "- Your Highlight on Chapter " << (hl.chapter_idx + 1)
-                        << " | Page " << (hl.page_idx + 1) << "\r\n\r\n";
-                    out << hl.text << "\r\n==========\r\n";
+                    out.add(title)
+                       .fmt("\r\n- Your Highlight on Chapter %d | Page %d\r\n\r\n", hl.chapter_idx + 1, hl.page_idx + 1)
+                       .add(hl.text).add("\r\n==========\r\n");
                     ++count;
                 }
                 for (const auto& bm : bp.bookmarks) {
-                    out << title << "\r\n";
-                    out << "- Your Bookmark on Chapter " << (bm.chapter_idx + 1)
-                        << " | Page " << (bm.page_idx + 1) << "\r\n\r\n";
-                    if (!bm.excerpt.empty()) out << bm.excerpt << "\r\n";
-                    out << "==========\r\n";
+                    out.add(title)
+                       .fmt("\r\n- Your Bookmark on Chapter %d | Page %d\r\n\r\n", bm.chapter_idx + 1, bm.page_idx + 1);
+                    if (!bm.excerpt.empty()) out.add(bm.excerpt).add("\r\n");
+                    out.add("==========\r\n");
                     ++count;
                 }
             }
         }
         if (count == 0) {
-            out << "# No highlights or bookmarks yet.\r\n";
+            out.add("# No highlights or bookmarks yet.\r\n");
         }
-        if (!out.good()) {
-            out.close();
+        if (!write_file_str(tmp, out.str())) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -765,36 +770,25 @@ bool BookProgressStore::export_koreader_sdr(const std::string& book_path, const 
     fs::create_directories(fs::path(lua_path).parent_path(), ec);
     std::string tmp = lua_path + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f.good()) return false;
-        f << "return {\n";
-        f << "    [\"percent_finished\"] = " << (static_cast<float>(prog.progress_pct) / 100.0f) << ",\n";
-        f << "    [\"avocado_chapter\"] = " << prog.chapter_idx << ",\n";
-        f << "    [\"avocado_page\"] = " << prog.page_idx << ",\n";
-        f << "    [\"bookmarks\"] = {\n";
+        StrBuf f;
+        f.fmt("return {\n    [\"percent_finished\"] = %g,\n    [\"avocado_chapter\"] = %d,\n    [\"avocado_page\"] = %d,\n    [\"bookmarks\"] = {\n",
+              static_cast<double>(prog.progress_pct) / 100.0, prog.chapter_idx, prog.page_idx);
         for (size_t i = 0; i < prog.bookmarks.size(); ++i) {
             const auto& bm = prog.bookmarks[i];
-            f << "        [" << (i + 1) << "] = {\n"
-              << "            [\"chapter\"] = " << bm.chapter_idx << ",\n"
-              << "            [\"page\"] = " << bm.page_idx << ",\n"
-              << "            [\"text\"] = \"" << lua_escape(bm.excerpt) << "\",\n"
-              << "        },\n";
+            f.fmt("        [%zu] = {\n            [\"chapter\"] = %d,\n            [\"page\"] = %d,\n            [\"text\"] = \"",
+                  i + 1, bm.chapter_idx, bm.page_idx)
+             .add(lua_escape(bm.excerpt)).add("\",\n        },\n");
         }
-        f << "    },\n";
-        f << "    [\"highlight\"] = {\n";
+        f.add("    },\n    [\"highlight\"] = {\n");
         for (size_t i = 0; i < prog.highlights.size(); ++i) {
             const auto& hl = prog.highlights[i];
-            f << "        [" << (i + 1) << "] = {\n"
-              << "            [\"chapter\"] = " << hl.chapter_idx << ",\n"
-              << "            [\"page\"] = " << hl.page_idx << ",\n"
-              << "            [\"text\"] = \"" << lua_escape(hl.text) << "\",\n"
-              << "            [\"pos0\"] = \"ch" << hl.chapter_idx << "p" << hl.page_idx << "\",\n"
-              << "        },\n";
+            f.fmt("        [%zu] = {\n            [\"chapter\"] = %d,\n            [\"page\"] = %d,\n            [\"text\"] = \"",
+                  i + 1, hl.chapter_idx, hl.page_idx)
+             .add(lua_escape(hl.text)).fmt("\",\n            [\"pos0\"] = \"ch%dp%d\",\n        },\n",
+                                           hl.chapter_idx, hl.page_idx);
         }
-        f << "    },\n";
-        f << "}\n";
-        if (!f.good()) {
-            f.close();
+        f.add("    },\n}\n");
+        if (!write_file_str(tmp, f.str())) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -804,9 +798,8 @@ bool BookProgressStore::export_koreader_sdr(const std::string& book_path, const 
 
 bool BookProgressStore::import_koreader_sdr(const std::string& book_path, BookProgress& prog) {
     if (book_path.empty()) return false;
-    std::ifstream f(koreader_sdr_metadata_path(book_path));
-    if (!f.good()) return false;
-    std::string line;
+    std::string raw;
+    if (!read_file_str(koreader_sdr_metadata_path(book_path), raw)) return false;
     bool in_hl = false;
     bool in_bm = false;
     Highlight cur_hl{};
@@ -842,9 +835,9 @@ bool BookProgressStore::import_koreader_sdr(const std::string& book_path, BookPr
         return true;
     };
 
-    while (std::getline(f, line)) {
-        if (line.find("[\"highlight\"]") != std::string::npos) { in_hl = true; in_bm = false; continue; }
-        if (line.find("[\"bookmarks\"]") != std::string::npos) { in_bm = true; in_hl = false; continue; }
+    for_each_line(raw, [&](const std::string& line) {
+        if (line.find("[\"highlight\"]") != std::string::npos) { in_hl = true; in_bm = false; return; }
+        if (line.find("[\"bookmarks\"]") != std::string::npos) { in_bm = true; in_hl = false; return; }
         if (in_hl) {
             extract_lua_int(line, "[\"chapter\"]", cur_hl.chapter_idx);
             extract_lua_int(line, "[\"page\"]", cur_hl.page_idx);
@@ -876,7 +869,7 @@ bool BookProgressStore::import_koreader_sdr(const std::string& book_path, BookPr
                 cur_bm = Bookmark{};
             }
         }
-    }
+    });
     return changed;
 }
 

@@ -19,10 +19,10 @@ import java.util.zip.ZipOutputStream
 
 data class EpubOptimizationOptions(
     val downscaleImagesForEink: Boolean = true,
-    val grayscaleImages: Boolean = true,
-    val stripEmbeddedFonts: Boolean = false,
-    val maxWidth: Int = 684,
-    val maxHeight: Int = 1216,
+    val grayscaleImages: Boolean = false,
+    val stripEmbeddedFonts: Boolean = true,
+    val maxWidth: Int = 720,
+    val maxHeight: Int = 1280,
     val overrideTitle: String? = null,
     val overrideAuthor: String? = null,
     val overrideSeries: String? = null,
@@ -52,6 +52,45 @@ data class EpubOptimizationResult(
 
 object EpubOptimizer {
 
+    /**
+     * Fast central-directory + OPF check (<10 ms) to decide whether an EPUB needs
+     * reader-friendly optimization (embedded fonts, oversized images, or >1.5 MB).
+     */
+    fun needsReaderOptimization(inputFile: File): Boolean = runCatching {
+        if (!inputFile.exists() || !inputFile.isFile || !inputFile.name.endsWith(".epub", true)) {
+            return@runCatching false
+        }
+        java.util.zip.ZipFile(inputFile).use { zip ->
+            val containerXml = zip.getEntry("META-INF/container.xml")
+                ?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }.orEmpty()
+            val opfPath = EpubOpfHelper.parseContainerOpfPath(containerXml)
+                .ifBlank { zip.entries().asSequence().firstOrNull { it.name.endsWith(".opf", true) }?.name.orEmpty() }
+            if (opfPath.isNotBlank()) {
+                val opfStr = zip.getEntry(opfPath)?.let { ent ->
+                    zip.getInputStream(ent).use { EpubOpfHelper.readBounded(it, 512 * 1024)?.toString(Charsets.UTF_8) }
+                }.orEmpty()
+                if (EpubOpfHelper.hasOptimizedMarker(opfStr)) return@runCatching false
+            }
+            var hasFonts = false
+            var hasLargeImage = false
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                if (e.isDirectory) continue
+                val low = e.name.lowercase()
+                if (low.endsWith(".ttf") || low.endsWith(".otf") || low.endsWith(".woff") || low.endsWith(".woff2")) {
+                    hasFonts = true
+                    break
+                }
+                if ((low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png")) && e.size > 220_000L) {
+                    hasLargeImage = true
+                    break
+                }
+            }
+            hasFonts || hasLargeImage || inputFile.length() > 1_500_000L
+        }
+    }.getOrDefault(false)
+
     fun probeMetaAndCover(inputFile: File): EpubProbeResult? = runCatching {
         java.util.zip.ZipFile(inputFile).use { zip ->
             val containerXml = zip.getEntry("META-INF/container.xml")
@@ -65,14 +104,57 @@ object EpubOptimizer {
             } ?: return@runCatching null
             val opfDir = opfPath.substringBeforeLast('/', "")
             val opfMeta = EpubOpfHelper.parseOpfMetadata(opfStr, inputFile.nameWithoutExtension)
-            val coverHref = opfMeta.coverHref.takeIf { it.isNotBlank() }
-            val coverBytes = coverHref?.let { rawHref ->
-                val cleanHref = EpubReaderEngine.decodeHref(rawHref.substringBefore('#'))
-                val full = EpubReaderEngine.resolveZipPath(opfDir, cleanHref)
-                val ent = zip.getEntry(full) ?: zip.getEntry(cleanHref)
-                ent?.takeIf { it.size <= 6L * 1024L * 1024L }?.let { ce ->
+
+            fun readCoverEntry(entry: java.util.zip.ZipEntry?): ByteArray? =
+                entry?.takeIf { !it.isDirectory && it.size <= 6L * 1024L * 1024L }?.let { ce ->
                     zip.getInputStream(ce).use { inp -> EpubOpfHelper.readBounded(inp, 6 * 1024 * 1024) }
+                }?.takeIf { it.size > 64 }
+
+            fun resolveZipImage(baseDir: String, rawHref: String): ByteArray? {
+                val cleanHref = EpubReaderEngine.decodeHref(rawHref.substringBefore('#'))
+                if (cleanHref.isBlank()) return null
+                val full = EpubReaderEngine.resolveZipPath(baseDir, cleanHref)
+                val ent = zip.getEntry(full) ?: zip.getEntry(cleanHref)
+                val low = cleanHref.lowercase()
+                if (ent != null && (low.endsWith(".html") || low.endsWith(".xhtml") || low.endsWith(".htm"))) {
+                    // Guide reference pointed to cover.html -> extract first embedded <img>/<image>
+                    val htmlStr = zip.getInputStream(ent).use { inp ->
+                        EpubOpfHelper.readBounded(inp, 512 * 1024)?.toString(Charsets.UTF_8)
+                    }.orEmpty()
+                    val imgRef = Regex("""<(?:img|image)\b[^>]*\b(?:src|xlink:href|href)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                        .find(htmlStr)?.groupValues?.getOrNull(1).orEmpty()
+                    if (imgRef.isNotBlank()) {
+                        val htmlDir = ent.name.substringBeforeLast('/', "")
+                        return resolveZipImage(htmlDir, imgRef)
+                    }
+                    return null
                 }
+                return readCoverEntry(ent)
+            }
+
+            val coverHref = opfMeta.coverHref.takeIf { it.isNotBlank() }
+            var coverBytes = coverHref?.let { resolveZipImage(opfDir, it) }
+            if (coverBytes == null) {
+                // Zip filename fallback for EPUBs without OPF cover references
+                val fallbackEntry = zip.entries().asSequence()
+                    .filter { !it.isDirectory }
+                    .filter { e ->
+                        val low = e.name.lowercase()
+                        low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png") || low.endsWith(".webp")
+                    }
+                    .sortedBy { e ->
+                        val base = e.name.substringAfterLast('/').lowercase()
+                        when {
+                            base.startsWith("cover.") -> 0
+                            base.contains("cover") && !base.contains("thumb") -> 1
+                            else -> 2
+                        }
+                    }
+                    .firstOrNull { e ->
+                        val base = e.name.substringAfterLast('/').lowercase()
+                        base.contains("cover") && e.size > 1024L
+                    }
+                coverBytes = readCoverEntry(fallbackEntry)
             }
             EpubProbeResult(
                 title = opfMeta.title,
@@ -346,6 +428,9 @@ object EpubOptimizer {
                     }
                 }
             }
+        }
+        if (!out.contains(EpubOpfHelper.OPTIMIZED_META_NAME, ignoreCase = true)) {
+            out = out.replace("</metadata>", "    <meta name=\"${EpubOpfHelper.OPTIMIZED_META_NAME}\" content=\"1\"/>\n  </metadata>", ignoreCase = true)
         }
         if (extraMeta.isNotEmpty()) {
             out = out.replace("</metadata>", "$extraMeta  </metadata>", ignoreCase = true)

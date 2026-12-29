@@ -121,25 +121,33 @@ bool EspHal::set_time(const RtcDateTime& dt) {
     return ok;
 }
 
+void EspHal::restore_or_seed_rtc() {
+    const bool restored = TimeServiceRestoreRtc() && get_time().year >= 2024;
+    clock_trusted_.store(restored, std::memory_order_release);
+    if (!restored) {
+        ESP_LOGW(kTag, "RTC time invalid (<2024 or VL set), seeding temporary untrusted clock 2026-12-20 14:20");
+        struct tm ftm{};
+        ftm.tm_year = 2026 - 1900;
+        ftm.tm_mon = 12 - 1;
+        ftm.tm_mday = 20;
+        ftm.tm_hour = 14;
+        ftm.tm_min = 20;
+        timeval tv{mktime(&ftm), 0};
+        settimeofday(&tv, nullptr);
+    }
+}
+
+uint32_t EspHal::monotonic_ms() const {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+}
+
 void EspHal::set_timezone_offset(int8_t offset_hours) {
     tz_offset_hours_ = static_cast<int8_t>(std::clamp<int>(offset_hours, -12, 14));
     const int offset_sec = static_cast<int>(tz_offset_hours_) * 3600;
     NtpServer::GetInstance().SetTimezone(offset_sec, "");
     if (deferred_legacy_rtc_restore_) {
         deferred_legacy_rtc_restore_ = false;
-        const bool restored = TimeServiceRestoreRtc() && get_time().year >= 2024;
-        clock_trusted_.store(restored, std::memory_order_release);
-        if (!restored) {
-            ESP_LOGW(kTag, "RTC legacy restore invalid (<2024 or VL set), seeding temporary clock 2026-12-20 14:20");
-            struct tm ftm{};
-            ftm.tm_year = 2026 - 1900;
-            ftm.tm_mon = 12 - 1;
-            ftm.tm_mday = 20;
-            ftm.tm_hour = 14;
-            ftm.tm_min = 20;
-            timeval tv{mktime(&ftm), 0};
-            settimeofday(&tv, nullptr);
-        }
+        restore_or_seed_rtc();
     }
     ESP_LOGI(kTag, "Timezone set to UTC%+d (%d s)", static_cast<int>(tz_offset_hours_), offset_sec);
 }
@@ -222,19 +230,22 @@ bool EspHal::sync_time_ntp() {
 }
 
 void EspHal::invalidate_battery_cache() {
+    std::lock_guard<std::mutex> lk(battery_mu_);
     last_bat_poll_us_ = 0;
 }
 
 BatteryState EspHal::get_battery() const {
+    std::lock_guard<std::mutex> lk(battery_mu_);
     const int64_t now_us = esp_timer_get_time();
     if (last_bat_poll_us_ == 0 || (now_us - last_bat_poll_us_) >= 30000000LL) {
-        last_bat_poll_us_ = now_us;
         BatteryState b = cached_bat_;
         int lvl = b.percent;
         bool chg = false, dis = false;
         BatteryGauge::Sample sample{};
         auto& gauge = BatteryGauge::GetInstance();
+        bool gauge_ok = false;
         if (gauge.GetBatteryLevel(lvl, chg, dis, &sample)) {
+            gauge_ok = true;
             b.percent = static_cast<uint8_t>(std::clamp(lvl, 0, 100));
             if (sample.mv > 2500) b.millivolts = sample.mv;
             b.current_ma = sample.ma;
@@ -244,6 +255,7 @@ BatteryState EspHal::get_battery() const {
             b.cycle_count = sample.cycle_count;
             b.soh_pct = static_cast<uint8_t>(std::min<uint16_t>(sample.soh_pct, 100));
         } else if (gauge.GetCachedBatteryLevel(lvl, chg, dis)) {
+            gauge_ok = gauge.IsReady();
             b.percent = static_cast<uint8_t>(std::clamp(lvl, 0, 100));
         }
         if (const char* mdl = gauge.GetModelName()) b.gauge_model = mdl;
@@ -253,7 +265,10 @@ BatteryState EspHal::get_battery() const {
         }
         if (b.millivolts <= 2500) {
             uint16_t mv = 0;
-            if (gauge.ReadVoltageMv(mv) && mv > 2500) b.millivolts = mv;
+            if (gauge.ReadVoltageMv(mv) && mv > 2500) {
+                b.millivolts = mv;
+                gauge_ok = true;
+            }
         }
         if (cx25601n_is_ready()) {
             uint8_t chg_stat = 0, vbus_stat = 0;
@@ -270,6 +285,10 @@ BatteryState EspHal::get_battery() const {
         b.charging = chg;
         b.charge_limit_ma = static_cast<uint16_t>(ChargerControl_GetChargeCurrentMa());
         cached_bat_ = b;
+        // Avoid pinning 0% for 30s at early boot while async bq_init is still initializing the gauge.
+        if (gauge_ok && (gauge.IsReady() || b.millivolts > 2500)) {
+            last_bat_poll_us_ = now_us;
+        }
     }
     return cached_bat_;
 }
@@ -319,6 +338,10 @@ void EspHal::exit_sleep() {
     touch_input_set_hibernate(false);
     BatteryGauge::GetInstance().ResumeFromStandby();
     invalidate_battery_cache();
+    if (wifi_on_.load(std::memory_order_acquire) && !wifi_ap_on_.load(std::memory_order_acquire) &&
+        WifiStation::GetInstance().IsLpPaused()) {
+        (void)WifiRadio::GetInstance().ResumeFromSleep();
+    }
     if (AvocadoIsBlePagerActive()) BlePageTurnerSetStandby(false);
     ESP_LOGI(kTag, "Exited low-power standby (320 MHz burst + touch restored)");
 }

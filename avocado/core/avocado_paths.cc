@@ -319,7 +319,8 @@ uint64_t PathResolver::clear_thumbnail_cache() const {
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec)) continue;
-        if (lower_ext(entry.path()) != ".athm") continue;
+        const std::string ext = lower_ext(entry.path());
+        if (ext != ".athm" && ext != ".nocov") continue;
         uint64_t sz = entry.file_size(ec);
         if (fs::remove(entry.path(), ec) && !ec) freed += sz;
     }

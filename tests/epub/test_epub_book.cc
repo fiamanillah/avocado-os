@@ -12,6 +12,7 @@
 #include "avocado/engine/epub/epub_book.h"
 #include "avocado/engine/epub/epub_internal.h"
 #include "avocado/engine/epub/page_renderer.h"
+#include "avocado/engine/epub/zip_reader.h"
 #include "tests/test_common.h"
 
 namespace fs = std::filesystem;
@@ -386,6 +387,60 @@ static void test_xhtml_css_xml_audit_fixes() {
         TEST_CHECK(i + len <= subj.size());
         i += len;
     }
+
+    // 5. ZipReader rejects deflate ratio bombs & forged comp_size before allocation
+    avocado::test::TempDir ztmp("avocado_test_zip_bomb");
+    const std::string bomb_zip = (ztmp.path() / "bomb.zip").string();
+    {
+        auto wr16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        };
+        auto wr32 = [](std::vector<uint8_t>& b, uint32_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        };
+        std::vector<uint8_t> z;
+        // Entry 1: deflate ratio bomb (comp=1, uncomp=2000000 > 1032*1)
+        const uint32_t l1 = 0;
+        wr32(z, 0x04034b50u); wr16(z, 20); wr16(z, 0); wr16(z, 8); wr16(z, 0); wr16(z, 0);
+        wr32(z, 0); wr32(z, 1); wr32(z, 2000000u); wr16(z, 4); wr16(z, 0);
+        z.insert(z.end(), {'b', 'o', 'm', 'b'});
+        z.push_back(0x03);
+        // Entry 2: STORE mismatch (comp=4, uncomp=8)
+        const uint32_t l2 = static_cast<uint32_t>(z.size());
+        wr32(z, 0x04034b50u); wr16(z, 20); wr16(z, 0); wr16(z, 0); wr16(z, 0); wr16(z, 0);
+        wr32(z, 0); wr32(z, 4); wr32(z, 8); wr16(z, 5); wr16(z, 0);
+        z.insert(z.end(), {'s', 't', 'o', 'r', 'e'});
+        z.insert(z.end(), {1, 2, 3, 4});
+        // Central directory
+        const uint32_t cd_off = static_cast<uint32_t>(z.size());
+        auto add_cd = [&](const char* nm, uint16_t meth, uint32_t cs, uint32_t us, uint32_t lho) {
+            const uint16_t nlen = static_cast<uint16_t>(std::string_view(nm).size());
+            wr32(z, 0x02014b50u); wr16(z, 20); wr16(z, 20); wr16(z, 0); wr16(z, meth);
+            wr16(z, 0); wr16(z, 0); wr32(z, 0); wr32(z, cs); wr32(z, us);
+            wr16(z, nlen); wr16(z, 0); wr16(z, 0); wr16(z, 0); wr16(z, 0);
+            wr32(z, 0); wr32(z, lho);
+            z.insert(z.end(), nm, nm + nlen);
+        };
+        add_cd("bomb", 8, 1, 2000000u, l1);
+        add_cd("store", 0, 4, 8, l2);
+        const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+        wr32(z, 0x06054b50u); wr16(z, 0); wr16(z, 0); wr16(z, 2); wr16(z, 2);
+        wr32(z, cd_sz); wr32(z, cd_off); wr16(z, 0);
+        std::ofstream zf(bomb_zip, std::ios::binary);
+        zf.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size()));
+    }
+    avocado::ZipReader zr;
+    TEST_CHECK(zr.open(bomb_zip));
+    std::string sout;
+    std::vector<uint8_t> vout;
+    TEST_CHECK(!zr.read_entry("bomb", sout));
+    TEST_CHECK(!zr.read_entry("bomb", vout));
+    TEST_CHECK(!zr.read_entry("store", sout));
+    TEST_CHECK(!zr.read_entry("store", vout));
 }
 
 int main() {

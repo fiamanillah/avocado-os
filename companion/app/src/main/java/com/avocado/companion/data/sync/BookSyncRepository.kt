@@ -7,6 +7,7 @@ import com.avocado.companion.data.local.CategoryEntity
 import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.data.remote.MetadataClient
 import com.avocado.companion.data.remote.PublicBookMetadata
+import com.avocado.companion.engine.EpubOpfHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -41,10 +42,11 @@ class BookSyncRepository(
         transport: DeviceTransport,
         lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
         localLibraryStore: LocalLibraryStore? = null,
-        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null,
+        onProgress: ((done: Int, total: Int, label: String, etaSec: Int?) -> Unit)? = null
     ): Pair<Int, Int> {
         val r = pushPendingChangesToDeviceInternal(
-            transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
+            transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes, onProgress
         )
         return r.uploadedBooks to r.syncedProgress
     }
@@ -60,7 +62,8 @@ class BookSyncRepository(
         transport: DeviceTransport,
         lookupChapterFrac: ((String, Int, Int) -> Float?)? = null,
         localLibraryStore: LocalLibraryStore? = null,
-        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null
+        drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null,
+        onProgress: ((done: Int, total: Int, label: String, etaSec: Int?) -> Unit)? = null
     ): PushChangesResult = withContext(Dispatchers.IO) {
         var mutatedClips = false
         drainPendingClipDeletes?.invoke { d ->
@@ -81,13 +84,20 @@ class BookSyncRepository(
                 prefetchedRemote = existingRemote
                 existingRemote.map { it.relPath }.toSet() to existingRemote.map { it.bookHash }.filter { it.isNotBlank() }.toSet()
             }
-            for (b in pendingUploads) {
+            val uploadStartMs = System.currentTimeMillis()
+            for ((uIdx, b) in pendingUploads.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val alreadyThere = b.relPath in remotePaths || (b.bookHash.isNotBlank() && b.bookHash in remoteHashes)
                 if (alreadyThere) {
                     bookDao.upsert(b.copy(onDevice = true, pendingUploadToDevice = false))
                     continue
                 }
+                onProgress?.invoke(
+                    uIdx + 1,
+                    pendingUploads.size,
+                    "Uploading ${uIdx + 1}/${pendingUploads.size}: ${b.title}",
+                    estimateRemainingSeconds(uIdx, pendingUploads.size, System.currentTimeMillis() - uploadStartMs, 2500L)
+                )
                 var uploadFile = b.localFilePath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
                 var tempUploadFile: File? = null
                 if (uploadFile == null && localLibraryStore != null && coverCacheDir != null) {
@@ -186,6 +196,31 @@ class BookSyncRepository(
         target
     }
 
+    private suspend fun ensureCategoriesAndNormalizeUncategorized() {
+        val allBooks = bookDao.getAll()
+        if (allBooks.isEmpty()) return
+        val normalized = mutableListOf<BookEntity>()
+        val finalCats = linkedSetOf<String>()
+        val seriesSet = hashSetOf<String>()
+        for (b in allBooks) {
+            if (b.series.isNotBlank()) seriesSet += b.series
+            val cat = EpubOpfHelper.inferCategory(b.category, b.genresCsv, b.series)
+            if (cat != b.category && b.category.let { it.isBlank() || it.equals("Uncategorized", ignoreCase = true) }) {
+                normalized += b.copy(category = cat)
+            }
+            if (cat.isNotBlank()) finalCats += cat
+        }
+        val existingCats = categoryDao.getAll().associateBy { it.name.lowercase() }
+        val toInsertCats = finalCats.filter { it.lowercase() !in existingCats }.mapIndexed { idx, nm ->
+            CategoryEntity(name = nm, sortOrder = existingCats.size + idx, isSeries = nm in seriesSet)
+        }
+        if (normalized.isEmpty() && toInsertCats.isEmpty()) return
+        db.withTransaction {
+            if (normalized.isNotEmpty()) bookDao.upsertAll(normalized)
+            if (toInsertCats.isNotEmpty()) categoryDao.upsertAll(toInsertCats)
+        }
+    }
+
     private suspend fun pushCategoriesIfChanged(transport: DeviceTransport, books: List<BookEntity>) {
         val sig = PosCodec.sha256Hex(TsvSyncCodec.serializeCategoriesTsv(books).toByteArray(Charsets.UTF_8))
         val prev = prefs?.lastPushedCategoriesSig?.ifBlank { lastPushedCategoriesSig } ?: lastPushedCategoriesSig
@@ -198,7 +233,11 @@ class BookSyncRepository(
 
     private suspend fun mergeAndPruneLibrary(remoteBooks: List<BookEntity>, pruneMissing: Boolean): List<String> {
         val existing = bookDao.getAll().associateBy { it.relPath }
-        val merged = remoteBooks.map { rb -> mergeDeviceAndLocalBook(existing[rb.relPath], rb) }
+        val merged = remoteBooks.map { rb ->
+            val m = mergeDeviceAndLocalBook(existing[rb.relPath], rb)
+            val inferred = EpubOpfHelper.inferCategory(m.category, m.genresCsv, m.series)
+            if (inferred != m.category) m.copy(category = inferred) else m
+        }
         db.withTransaction {
             if (merged.isNotEmpty()) bookDao.upsertAll(merged)
             if (pruneMissing) {
@@ -206,8 +245,9 @@ class BookSyncRepository(
                 if (keep.isNotEmpty()) bookDao.deleteMissingDeviceBooks(keep)
                 else bookDao.deleteAllDeviceBooks()
             }
-            val cats = merged.map { it.category.ifBlank { "Uncategorized" } }.distinct().mapIndexed { i, nm ->
-                CategoryEntity(name = nm, sortOrder = i, isSeries = merged.any { it.series == nm })
+            val allAfter = bookDao.getAll()
+            val cats = allAfter.map { it.category.ifBlank { "Uncategorized" } }.distinct().mapIndexed { i, nm ->
+                CategoryEntity(name = nm, sortOrder = i, isSeries = allAfter.any { it.series == nm })
             }
             categoryDao.upsertAll(cats)
         }
@@ -309,12 +349,14 @@ class BookSyncRepository(
         lastStateSig: String = "",
         lastClipSig: String = "",
         lastStatsSig: String = "",
-        onStage: (String) -> Unit = {}
+        onStage: (String) -> Unit = {},
+        onProgress: ((done: Int, total: Int, label: String, etaSec: Int?) -> Unit)? = null
     ): Result<PrioritySyncDeltaOutcome> = withContext(Dispatchers.IO) {
         runCatching {
+            ensureCategoriesAndNormalizeUncategorized()
             onStage("Syncing local progress & highlights…")
             val (uploaded, pushedProg, prefetchedRemote, mutatedClips) = pushPendingChangesToDeviceInternal(
-                transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes
+                transport, lookupChapterFrac, localLibraryStore, drainPendingClipDeletes, onProgress
             )
             val pushedLocal = uploaded > 0 || pushedProg > 0 || mutatedClips
             val localBooks = bookDao.getAll()
@@ -331,6 +373,7 @@ class BookSyncRepository(
             ) && statsAligned
 
             if (alignedDigests) {
+                pushCategoriesIfChanged(transport, localBooks)
                 return@runCatching PrioritySyncDeltaOutcome(
                     skippedAligned = true,
                     booksCount = maxOf(status.booksCount, localBooks.size),
@@ -345,6 +388,8 @@ class BookSyncRepository(
             val fullLib = true
             var stateHandled = false
             var dirtyClipBooks: List<String>? = null
+            val cachedHlSigs = prefs?.loadCachedHlSigs() ?: mutableMapOf()
+            var latestStateHlSigs: Map<String, String>? = null
             val booksAligned = status.booksSig.isNotBlank() &&
                 status.booksSig == lastBooksSig &&
                 status.booksCount == deviceCount &&
@@ -359,7 +404,9 @@ class BookSyncRepository(
                     val localByRel = localBooks.associateBy { it.relPath }
                     val updatedRows = mutableListOf<BookEntity>()
                     val dirtyClips = mutableListOf<String>()
+                    val nextHlMap = mutableMapOf<String, String>()
                     for (sr in syncState.books) {
+                        if (sr.hlSig.isNotBlank()) nextHlMap[sr.relPath] = sr.hlSig
                         val old = localByRel[sr.relPath] ?: continue
                         val keepLocalProg = old.pendingProgressSync && old.updatedTs >= sr.updatedTs
                         val useRemote = !keepLocalProg && (
@@ -387,11 +434,13 @@ class BookSyncRepository(
                                 bookmarkCount = sr.bookmarkCount
                             )
                         }
-                        if (sr.highlightCount != old.highlightCount ||
+                        val hlChanged = (sr.hlSig.isNotBlank() && cachedHlSigs[sr.relPath] != sr.hlSig)
+                        if (sr.highlightCount != old.highlightCount || hlChanged ||
                             (status.clipSig != lastClipSig && sr.updatedTs > old.updatedTs)) {
                             dirtyClips += sr.relPath
                         }
                     }
+                    latestStateHlSigs = nextHlMap
                     if (updatedRows.isNotEmpty()) {
                         db.withTransaction { bookDao.upsertAll(updatedRows) }
                     }
@@ -452,11 +501,17 @@ class BookSyncRepository(
                             }
                         }
                     }
-                    val toUpsert = diff.updatedEntities + newEntities
-                    val existingCatNames = if (diff.categoriesChanged.isNotEmpty()) {
-                        categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
-                    } else mutableSetOf()
-                    val newCats = diff.categoriesChanged
+                    val toUpsert = (diff.updatedEntities + newEntities).map { ent ->
+                        val cat = EpubOpfHelper.inferCategory(ent.category, ent.genresCsv, ent.series)
+                        if (cat != ent.category) ent.copy(category = cat) else ent
+                    }
+                    val keepCats = (diff.categoriesChanged +
+                        toUpsert.map { it.category.ifBlank { "Uncategorized" } } +
+                        localBooks.filter { !it.onDevice && it.relPath !in diff.removedRelPaths }
+                            .map { it.category.ifBlank { "Uncategorized" } }
+                        ).distinct()
+                    val existingCatNames = categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
+                    val newCats = keepCats
                         .filter { existingCatNames.add(it.lowercase()) }
                         .map { CategoryEntity(name = it) }
                     db.withTransaction {
@@ -470,7 +525,7 @@ class BookSyncRepository(
                             categoryDao.upsertAll(newCats)
                         }
                         if (diff.categoriesChanged.isNotEmpty()) {
-                            categoryDao.deleteOrphaned(diff.categoriesChanged)
+                            categoryDao.deleteOrphaned(keepCats)
                         }
                     }
                     booksTotal = maxOf(booksTotal, manifest.size)
@@ -512,6 +567,9 @@ class BookSyncRepository(
                         clipsSynced = true
                     }
                 }
+                if (clipsSynced && latestStateHlSigs != null) {
+                    prefs?.saveCachedHlSigs(latestStateHlSigs)
+                }
             }
             var statsSynced = false
             val needStats = status.statsSig.isBlank() || status.statsSig != lastStatsSig
@@ -523,6 +581,8 @@ class BookSyncRepository(
                 if (stats.isNotEmpty()) statDao.upsertAll(stats)
                 statsSynced = true
             }
+
+            pushCategoriesIfChanged(transport, bookDao.getAll())
 
             PrioritySyncDeltaOutcome(
                 skippedAligned = false,
@@ -546,13 +606,16 @@ class BookSyncRepository(
         downloadEpubs: Boolean = true,
         onlyUntriedCovers: Boolean = false,
         throttleMs: Long = 350L,
-        onStage: (String) -> Unit = {}
+        onStage: (String) -> Unit = {},
+        onProgress: ((done: Int, total: Int, label: String, etaSec: Int?) -> Unit)? = null
     ): Pair<Int, Int> = withContext(Dispatchers.IO) {
         val candidates = bookDao.getAll().filter { it.onDevice }
         if (candidates.isEmpty()) return@withContext 0 to 0
         var coversCached = 0
         var epubsCached = 0
         var consecutiveFailures = 0
+        var workDone = 0
+        val startMs = System.currentTimeMillis()
         val deferredCatalog = linkedMapOf<String, LocalLibraryStore.CatalogEntry>()
         val (knownRels, knownHashes) = localLibraryStore?.loadCatalogKeys() ?: (emptySet<String>() to emptySet())
         val pendingCoverUpdates = mutableListOf<BookEntity>()
@@ -575,7 +638,15 @@ class BookSyncRepository(
                 var coverTransportFailed = false
 
                 if (shouldFetchCover) {
-                    onStage("Caching cover ${idx + 1}/${candidates.size}: ${currentBook.title}")
+                    val label = "Caching cover ${idx + 1}/${candidates.size}: ${currentBook.title}"
+                    onStage(label)
+                    onProgress?.invoke(
+                        idx + 1,
+                        candidates.size,
+                        label,
+                        estimateRemainingSeconds(workDone, candidates.size - idx + workDone, System.currentTimeMillis() - startMs, 900L)
+                    )
+                    workDone++
                     val dir = coverCacheDir
                     val outFile = dir?.let {
                         if (!it.exists()) it.mkdirs()
@@ -632,7 +703,15 @@ class BookSyncRepository(
 
                 if (downloadEpubs && !hasUserEpub) {
                     currentCoroutineContext().ensureActive()
-                    onStage("Caching EPUB ${idx + 1}/${candidates.size}: ${currentBook.title}")
+                    val label = "Caching EPUB ${idx + 1}/${candidates.size}: ${currentBook.title}"
+                    onStage(label)
+                    onProgress?.invoke(
+                        idx + 1,
+                        candidates.size,
+                        label,
+                        estimateRemainingSeconds(workDone, candidates.size - idx + workDone, System.currentTimeMillis() - startMs, 1800L)
+                    )
+                    workDone++
                     val coverFile = currentBook.localCoverPath.takeIf { it.isNotBlank() }?.let { File(it) }
                         ?.takeIf { it.exists() && it.length() > 64L }
                     if (cachedEpub != null) {
@@ -694,8 +773,14 @@ class BookSyncRepository(
         booksCacheDir: File? = null,
         localLibraryStore: LocalLibraryStore? = null,
         drainPendingClipDeletes: (suspend (suspend (PendingClipDelete) -> Boolean) -> Unit)? = null,
-        onBookSyncProgress: ((Int, Int, String) -> Unit)? = null
+        lastBooksSig: String = "",
+        lastStateSig: String = "",
+        lastClipSig: String = "",
+        lastStatsSig: String = "",
+        companionDeviceId: String = "",
+        onBookSyncProgress: ((Int, Int, String, Int?) -> Unit)? = null
     ): CrossSyncResult = withContext(Dispatchers.IO) {
+        ensureCategoriesAndNormalizeUncategorized()
         var deviceOk = false
         var booksSavedToPhone = 0
         if (transport != null) {
@@ -706,7 +791,12 @@ class BookSyncRepository(
                     status = status,
                     lookupChapterFrac = lookupChapterFrac,
                     localLibraryStore = localLibraryStore,
-                    drainPendingClipDeletes = drainPendingClipDeletes
+                    drainPendingClipDeletes = drainPendingClipDeletes,
+                    lastBooksSig = lastBooksSig.ifBlank { prefs?.lastBooksSig.orEmpty() },
+                    lastStateSig = lastStateSig.ifBlank { prefs?.lastStateSig.orEmpty() },
+                    lastClipSig = lastClipSig.ifBlank { prefs?.lastClipSig.orEmpty() },
+                    lastStatsSig = lastStatsSig.ifBlank { prefs?.lastStatsSig.orEmpty() },
+                    onProgress = { d, t, lbl, eta -> onBookSyncProgress?.invoke(d, t, lbl, eta) }
                 )
                 deviceOk = delta.isSuccess
                 if (deviceOk) {
@@ -718,7 +808,8 @@ class BookSyncRepository(
                             localLibraryStore = localLibraryStore,
                             downloadEpubs = true,
                             throttleMs = 250L,
-                            onStage = { msg -> onBookSyncProgress?.invoke(0, 1, msg) }
+                            onStage = { msg -> onBookSyncProgress?.invoke(0, 1, msg, null) },
+                            onProgress = { d, t, lbl, eta -> onBookSyncProgress?.invoke(d, t, lbl, eta) }
                         )
                         booksSavedToPhone = savedEpubs
                     }
@@ -781,8 +872,10 @@ class BookSyncRepository(
                             }
                             pulled++
                         }
-                        book.progressPct > 0 && (remote == null || book.progressPct > remotePct || book.updatedTs > remoteTs + 5) -> {
-                            if (koSyncClient.pushProgress(base, koConfig.user.trim(), authKey, docHash, book.progressPct)) {
+                        book.progressPct > 0 && book.progressPct != remotePct &&
+                            (remote == null || book.progressPct > remotePct || book.updatedTs > remoteTs + 5) -> {
+                            val devId = companionDeviceId.ifBlank { prefs?.companionDeviceId.orEmpty() }
+                            if (koSyncClient.pushProgress(base, koConfig.user.trim(), authKey, docHash, book.progressPct, devId)) {
                                 bookDao.upsert(book.copy(syncedToServer = true))
                                 pushed++
                             }
@@ -1127,6 +1220,23 @@ class BookSyncRepository(
     }
 
     companion object {
+        internal fun estimateRemainingSeconds(
+            done: Int,
+            total: Int,
+            elapsedMs: Long,
+            fallbackPerItemMs: Long = 1500L
+        ): Int? {
+            if (total <= 0) return null
+            val remaining = (total - done).coerceAtLeast(0)
+            if (remaining == 0) return 0
+            val perItemMs = if (done > 0 && elapsedMs >= 200L) {
+                elapsedMs.toDouble() / done.toDouble()
+            } else {
+                fallbackPerItemMs.toDouble()
+            }
+            return kotlin.math.ceil((perItemMs * remaining) / 1000.0).toInt().coerceAtLeast(1)
+        }
+
         internal fun isDigestAligned(
             status: DeviceStatus,
             deviceBookCount: Int,

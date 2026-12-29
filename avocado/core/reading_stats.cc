@@ -1,12 +1,11 @@
 #include "avocado/core/reading_stats.h"
 #include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -75,43 +74,42 @@ bool ReadingStatsStore::load(bool force) {
     carry_sec_ = 0;
 
     auto try_parse = [&](const std::string& p) -> bool {
-        std::ifstream tf(p);
-        if (!tf.good() || tf.peek() == std::ifstream::traits_type::eof()) return false;
+        std::string raw;
+        if (!read_file_str(p, raw) || raw.empty()) return false;
         std::map<std::string, DailyReadingRow> parsed_days;
         std::unordered_set<std::string> parsed_done;
         uint32_t parsed_carry = 0;
         bool saw_header = false;
-        std::string line;
-        while (std::getline(tf, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
+        for_each_line(raw, [&](const std::string& line) {
+            if (line.empty()) return;
             if (line[0] == '#') {
                 if (line.rfind("# avocado reading_stats", 0) == 0) saw_header = true;
                 else if (line.rfind("# carry_sec=", 0) == 0) {
                     parsed_carry = std::min<uint32_t>(
                         59u, static_cast<uint32_t>(std::strtoul(line.c_str() + 12, nullptr, 10)));
                 }
-                continue;
+                return;
             }
             if (line.rfind("DONE\t", 0) == 0) {
                 std::string k = line.substr(5);
                 if (!k.empty()) parsed_done.insert(std::move(k));
-                continue;
+                return;
             }
-            std::istringstream ss(line);
-            std::string dk, ms, ps, bs;
-            if (!std::getline(ss, dk, '\t') || !std::getline(ss, ms, '\t') ||
-                !std::getline(ss, ps, '\t')) {
-                continue;
-            }
-            std::getline(ss, bs, '\t');
-            if (dk.size() != 10) continue;
+            const size_t t1 = line.find('\t');
+            const size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+            const size_t t3 = (t2 == std::string::npos) ? std::string::npos : line.find('\t', t2 + 1);
+            if (t1 != 10 || t2 == std::string::npos) return;
+            const size_t t4 = (t3 == std::string::npos) ? std::string::npos : line.find('\t', t3 + 1);
             DailyReadingRow row;
-            row.minutes = static_cast<uint32_t>(std::strtoul(ms.c_str(), nullptr, 10));
-            row.pages = static_cast<uint32_t>(std::strtoul(ps.c_str(), nullptr, 10));
-            row.books_finished = static_cast<uint16_t>(std::strtoul(bs.c_str(), nullptr, 10));
-            parsed_days[dk] = row;
-        }
+            row.minutes = static_cast<uint32_t>(std::strtoul(line.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10));
+            const size_t p_end = (t3 == std::string::npos) ? line.size() : t3;
+            row.pages = static_cast<uint32_t>(std::strtoul(line.substr(t2 + 1, p_end - t2 - 1).c_str(), nullptr, 10));
+            if (t3 != std::string::npos) {
+                const size_t b_end = (t4 == std::string::npos) ? line.size() : t4;
+                row.books_finished = static_cast<uint16_t>(std::strtoul(line.substr(t3 + 1, b_end - t3 - 1).c_str(), nullptr, 10));
+            }
+            parsed_days[line.substr(0, 10)] = row;
+        });
         if (!saw_header && parsed_days.empty() && parsed_done.empty()) return false;
         days_ = std::move(parsed_days);
         finished_keys_ = std::move(parsed_done);

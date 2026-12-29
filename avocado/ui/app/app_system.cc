@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -76,14 +75,14 @@ void AvocadoApp::eject_usb_msc_async(ScreenId return_screen, int return_detail) 
 }
 
 void AvocadoApp::load_battery_health_state() {
-    std::ifstream f(paths_.settings_dir() + "/battery_health.csv");
-    if (!f.good()) return;
-    std::string line, last;
-    while (std::getline(f, line)) {
+    std::string raw;
+    if (!read_file_str(paths_.settings_dir() + "/battery_health.csv", raw)) return;
+    std::string last;
+    for_each_line(raw, [&](const std::string& line) {
         if (!line.empty() && line[0] != '#' && line.find(',') != std::string::npos) {
             last = line;
         }
-    }
+    });
     auto comma = last.rfind(',');
     if (comma != std::string::npos) {
         bat_sw_cycles_x100_ = static_cast<uint32_t>(std::strtoul(last.c_str() + comma + 1, nullptr, 10));
@@ -96,18 +95,19 @@ void AvocadoApp::log_battery_health_event(const BatteryState& b, const char* eve
     std::error_code ec;
     fs::create_directories(paths_.settings_dir(), ec);
     const bool need_hdr = !fs::exists(csv_path, ec);
-    std::ofstream f(csv_path, std::ios::app);
-    if (!f.good()) return;
-    if (need_hdr) {
-        f << "# timestamp,event,soc_pct,mv,full_mah,design_mah,soh_pct,hw_cycles,sw_cycles_x100\n";
-    }
     const auto t = hal_.get_time();
-    char ts[32];
-    std::snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d", t.year, t.month, t.day, t.hour, t.minute);
-    f << ts << ',' << (event_name ? event_name : "log") << ','
-      << static_cast<int>(b.percent) << ',' << b.millivolts << ','
-      << b.full_mah << ',' << b.design_mah << ',' << static_cast<int>(b.soh_pct) << ','
-      << b.cycle_count << ',' << bat_sw_cycles_x100_ << '\n';
+    StrBuf sb;
+    if (need_hdr) {
+        sb.add("# timestamp,event,soc_pct,mv,full_mah,design_mah,soh_pct,hw_cycles,sw_cycles_x100\n");
+    }
+    sb.fmt("%04d-%02d-%02d %02d:%02d,%s,%d,%u,%u,%u,%d,%u,%u\n",
+           t.year, t.month, t.day, t.hour, t.minute,
+           event_name ? event_name : "log",
+           static_cast<int>(b.percent), static_cast<unsigned>(b.millivolts),
+           static_cast<unsigned>(b.full_mah), static_cast<unsigned>(b.design_mah),
+           static_cast<int>(b.soh_pct), static_cast<unsigned>(b.cycle_count),
+           static_cast<unsigned>(bat_sw_cycles_x100_));
+    (void)write_file_str(csv_path, sb.str(), true);
 }
 
 bool AvocadoApp::ensure_wifi_connected_brief(bool& turned_on_out) {

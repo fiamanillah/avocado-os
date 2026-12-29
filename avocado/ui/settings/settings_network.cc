@@ -96,17 +96,23 @@ void AvocadoApp::render_wifi_settings() {
 
     if (on && !cur_ssid.empty()) {
         lv_obj_t* fg = lv_button_create(top_card);
-        lv_obj_set_size(fg, 168, 36);
-        lv_obj_align(fg, LV_ALIGN_BOTTOM_LEFT, 42, 0);
+        lv_obj_set_size(fg, 180, 44);
+        lv_obj_align(fg, LV_ALIGN_BOTTOM_LEFT, 42, 4);
+        lv_obj_clear_flag(fg, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_set_ext_click_area(fg, 10);
         lv_obj_add_style(fg, &st_row_, 0);
         lv_obj_set_style_border_color(fg, sc_ink(), 0);
-        lv_obj_set_style_radius(fg, 18, 0);
+        lv_obj_set_style_radius(fg, 22, 0);
         lv_obj_set_style_pad_all(fg, 0, 0);
         lv_obj_center(s_label(fg, "Forget Network", f_xs(), sc_ink()));
         lv_obj_add_event_cb(fg, [](lv_event_t* e) {
+            lv_event_stop_bubbling(e);
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             std::string old = a->hal_.wifi_ssid();
             a->hal_.forget_wifi(old);
+            if (a->wifi_last_failed_saved_ssid_ == old) {
+                a->wifi_last_failed_saved_ssid_.clear();
+            }
             if (a->cfg_.wifi_ssid == old) {
                 a->cfg_.wifi_ssid.clear();
                 a->cfg_.wifi_pass.clear();
@@ -114,7 +120,7 @@ void AvocadoApp::render_wifi_settings() {
             }
             a->wifi_status_ = "Forgot " + old;
             a->refresh_status_bar();
-            a->show_screen(ScreenId::SettingsDetail, 3);
+            a->show_screen(ScreenId::SettingsDetail, 3, false);
         }, LV_EVENT_CLICKED, this);
     }
 
@@ -246,7 +252,7 @@ void AvocadoApp::render_wifi_settings() {
             if (font_icon_sm_) lv_obj_align(s_icon(row, icons::ICON_WIFI, font_icon_sm_, fg), LV_ALIGN_LEFT_MID, 0, 0);
             lv_obj_t* nl = s_label(row, net.ssid.c_str(), f_sm(), fg);
             lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
-            lv_obj_set_size(nl, saved ? 280 : 320, 26);
+            lv_obj_set_size(nl, (saved || connected) ? 240 : 320, 26);
             lv_obj_align(nl, LV_ALIGN_TOP_LEFT, 40, 12);
 
             std::string meta = std::string(rssi_quality(net.rssi)) + " (" + std::to_string(net.rssi) + " dBm)";
@@ -255,35 +261,47 @@ void AvocadoApp::render_wifi_settings() {
             if (saved && !connected) meta += " · Saved";
             lv_obj_align(s_label(row, meta.c_str(), f_xs(), sub), LV_ALIGN_BOTTOM_LEFT, 40, -10);
 
+            auto attach_forget_btn = [&](lv_coord_t x_off) {
+                lv_obj_t* fgb = lv_button_create(row);
+                lv_obj_set_size(fgb, 92, 46);
+                lv_obj_align(fgb, LV_ALIGN_RIGHT_MID, x_off, 0);
+                lv_obj_clear_flag(fgb, LV_OBJ_FLAG_EVENT_BUBBLE);
+                lv_obj_clear_flag(fgb, LV_OBJ_FLAG_GESTURE_BUBBLE);
+                lv_obj_set_ext_click_area(fgb, 12);
+                lv_obj_add_style(fgb, &st_row_, 0);
+                lv_obj_set_style_border_color(fgb, connected ? sc_paper() : sc_ink(), 0);
+                lv_obj_set_style_radius(fgb, 23, 0);
+                lv_obj_set_style_pad_all(fgb, 0, 0);
+                lv_obj_center(s_label(fgb, "Forget", f_xs(), sc_ink()));
+                lv_obj_set_user_data(fgb, reinterpret_cast<void*>(i));
+                lv_obj_add_event_cb(fgb, [](lv_event_t* e) {
+                    lv_event_stop_bubbling(e);
+                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                    size_t idx = reinterpret_cast<size_t>(
+                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                    if (idx >= a->wifi_networks_.size()) return;
+                    const std::string target_ssid = a->wifi_networks_[idx].ssid;
+                    a->hal_.forget_wifi(target_ssid);
+                    if (a->wifi_last_failed_saved_ssid_ == target_ssid) {
+                        a->wifi_last_failed_saved_ssid_.clear();
+                    }
+                    if (a->cfg_.wifi_ssid == target_ssid) {
+                        a->cfg_.wifi_ssid.clear();
+                        a->cfg_.wifi_pass.clear();
+                        a->save_config();
+                    }
+                    a->wifi_status_ = "Forgot " + target_ssid;
+                    a->refresh_status_bar();
+                    a->show_screen(ScreenId::SettingsDetail, 3, false);
+                }, LV_EVENT_CLICKED, this);
+            };
+
             if (connected) {
-                lv_obj_align(s_label(row, "Connected", f_xs(), sc_paper()), LV_ALIGN_RIGHT_MID, 0, 0);
+                lv_obj_align(s_label(row, "Connected", f_xs(), sc_paper()), LV_ALIGN_RIGHT_MID, -104, 0);
+                attach_forget_btn(0);
             } else {
                 if (saved) {
-                    lv_obj_t* fgb = lv_button_create(row);
-                    lv_obj_set_size(fgb, 72, 32);
-                    lv_obj_align(fgb, LV_ALIGN_RIGHT_MID, -26, 0);
-                    lv_obj_clear_flag(fgb, LV_OBJ_FLAG_EVENT_BUBBLE);
-                    lv_obj_add_style(fgb, &st_row_, 0);
-                    lv_obj_set_style_border_color(fgb, sc_ink(), 0);
-                    lv_obj_set_style_radius(fgb, 16, 0);
-                    lv_obj_set_style_pad_all(fgb, 0, 0);
-                    lv_obj_center(s_label(fgb, "Forget", f_xs(), sc_ink()));
-                    lv_obj_set_user_data(fgb, reinterpret_cast<void*>(i));
-                    lv_obj_add_event_cb(fgb, [](lv_event_t* e) {
-                        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                        size_t idx = reinterpret_cast<size_t>(
-                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
-                        if (idx >= a->wifi_networks_.size()) return;
-                        const std::string target_ssid = a->wifi_networks_[idx].ssid;
-                        a->hal_.forget_wifi(target_ssid);
-                        if (a->cfg_.wifi_ssid == target_ssid) {
-                            a->cfg_.wifi_ssid.clear();
-                            a->cfg_.wifi_pass.clear();
-                            a->save_config();
-                        }
-                        a->wifi_status_ = "Forgot " + target_ssid;
-                        a->show_screen(ScreenId::SettingsDetail, 3, false);
-                    }, LV_EVENT_CLICKED, this);
+                    attach_forget_btn(-28);
                 } else if (net.secured && font_icon_xs_) {
                     lv_obj_align(s_icon(row, icons::ICON_LOCK, font_icon_xs_, sc_muted()), LV_ALIGN_RIGHT_MID, -28, 0);
                 }

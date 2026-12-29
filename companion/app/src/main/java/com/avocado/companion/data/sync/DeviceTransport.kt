@@ -119,7 +119,8 @@ data class PluginInfoDto(
     val name: String = "",
     val version: String = "1.0.0",
     val description: String = "",
-    val elf_url: String = ""
+    val elf_url: String = "",
+    val sha256: String = ""
 )
 
 data class PendingClipDelete(
@@ -232,7 +233,14 @@ interface DeviceTransport {
     suspend fun fetchBookMetadataAndCover(relPath: String): Pair<DeviceBookMeta?, ByteArray?> =
         fetchBookMetadata(relPath) to fetchBookCoverBytes(relPath)
     suspend fun fetchPlugins(): List<PluginInfoDto> = emptyList()
-    suspend fun installPluginFromUrl(id: String, name: String, version: String, desc: String, elfUrl: String): Boolean = false
+    suspend fun installPluginFromUrl(
+        id: String,
+        name: String,
+        version: String,
+        desc: String,
+        elfUrl: String,
+        expectedSha256: String = ""
+    ): Boolean = false
     suspend fun removePlugin(id: String): Boolean = false
     suspend fun pairDevice(deviceId: String, deviceName: String): String? = null
     suspend fun forgetPairing(): Boolean = false

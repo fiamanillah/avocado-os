@@ -16,37 +16,8 @@ std::vector<GDriveFile> GDriveClient::parse_files_json(const std::string& json) 
     size_t lb = json_find_key_value(json, "files");
     if (lb == std::string::npos || lb >= json.size() || json[lb] != '[') return out;
 
-    size_t pos = lb + 1;
-    while (pos < json.size()) {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' ||
-                                     json[pos] == '\n' || json[pos] == ',')) {
-            ++pos;
-        }
-        if (pos >= json.size() || json[pos] == ']') break;
-        if (json[pos] != '{') {
-            ++pos;
-            continue;
-        }
-        // Walk balanced braces while respecting JSON strings and escapes
-        size_t ob = pos;
-        int depth = 0;
-        size_t cb = std::string::npos;
-        for (size_t i = ob; i < json.size(); ++i) {
-            if (json[i] == '"') {
-                std::string dummy;
-                size_t after = i;
-                if (!json_read_string_at(json, i, dummy, &after)) break;
-                i = after - 1;
-            } else if (json[i] == '{') {
-                ++depth;
-            } else if (json[i] == '}') {
-                --depth;
-                if (depth == 0) { cb = i; break; }
-            }
-        }
-        if (cb == std::string::npos) break;
-        std::string item = json.substr(ob, cb - ob + 1);
-
+    json_for_each_object(json, lb + 1, [&](std::string_view sv) {
+        std::string item(sv);
         GDriveFile f;
         json_extract_str(item, "id", f.id);
         json_extract_str(item, "name", f.name);
@@ -58,8 +29,7 @@ std::vector<GDriveFile> GDriveClient::parse_files_json(const std::string& json) 
             json_extract_u64(item, "size", f.size_bytes);
         }
         if (!f.id.empty() && !f.name.empty()) out.push_back(std::move(f));
-        pos = cb + 1;
-    }
+    });
     return out;
 }
 

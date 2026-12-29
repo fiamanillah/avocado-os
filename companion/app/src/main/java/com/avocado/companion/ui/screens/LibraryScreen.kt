@@ -82,8 +82,8 @@ fun LibraryScreen(
 
     var pendingBookUri by remember { mutableStateOf<Uri?>(null) }
     var optOptimize by remember { mutableStateOf(true) }
-    var optStripFonts by remember { mutableStateOf(false) }
-    var optGrayscale by remember { mutableStateOf(true) }
+    var optStripFonts by remember { mutableStateOf(true) }
+    var optGrayscale by remember { mutableStateOf(false) }
     var optCategory by remember { mutableStateOf("Uncategorized") }
 
     val localFolderLabel by vm.localFolderLabel.collectAsState()
@@ -233,20 +233,20 @@ fun LibraryScreen(
                 onCreate = { vm.createCategory(it) }
             )
             ToggleRow(
-                title = "Optimize EPUB for E-Ink",
-                subtitle = "Resize images & strip bloated embedded fonts",
+                title = "Optimize EPUB for Reader",
+                subtitle = "Resize oversized images & strip fonts (keeps color)",
                 checked = optOptimize,
                 onCheckedChange = { optOptimize = it }
             )
             if (optOptimize) {
                 ToggleRow(
-                    title = "Convert covers & images to grayscale",
+                    title = "Convert covers & images to B&W",
                     checked = optGrayscale,
                     onCheckedChange = { optGrayscale = it }
                 )
                 ToggleRow(
                     title = "Strip embedded fonts",
-                    subtitle = "Use e-reader system fonts instead",
+                    subtitle = "Use fast system reader fonts instead",
                     checked = optStripFonts,
                     onCheckedChange = { optStripFonts = it }
                 )

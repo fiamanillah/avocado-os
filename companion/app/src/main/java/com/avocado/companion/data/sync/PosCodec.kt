@@ -11,14 +11,35 @@ object PosCodec {
     fun isLocalOrLanHost(url: String): Boolean {
         val low = url.trim().lowercase()
         if (!low.startsWith("http://")) return false
-        val hostPort = low.removePrefix("http://").substringBefore('/').substringBefore('@')
-        val host = hostPort.substringBefore(':')
+        val uri = runCatching { java.net.URI(low) }.getOrNull() ?: return false
+        if (!uri.rawUserInfo.isNullOrEmpty()) return false
+        val host = uri.host?.trim('[', ']') ?: return false
+        if (host.isEmpty()) return false
         return host == "localhost" ||
             host == "127.0.0.1" ||
+            host == "::1" ||
             host.startsWith("192.168.") ||
             host.startsWith("10.") ||
             host.endsWith(".local") ||
             Regex("""^172\.(1[6-9]|2[0-9]|3[01])\.""").containsMatchIn(host)
+    }
+
+    fun normalizeMediaRelKey(fullPath: String): String {
+        val p = fullPath.replace('\\', '/')
+        val rootMarkers = listOf("/metalio/e-ink/books/", "/books/", "/audiobooks/", "/music/")
+        for (m in rootMarkers) {
+            val idx = p.indexOf(m)
+            if (idx >= 0) {
+                val rel = p.substring(idx + m.length).trim('/')
+                if (rel.isNotEmpty()) return rel
+            }
+        }
+        val sdIdx = p.lastIndexOf("/sdcard/")
+        if (sdIdx >= 0) {
+            val rel = p.substring(sdIdx + 8).trim('/')
+            if (rel.isNotEmpty()) return rel
+        }
+        return p.substringAfterLast('/')
     }
 
     fun requireHttpsUnlessLan(rawUrl: String): String {

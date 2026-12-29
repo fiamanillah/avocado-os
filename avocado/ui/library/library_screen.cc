@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <sys/stat.h>
 
 #include "avocado/ui/theme/avocado_icons.h"
@@ -17,11 +16,21 @@ namespace fs = std::filesystem;
 
 namespace avocado {
 
+bool AvocadoApp::library_query_matches_cache(const LibraryQuery& q) const {
+    return library_sorted_query_.tab == q.tab &&
+           library_sorted_query_.status == q.status &&
+           library_sorted_query_.format == q.format &&
+           library_sorted_query_.sort == q.sort &&
+           library_sorted_query_.sort_asc == q.sort_asc &&
+           library_sorted_query_.active_category == q.active_category &&
+           library_sorted_query_.active_subdir == q.active_subdir &&
+           library_sorted_query_.search == q.search;
+}
+
 void AvocadoApp::render_library() {
     library_query_.page_size = 6;
     std::vector<std::string> next_page_covers;
     LibraryPageResult page_res;
-    bool need_bg_probe = false;
     bool got_lock = false;
     {
         std::unique_lock<std::mutex> lk(companion_mu_, std::try_to_lock);
@@ -30,31 +39,31 @@ void AvocadoApp::render_library() {
             if (!library_cache_valid_) {
                 refresh_library_cache_unlocked(false);
             }
-            page_res = build_library_page(
-                paths_, progress_store_, library_index_, library_query_,
-                &cached_library_books_, &next_page_covers, &cached_library_root_dirs_, &category_store_,
-                /*allow_probe=*/false);
-            for (const auto& b : cached_library_books_) {
-                if (!b.is_dir && !library_index_.has_cached(b.full_path, b.size_bytes, b.mtime_sec)) {
-                    need_bg_probe = true;
-                    break;
-                }
+            if (!library_sorted_valid_ || !library_query_matches_cache(library_query_)) {
+                library_sorted_items_ = build_library_all(
+                    paths_, progress_store_, library_index_, library_query_,
+                    &cached_library_books_, &cached_library_root_dirs_, &category_store_,
+                    /*allow_probe=*/false);
+                library_sorted_query_ = library_query_;
+                library_sorted_valid_ = true;
             }
+            page_res = slice_library_page(library_sorted_items_, library_query_.page, 6, &next_page_covers);
         }
     }
-    if (need_bg_probe) {
+    if (got_lock && !library_probe_job_.active.load(std::memory_order_relaxed)) {
         start_library_probe_async(/*refresh_dir_scan=*/false, /*open_library_on_done=*/false);
     }
     if (got_lock) {
         library_retry_render_ = false;
         library_query_.page = page_res.page;
+        library_total_items_ = page_res.total_items;
         library_total_pages_ = page_res.total_pages;
         library_page_items_ = std::move(page_res.items);
     } else {
         library_retry_render_ = true;
         page_res.total_pages = library_total_pages_;
         page_res.page = library_query_.page;
-        page_res.total_items = static_cast<int>(cached_library_books_.size());
+        page_res.total_items = library_total_items_;
         page_res.has_prev = (page_res.page > 0);
         page_res.has_next = (page_res.page + 1 < page_res.total_pages);
     }
@@ -300,6 +309,131 @@ void AvocadoApp::render_library() {
     lv_obj_add_style(container, &st_flat_, 0);
     lv_obj_clear_flag(container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(container, LV_SCROLLBAR_MODE_OFF);
+    library_cards_wrap_ = container;
+    lv_obj_add_event_cb(container, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->library_cards_wrap_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+            a->library_cards_wrap_ = nullptr;
+        }
+    }, LV_EVENT_DELETE, this);
+
+    render_library_cards_content(container, cfg_.library_grid_view);
+
+    // Bottom Pagination Bar (76px): [ ← Prev ]   Page 1 / 2   [ Next → ]
+    lv_obj_t* pfoot = lv_obj_create(root_);
+    lv_obj_set_size(pfoot, LV_PCT(100), kPagBarH);
+    lv_obj_align(pfoot, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_add_style(pfoot, &st_flat_, 0);
+    lv_obj_clear_flag(pfoot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(pfoot, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(pfoot, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_set_style_border_side(pfoot, LV_BORDER_SIDE_TOP, 0);
+    lv_obj_set_style_border_width(pfoot, 1, 0);
+    lv_obj_set_style_border_color(pfoot, ui::rule(), 0);
+    lv_obj_set_style_pad_hor(pfoot, 28, 0);
+
+    auto make_page_btn = [&](const char* txt, const char* ic, bool icon_left, lv_align_t align,
+                             int delta, lv_obj_t*& out_btn) {
+        lv_obj_t* b = lv_button_create(pfoot);
+        lv_obj_set_size(b, 152, 50);
+        lv_obj_align(b, align, 0, 0);
+        lv_obj_add_style(b, &st_btn_, 0);
+        lv_obj_set_style_radius(b, 25, 0);
+        lv_obj_set_style_pad_hor(b, 14, 0);
+        lv_obj_set_style_pad_ver(b, 0, 0);
+        lv_obj_set_ext_click_area(b, 10);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(b, 8, 0);
+        if (icon_left && font_icon_sm_) ui::icon(b, ic, font_icon_sm_, ui::ink());
+        ui::label(b, txt, f_sm(), ui::ink());
+        if (!icon_left && font_icon_sm_) ui::icon(b, ic, font_icon_sm_, ui::ink());
+        lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
+        lv_obj_add_event_cb(b, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            int d = static_cast<int>(reinterpret_cast<intptr_t>(
+                lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+            a->library_turn_page(d);
+        }, LV_EVENT_CLICKED, this);
+        out_btn = b;
+        lv_obj_add_event_cb(b, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            auto* tgt = static_cast<lv_obj_t*>(lv_event_get_target(e));
+            if (a->library_prev_btn_ == tgt) a->library_prev_btn_ = nullptr;
+            if (a->library_next_btn_ == tgt) a->library_next_btn_ = nullptr;
+        }, LV_EVENT_DELETE, this);
+    };
+
+    make_page_btn("Prev", icons::ICON_CHEVRON_LEFT, true, LV_ALIGN_LEFT_MID, -1, library_prev_btn_);
+
+    library_page_lbl_ = ui::label(pfoot, "", f_md(), ui::ink());
+    lv_obj_align(library_page_lbl_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_event_cb(library_page_lbl_, [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        if (a->library_page_lbl_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+            a->library_page_lbl_ = nullptr;
+        }
+    }, LV_EVENT_DELETE, this);
+
+    make_page_btn("Next", icons::ICON_CHEVRON_RIGHT, false, LV_ALIGN_RIGHT_MID, +1, library_next_btn_);
+    update_library_footer_ui(page_res);
+
+    queue_next_page_covers(next_page_covers);
+}
+
+void AvocadoApp::update_library_footer_ui(const LibraryPageResult& page_res) {
+    if (library_page_lbl_) {
+        char pbuf[32];
+        std::snprintf(pbuf, sizeof(pbuf), "Page %d / %d", page_res.page + 1, page_res.total_pages);
+        lv_label_set_text(library_page_lbl_, pbuf);
+    }
+    auto style_btn = [](lv_obj_t* b, bool enabled) {
+        if (!b) return;
+        if (enabled) {
+            lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_bg_color(b, ui::paper(), 0);
+            lv_obj_set_style_border_width(b, 2, 0);
+            lv_obj_set_style_border_color(b, ui::ink(), 0);
+        } else {
+            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_bg_color(b, lv_color_hex(0xEBEBEB), 0);
+            lv_obj_set_style_border_width(b, 1, 0);
+            lv_obj_set_style_border_color(b, lv_color_hex(0xC2C2C2), 0);
+        }
+        const lv_color_t fg = enabled ? ui::ink() : lv_color_hex(0x969696);
+        const uint32_t cn = lv_obj_get_child_count(b);
+        for (uint32_t ci = 0; ci < cn; ++ci) {
+            lv_obj_set_style_text_color(lv_obj_get_child(b, ci), fg, 0);
+        }
+    };
+    style_btn(library_prev_btn_, page_res.has_prev);
+    style_btn(library_next_btn_, page_res.has_next);
+}
+
+bool AvocadoApp::refresh_library_page_in_place(int /*delta*/) {
+    if (!library_cards_wrap_ || !library_sorted_valid_ || !library_query_matches_cache(library_query_)) {
+        return false;
+    }
+    std::vector<std::string> next_page_covers;
+    LibraryPageResult page_res = slice_library_page(library_sorted_items_, library_query_.page, 6, &next_page_covers);
+    library_query_.page = page_res.page;
+    library_total_items_ = page_res.total_items;
+    library_total_pages_ = page_res.total_pages;
+    library_page_items_ = std::move(page_res.items);
+
+    pending_covers_.clear();
+    ++library_render_gen_;
+    lv_obj_clean(library_cards_wrap_);
+    cover_cache_.clear_pins();
+    render_library_cards_content(library_cards_wrap_, cfg_.library_grid_view);
+    update_library_footer_ui(page_res);
+    queue_next_page_covers(next_page_covers);
+    return true;
+}
+
+void AvocadoApp::render_library_cards_content(lv_obj_t* container, bool grid_view) {
+    if (!container) return;
 
     // Helper: tiny crisp badge pill for format/status tags
     auto add_pill = [&](lv_obj_t* parent, const char* txt, bool solid, const char* icon = nullptr) -> lv_obj_t* {
@@ -365,7 +499,7 @@ void AvocadoApp::render_library() {
         if (font_icon_lg_) ui::icon(empty_box, icons::ICON_BOOK_OPEN, font_icon_lg_, ui::muted());
         ui::label(empty_box, "No matching items", f_md(), ui::ink());
         ui::label(empty_box, "Try resetting filters or transferring new books.", f_xs(), ui::muted());
-    } else if (cfg_.library_grid_view) {
+    } else if (grid_view) {
         // 3x2 Paginated Cover Grid (6 books/page, true 2:3 192x288 covers, zero scroll)
         lv_obj_set_flex_flow(container, LV_FLEX_FLOW_ROW_WRAP);
         lv_obj_set_style_pad_row(container, 22, 0);
@@ -631,83 +765,6 @@ void AvocadoApp::render_library() {
             if (it.kind == LibraryItemKind::Book) {
                 lv_obj_add_event_cb(row, hold_cb, LV_EVENT_LONG_PRESSED, this);
             }
-        }
-    }
-
-    // Bottom Pagination Bar (76px): [ ← Prev ]   Page 1 / 2   [ Next → ]
-    lv_obj_t* pfoot = lv_obj_create(root_);
-    lv_obj_set_size(pfoot, LV_PCT(100), kPagBarH);
-    lv_obj_align(pfoot, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_add_style(pfoot, &st_flat_, 0);
-    lv_obj_clear_flag(pfoot, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(pfoot, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_flag(pfoot, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    lv_obj_set_style_border_side(pfoot, LV_BORDER_SIDE_TOP, 0);
-    lv_obj_set_style_border_width(pfoot, 1, 0);
-    lv_obj_set_style_border_color(pfoot, ui::rule(), 0);
-    lv_obj_set_style_pad_hor(pfoot, 28, 0);
-
-    auto make_page_btn = [&](const char* txt, const char* ic, bool icon_left, bool enabled,
-                             lv_align_t align, int delta) {
-        lv_obj_t* b = lv_button_create(pfoot);
-        lv_obj_set_size(b, 152, 50);
-        lv_obj_align(b, align, 0, 0);
-        lv_obj_add_style(b, enabled ? &st_btn_ : &st_row_, 0);
-        if (!enabled) {
-            lv_obj_set_style_bg_color(b, lv_color_hex(0xEBEBEB), 0);
-            lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(b, 1, 0);
-            lv_obj_set_style_border_color(b, lv_color_hex(0xC2C2C2), 0);
-        } else {
-            lv_obj_set_style_border_color(b, ui::ink(), 0);
-        }
-        lv_obj_set_style_radius(b, 25, 0);
-        lv_obj_set_style_pad_hor(b, 14, 0);
-        lv_obj_set_style_pad_ver(b, 0, 0);
-        lv_obj_set_ext_click_area(b, 10);
-        lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(b, 8, 0);
-        lv_color_t fg = enabled ? ui::ink() : lv_color_hex(0x969696);
-        if (icon_left && font_icon_sm_) ui::icon(b, ic, font_icon_sm_, fg);
-        ui::label(b, txt, f_sm(), fg);
-        if (!icon_left && font_icon_sm_) ui::icon(b, ic, font_icon_sm_, fg);
-        if (enabled) {
-            lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
-            lv_obj_add_event_cb(b, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                int d = static_cast<int>(reinterpret_cast<intptr_t>(
-                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->library_turn_page(d);
-            }, LV_EVENT_CLICKED, this);
-        } else {
-            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
-        }
-    };
-
-    make_page_btn("Prev", icons::ICON_CHEVRON_LEFT, true, page_res.has_prev, LV_ALIGN_LEFT_MID, -1);
-
-    char pbuf[32];
-    std::snprintf(pbuf, sizeof(pbuf), "Page %d / %d", page_res.page + 1, page_res.total_pages);
-    lv_obj_align(ui::label(pfoot, pbuf, f_md(), ui::ink()), LV_ALIGN_CENTER, 0, 0);
-
-    make_page_btn("Next", icons::ICON_CHEVRON_RIGHT, false, page_res.has_next, LV_ALIGN_RIGHT_MID, +1);
-
-    // Opportunistically pre-cache next Library page's thumbnails (single query pass, zero duplicate sort)
-    if (!next_page_covers.empty() && precache_jobs_.size() < 24) {
-        const int tw = cfg_.library_grid_view ? 192 : 76;
-        const int th = cfg_.library_grid_view ? 288 : 114;
-        for (const auto& cpath : next_page_covers) {
-            if (precache_jobs_.size() >= 24) break;
-            if (cover_cache_.has_disk_cache(cpath, tw, th) || cover_cache_.is_known_missing(cpath)) {
-                continue;
-            }
-            bool dup = false;
-            for (const auto& j : precache_jobs_) {
-                if (j.path == cpath && j.w == tw && j.h == th) { dup = true; break; }
-            }
-            if (!dup) precache_jobs_.push_back(PrecacheJob{cpath, tw, th});
         }
     }
 }

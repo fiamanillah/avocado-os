@@ -1,4 +1,5 @@
 #include "avocado/engine/stardict/stardict.h"
+#include "avocado/core/avocado_util.h"
 
 #include <zlib.h>
 
@@ -6,7 +7,6 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 
 namespace fs = std::filesystem;
 
@@ -74,21 +74,19 @@ void StarDict::close() {
 
 bool StarDict::open(const std::string& ifo_path) {
     close();
-    std::ifstream ifo(ifo_path);
-    if (!ifo.good()) return false;
+    std::string ifo_raw;
+    if (!read_file_str(ifo_path, ifo_raw)) return false;
 
-    std::string line;
-    while (std::getline(ifo, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    for_each_line(ifo_raw, [&](const std::string& line) {
         auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) return;
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
         if (k == "bookname") bookname_ = v;
         else if (k == "wordcount") word_count_ = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
         else if (k == "idxfilesize") idx_size_ = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "idxoffsetbits" && v == "64") offset_64bit_ = true;
-    }
+    });
 
     fs::path p(ifo_path);
     std::string stem = (p.parent_path() / p.stem()).string();

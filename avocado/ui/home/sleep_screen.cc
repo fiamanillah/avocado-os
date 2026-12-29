@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 #include "avocado/ui/theme/avocado_logo_img.h"
@@ -103,7 +102,7 @@ void AvocadoApp::render_sleep() {
         if (cfg_.sleep_style == 2) {
             // Style 2: Reading Stats & Clock
             lv_obj_t* logo = lv_image_create(root_);
-            lv_image_set_src(logo, &avocado_logo_dsc);
+            lv_image_set_src(logo, avocado_logo_dsc_ptr());
             lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 88);
             lv_obj_align(ui::label(root_, sleep_is_poweroff_ ? "AVOCADO · POWERED OFF" : "AVOCADO OS", f_xs(), ui::muted()), LV_ALIGN_TOP_MID, 0, 236);
 
@@ -146,7 +145,7 @@ void AvocadoApp::render_sleep() {
         } else {
             // Style 3 (or fallback): Minimal Avocado + Crisp Editorial Clock
             lv_obj_t* img = lv_image_create(root_);
-            lv_image_set_src(img, &avocado_logo_dsc);
+            lv_image_set_src(img, avocado_logo_dsc_ptr());
             lv_obj_align(img, LV_ALIGN_CENTER, 0, -210);
             lv_obj_align(ui::label(root_, sleep_is_poweroff_ ? "Avocado · Powered Off" : "Avocado.", f_md(), ui::muted()), LV_ALIGN_CENTER, 0, -118);
 
@@ -214,7 +213,7 @@ void AvocadoApp::render_sleep() {
             ui::label(lbox, short_date_buf, f_xs(), ui::muted());
         }
         lv_obj_t* mid_logo = lv_image_create(top_pill);
-        lv_image_set_src(mid_logo, &avocado_mini_dsc);
+        lv_image_set_src(mid_logo, avocado_mini_dsc_ptr());
         lv_obj_align(mid_logo, LV_ALIGN_CENTER, 0, 0);
         if (cfg_.lock_show_battery) {
             lv_obj_t* rbox = lv_obj_create(top_pill);

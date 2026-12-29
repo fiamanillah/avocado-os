@@ -10,6 +10,7 @@
 #include "lvgl.h"
 #include "avocado/engine/epub/page_renderer.h"
 #include "avocado/engine/kosync/kosync.h"
+#include "avocado/engine/plugins/plugin_manager.h"
 #include "avocado/engine/transfer/gdrive_client.h"
 #include "avocado/hal/avocado_hal.h"
 
@@ -229,12 +230,23 @@ struct AsyncLibraryProbeJob {
     std::atomic<bool> active{false};
     std::atomic<bool> done{false};
     std::atomic<bool> cancel{false};
-    bool open_library_on_done = false;
+    std::atomic<bool> open_library_on_done{false};
     bool refresh_dir_scan = false;
     std::vector<MediaEntry> input_books;
     std::vector<MediaEntry> scanned_books;
     std::vector<MediaEntry> scanned_root_dirs;
     std::vector<LibraryProbedMeta> probed;
+    std::thread worker;
+};
+
+struct AsyncPluginJob {
+    std::atomic<bool> active{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> cancel{false};
+    int kind = 0;  // 0=fetch_catalog, 1=install_plugin
+    std::vector<RemotePluginEntry> catalog;
+    std::string status;
+    bool ok = false;
     std::thread worker;
 };
 

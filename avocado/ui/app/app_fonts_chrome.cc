@@ -10,7 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <sys/stat.h>
 #include <vector>
 
 #include "avocado/ui/theme/avocado_icons.h"
@@ -57,6 +57,12 @@ void wrap_ft_glyph_bitmap(lv_font_t* font) {
     if (font->get_glyph_bitmap == s_ft_orig_get_glyph_bitmap) {
         font->get_glyph_bitmap = avocado_ft_get_glyph_bitmap_cb;
     }
+}
+
+bool regular_file_exists(const std::string& p) {
+    if (p.empty()) return false;
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 }  // namespace
@@ -183,9 +189,9 @@ void AvocadoApp::reload_icon_fonts() {
     if (is_usb_msc_active()) return;
     if (resolved_icon_font_.empty()) {
         std::string p = hal_.sd_root() + "/metalio/e-ink/system/avocado_icons.ttf";
-        if (!std::ifstream(p).good()) p = "assets/icons/avocado_icons.ttf";
-        if (!std::ifstream(p).good()) p = "assets/icons/lucide.ttf";
-        if (std::ifstream(p).good()) resolved_icon_font_ = std::move(p);
+        if (!regular_file_exists(p)) p = "assets/icons/avocado_icons.ttf";
+        if (!regular_file_exists(p)) p = "assets/icons/lucide.ttf";
+        if (regular_file_exists(p)) resolved_icon_font_ = std::move(p);
     }
     if (resolved_icon_font_.empty()) return;
     auto load_icon = [&](uint32_t size) -> lv_font_t* {
@@ -208,11 +214,11 @@ void AvocadoApp::reload_icon_fonts() {
 std::string AvocadoApp::resolve_font_file(const std::string& filename) const {
     if (filename.empty()) return "";
     std::string p = paths_.fonts_dir() + "/" + filename;
-    if (std::ifstream(p).good()) return p;
+    if (regular_file_exists(p)) return p;
     p = hal_.sd_root() + "/metalio/e-ink/system/" + filename;
-    if (std::ifstream(p).good()) return p;
+    if (regular_file_exists(p)) return p;
     p = "assets/fonts/" + filename;
-    if (std::ifstream(p).good()) return p;
+    if (regular_file_exists(p)) return p;
     return "";
 }
 
@@ -256,7 +262,7 @@ std::vector<std::string> AvocadoApp::build_script_fallback_fonts(const std::stri
         std::string p = resolve_font_file("NotoNaskhArabic-Regular.ttf");
         if (!p.empty()) push_unique(p);
 #ifndef ESP_PLATFORM
-        else if (std::ifstream("/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf").good())
+        else if (regular_file_exists("/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf"))
             push_unique("/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf");
 #endif
     }

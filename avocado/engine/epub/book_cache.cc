@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/core/avocado_paths.h"
 #include "avocado/core/avocado_util.h"
@@ -23,27 +22,27 @@ constexpr uint16_t kCacheVer = 1;
 constexpr uint32_t kMaxVecItems = 8192;
 constexpr uint32_t kMaxStrBytes = 4096;
 
-void write_u16(std::ofstream& f, uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); }
-void write_u32(std::ofstream& f, uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
-void write_u64(std::ofstream& f, uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); }
-void write_f32(std::ofstream& f, float v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+void write_u16(std::FILE* f, uint16_t v) { (void)std::fwrite(&v, 1, 2, f); }
+void write_u32(std::FILE* f, uint32_t v) { (void)std::fwrite(&v, 1, 4, f); }
+void write_u64(std::FILE* f, uint64_t v) { (void)std::fwrite(&v, 1, 8, f); }
+void write_f32(std::FILE* f, float v) { (void)std::fwrite(&v, 1, 4, f); }
 
-void write_str(std::ofstream& f, const std::string& s) {
+void write_str(std::FILE* f, const std::string& s) {
     uint32_t len = static_cast<uint32_t>(std::min<size_t>(s.size(), kMaxStrBytes));
     write_u32(f, len);
-    if (len > 0) f.write(s.data(), len);
+    if (len > 0) (void)std::fwrite(s.data(), 1, len, f);
 }
 
-bool read_u16(std::ifstream& f, uint16_t& v) { return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 2)); }
-bool read_u32(std::ifstream& f, uint32_t& v) { return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 4)); }
-bool read_u64(std::ifstream& f, uint64_t& v) { return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 8)); }
-bool read_f32(std::ifstream& f, float& v) { return static_cast<bool>(f.read(reinterpret_cast<char*>(&v), 4)); }
+bool read_u16(std::FILE* f, uint16_t& v) { return std::fread(&v, 1, 2, f) == 2; }
+bool read_u32(std::FILE* f, uint32_t& v) { return std::fread(&v, 1, 4, f) == 4; }
+bool read_u64(std::FILE* f, uint64_t& v) { return std::fread(&v, 1, 8, f) == 8; }
+bool read_f32(std::FILE* f, float& v) { return std::fread(&v, 1, 4, f) == 4; }
 
-bool read_str(std::ifstream& f, std::string& s) {
+bool read_str(std::FILE* f, std::string& s) {
     uint32_t len = 0;
     if (!read_u32(f, len) || len > kMaxStrBytes) return false;
     s.resize(len);
-    if (len > 0 && !f.read(&s[0], len)) return false;
+    if (len > 0 && std::fread(&s[0], 1, len, f) != len) return false;
     return true;
 }
 
@@ -68,9 +67,9 @@ bool save_epub_index(const std::string& cache_dir, const std::string& book_path,
     const std::string dst = epub_index_path(cache_dir, book_path);
     const std::string tmp = dst + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f.good()) return false;
-        f.write(kEidxMagic, 4);
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        (void)std::fwrite(kEidxMagic, 1, 4, f);
         write_u16(f, kCacheVer);
         write_u16(f, 0);
         write_u64(f, d.file_size);
@@ -115,8 +114,9 @@ bool save_epub_index(const std::string& cache_dir, const std::string& book_path,
             write_u32(f, d.zip_entries[i].second.uncomp_size);
             write_u32(f, d.zip_entries[i].second.local_hdr_offset);
         }
-        if (!f.good()) {
-            f.close();
+        const bool ok = !std::ferror(f) && (std::fflush(f) == 0);
+        const bool closed = (std::fclose(f) == 0);
+        if (!ok || !closed) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -131,12 +131,14 @@ bool save_epub_index(const std::string& cache_dir, const std::string& book_path,
 bool load_epub_index(const std::string& cache_dir, const std::string& book_path,
                      uint64_t expected_size, int64_t expected_mtime, EpubIndexData& out) {
     out = {};
-    std::ifstream f(epub_index_path(cache_dir, book_path), std::ios::binary);
-    if (!f.good()) return false;
+    struct FileCloser { std::FILE* fp; ~FileCloser() { if (fp) std::fclose(fp); } } fc{
+        std::fopen(epub_index_path(cache_dir, book_path).c_str(), "rb")};
+    std::FILE* f = fc.fp;
+    if (!f) return false;
     char magic[4] = {};
     uint16_t ver = 0, pad = 0;
     uint64_t mtime_u = 0;
-    if (!f.read(magic, 4) || std::memcmp(magic, kEidxMagic, 4) != 0) return false;
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, kEidxMagic, 4) != 0) return false;
     if (!read_u16(f, ver) || !read_u16(f, pad) || ver != kCacheVer) return false;
     if (!read_u64(f, out.file_size) || !read_u64(f, mtime_u)) return false;
     out.mtime = static_cast<int64_t>(mtime_u);
@@ -204,9 +206,9 @@ bool save_pagination_index(const std::string& cache_dir, const std::string& book
     const std::string dst = pagination_index_path(cache_dir, book_path);
     const std::string tmp = dst + ".tmp";
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f.good()) return false;
-        f.write(kPidxMagic, 4);
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        (void)std::fwrite(kPidxMagic, 1, 4, f);
         write_u16(f, kCacheVer);
         write_u16(f, 0);
         write_u64(f, d.file_size);
@@ -216,8 +218,9 @@ bool save_pagination_index(const std::string& cache_dir, const std::string& book
         write_u32(f, cc);
         write_u32(f, d.total_pages);
         for (uint32_t i = 0; i < cc; ++i) write_u16(f, d.chapter_pages[i]);
-        if (!f.good()) {
-            f.close();
+        const bool ok = !std::ferror(f) && (std::fflush(f) == 0);
+        const bool closed = (std::fclose(f) == 0);
+        if (!ok || !closed) {
             fs::remove(tmp, ec);
             return false;
         }
@@ -233,12 +236,14 @@ bool load_pagination_index(const std::string& cache_dir, const std::string& book
                            uint64_t expected_size, int64_t expected_mtime,
                            uint64_t expected_layout_sig, PaginationIndexData& out) {
     out = {};
-    std::ifstream f(pagination_index_path(cache_dir, book_path), std::ios::binary);
-    if (!f.good()) return false;
+    struct FileCloser { std::FILE* fp; ~FileCloser() { if (fp) std::fclose(fp); } } fc{
+        std::fopen(pagination_index_path(cache_dir, book_path).c_str(), "rb")};
+    std::FILE* f = fc.fp;
+    if (!f) return false;
     char magic[4] = {};
     uint16_t ver = 0, pad = 0;
     uint64_t mtime_u = 0;
-    if (!f.read(magic, 4) || std::memcmp(magic, kPidxMagic, 4) != 0) return false;
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, kPidxMagic, 4) != 0) return false;
     if (!read_u16(f, ver) || !read_u16(f, pad) || ver != kCacheVer) return false;
     if (!read_u64(f, out.file_size) || !read_u64(f, mtime_u) || !read_u64(f, out.layout_sig)) return false;
     out.mtime = static_cast<int64_t>(mtime_u);

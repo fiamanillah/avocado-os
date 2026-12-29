@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 #include "avocado/ui/theme/avocado_logo_img.h"
@@ -26,7 +25,7 @@ void AvocadoApp::home_cycle_recent(int delta) {
 
 void AvocadoApp::render_boot() {
     lv_obj_t* img = lv_image_create(root_);
-    lv_image_set_src(img, &avocado_logo_dsc);
+    lv_image_set_src(img, avocado_logo_dsc_ptr());
     lv_obj_align(img, LV_ALIGN_CENTER, 0, -90);
     lv_obj_align(ui::label(root_, "Avocado OS", f_title(), ui::ink()), LV_ALIGN_CENTER, 0, 22);
     lv_obj_align(ui::label(root_, "Calm, fast E-Ink reading", f_sm(), ui::muted()), LV_ALIGN_CENTER, 0, 68);
@@ -131,7 +130,7 @@ void AvocadoApp::render_home() {
     lv_obj_set_flex_align(brand, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(brand, 10, 0);
     lv_obj_t* bico = lv_image_create(brand);
-    lv_image_set_src(bico, &avocado_mini_dsc);
+    lv_image_set_src(bico, avocado_mini_dsc_ptr());
     ui::label(brand, "Avocado.", f_title(), ui::ink());
 
     if (home_recent_count_ > 1) {

@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -53,18 +54,23 @@ def patch_main_cmake(stage_dir: Path) -> None:
         '    "boards/common/board/uart_eth_modem.cc"\n',
         '    "boards/common/audio/bluetooth/bt_chip_ota.cc"\n',
         '    "boards/common/monitor/system_monitor.cc"\n',
+        '    list(APPEND BOARD_SRCS ui/common/drawing/font/epd_font24/epd_font24.c)\n',
         '        boards/common/camera/dvp/dvp_camera.cc\n',
         '        boards/common/camera/dvp/dvp_camera_adapter.cc\n',
         '        boards/common/camera/dvp/capture_adapter.cc\n',
         '        esp_driver_cam\n',
-        # Unused feature services & IME
+        # Unused feature services, dead widgets, & IME
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/cloud/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/network/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/ime/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/transfer/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/audiobook/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/business/checklist/*.cc"\n',
+        '    "${CMAKE_CURRENT_SOURCE_DIR}/business/weather/*.cc"\n',
         '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/ime/*/*.cc"\n',
+        # Unused CloudZao clock font & factory audio binary
+        '        "ui/common/drawing/font/font_misans_regular_160_2.c"\n',
+        '        "${PROJECT_DIR}/main/assets/factory-test/factory_test_audio.ogg"\n',
         # Legacy CloudZao app, OTA, AI conversation, Opus audio pipeline, MCP, diagnostics
         '        "business/conversation/assistant_chat_store.cc"\n',
         '        "sysmgmt/application.cc"\n',
@@ -1248,6 +1254,15 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "    if (!DisplayUiPreparePowerOff()) {",
             "lv_adapter_epdiy poweroff preserve",
         )
+        # Strip unreachable #else ShowPoweredOffScreen() + TryDecodeShutdownBuiltin (drops bg_shutdown_*.a2i1.z ~18.6 KB)
+        sd_start = txt.find("static bool TryDecodeShutdownFromSd(RasterImage& out) {")
+        sd_end = txt.find("LvAdapterEpdiy* LvAdapterEpdiy::Instance() {")
+        if sd_start != -1 and sd_end > sd_start:
+            txt = txt[:sd_start] + txt[sd_end:]
+        po_start = txt.find("#endif\n    if (Wallpaper_IsOverlay(false)) {\n        PrepareWallpaperOverlay();")
+        po_end = txt.find("\nvoid LvAdapterEpdiy::CancelPowerOff() {")
+        if po_start != -1 and po_end > po_start:
+            txt = txt[:po_start] + "#endif\n    return false;\n}" + txt[po_end:]
         lv_epd.write_text(txt, encoding="utf-8")
 
     # FT6336U touch driver fixes:
@@ -1881,9 +1896,12 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     bt_cc = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bluetooth_audio.cc"
     if bt_cc.exists():
         txt = bt_cc.read_text(encoding="utf-8")
-        if "if (!BtChipOta_SendAbortReboot()) {" in txt:
-            txt = txt.replace("if (!BtChipOta_SendAbortReboot()) {", "if (true) {", 1)
-            bt_cc.write_text(txt, encoding="utf-8")
+        txt = re.sub(
+            r"/\*\*[\s\S]*?static bool RecoverUnresponsiveChip\(unsigned epoch\) \{[\s\S]*?\n\}\n\n",
+            "",
+            txt,
+            count=1,
+        )
         if "PulseBtChipWakeBclk" not in txt:
             if "#include <driver/gpio.h>" not in txt:
                 txt = txt.replace(
@@ -1960,10 +1978,6 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "                if (ApplyMode(epoch)) { success = true; break; }\n"
                 "                vTaskDelay(pdMS_TO_TICKS(300));\n"
                 "            }\n"
-                "        }\n"
-                "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
-                "            // Stage B: OTA-abort recovery\n"
-                "            success = RecoverUnresponsiveChip(epoch);\n"
                 "        }\n"
                 "        if (!success && !s_config.shared_gpio_uart && PowerUnchanged(epoch)) {\n"
                 "            // Stage C: Zero-back-power P14 cold reset\n"
@@ -2246,7 +2260,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         old_h_pub = "    void AddAuth(const std::string &&ssid, const std::string &&password);\n"
         new_h_pub = (
             "    void AddAuth(const std::string &&ssid, const std::string &&password);\n"
-            "    esp_err_t ConnectDirect(const std::string& ssid, const std::string& password);\n"
+            "    esp_err_t ConnectDirect(const std::string& ssid, const std::string& password,\n"
+            "                            uint8_t channel = 0, uint8_t authmode = 0, bool compat_fallback = false);\n"
+            "    void StopBackgroundScanTimer();\n"
             "    bool IsConnectExhausted() const { return connect_exhausted_.load(std::memory_order_acquire); }\n"
             "    uint8_t LastDisconnectReason() const { return last_disconnect_reason_.load(std::memory_order_acquire); }\n"
         )
@@ -2258,7 +2274,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "    bool scanning_ = false; // 扫网中（未连上时相对关联/重连）\n"
             "    std::atomic<bool> skip_boot_scan_{false};\n"
             "    std::atomic<bool> direct_connect_{false};\n"
+            "    std::atomic<bool> disconnect_drain_{false};\n"
             "    std::atomic<bool> connect_exhausted_{false};\n"
+            "    std::atomic<bool> link_attempted_{false};\n"
             "    std::atomic<uint8_t> last_disconnect_reason_{0};\n"
         )
         if old_h_priv not in htxt:
@@ -2280,6 +2298,12 @@ def patch_idf61_compat(stage_dir: Path) -> None:
 
     txt = require_replace(
         txt,
+        "#define WIFI_EVENT_CONNECTED BIT0",
+        "#define WIFI_EVENT_CONNECTED BIT0\n#define WIFI_EVENT_DISCONNECTED_BIT BIT1",
+        "WIFI_EVENT_DISCONNECTED_BIT",
+    )
+    txt = require_replace(
+        txt,
         "static void ApplyApSelection(wifi_config_t& config) {\n"
         "    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;\n"
         "    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;\n"
@@ -2287,18 +2311,58 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    memset(config.sta.bssid, 0, sizeof(config.sta.bssid));\n"
         "    config.sta.channel = 0;\n"
         "}",
-        "static void ApplyApSelection(wifi_config_t& config, bool has_password = true) {\n"
-        "    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;\n"
+        "static void ApplyApSelection(wifi_config_t& config, bool has_password = true,\n"
+        "                             uint8_t channel = 0, uint8_t authmode_hint = 0,\n"
+        "                             bool compat_fallback = false) {\n"
+        "    if (channel >= 1 && channel <= 14) {\n"
+        "        config.sta.scan_method = WIFI_FAST_SCAN;\n"
+        "        config.sta.channel = channel;\n"
+        "    } else {\n"
+        "        config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;\n"
+        "        config.sta.channel = 0;\n"
+        "    }\n"
         "    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;\n"
         "    config.sta.bssid_set = false;\n"
         "    memset(config.sta.bssid, 0, sizeof(config.sta.bssid));\n"
-        "    config.sta.channel = 0;\n"
-        "    config.sta.pmf_cfg.capable = true;\n"
-        "    config.sta.pmf_cfg.required = false;\n"
-        "    config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;\n"
-        "    config.sta.threshold.authmode = has_password ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;\n"
+        "    if (!has_password) {\n"
+        "        config.sta.pmf_cfg.capable = false;\n"
+        "        config.sta.pmf_cfg.required = false;\n"
+        "        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_UNSPECIFIED;\n"
+        "        config.sta.threshold.authmode = WIFI_AUTH_OPEN;\n"
+        "    } else if (compat_fallback) {\n"
+        "        config.sta.pmf_cfg.capable = false;\n"
+        "        config.sta.pmf_cfg.required = false;\n"
+        "        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_UNSPECIFIED;\n"
+        "        config.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;\n"
+        "    } else {\n"
+        "        config.sta.pmf_cfg.capable = true;\n"
+        "        config.sta.pmf_cfg.required = false;\n"
+        "        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;\n"
+        "        const auto hint = static_cast<wifi_auth_mode_t>(authmode_hint);\n"
+        "        config.sta.threshold.authmode = (hint == WIFI_AUTH_WPA3_PSK || hint == WIFI_AUTH_WPA2_WPA3_PSK)\n"
+        "                                            ? WIFI_AUTH_WPA2_PSK\n"
+        "                                            : WIFI_AUTH_WPA_PSK;\n"
+        "    }\n"
         "}",
         "ApplyApSelection",
+    )
+    txt = require_replace(
+        txt,
+        "static esp_err_t ApplyWifiProfile() {\n"
+        "    const auto error=esp_wifi_set_ps(WIFI_PS_NONE);\n"
+        "    return error==ESP_OK ? esp_wifi_set_protocol(WIFI_IF_STA,WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N) : error;\n"
+        "}",
+        "static esp_err_t ApplyWifiProfile() {\n"
+        "    const auto error = esp_wifi_set_ps(WIFI_PS_NONE);\n"
+        "    if (error != ESP_OK) return error;\n"
+        "    esp_err_t perr = esp_wifi_set_protocol(WIFI_IF_STA,\n"
+        "                                           WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_11AX);\n"
+        "    if (perr != ESP_OK) {\n"
+        "        perr = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);\n"
+        "    }\n"
+        "    return perr;\n"
+        "}",
+        "ApplyWifiProfile",
     )
 
     txt = require_replace(
@@ -2360,7 +2424,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    ApplyApSelection(wifi_config);\n"
         "    // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。",
         "    ApplyApSelection(wifi_config, !ap_record.password.empty());\n"
-        "    // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。",
+        "    // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。\n"
+        "    if (lp_paused_) return;\n"
+        "    link_attempted_.store(true, std::memory_order_release);",
         "StartConnect ApplyApSelection",
     )
     txt = require_replace(
@@ -2405,6 +2471,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "                if (this_->lp_paused_ || esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) return;\n"
         "                this_->reconnect_count_ = 0;\n"
         "                this_->scanning_ = false;\n"
+        "                this_->link_attempted_.store(true, std::memory_order_release);\n"
         "                if (this_->on_connect_ && !this_->ssid_.empty()) {\n"
         "                    this_->on_connect_(this_->ssid_);\n"
         "                }\n"
@@ -2418,6 +2485,17 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "            this_->on_scan_begin_();\n"
         "        }",
         "WifiEventHandler STA_START",
+    )
+    txt = require_replace(
+        txt,
+        "    // Clear event group bits to prevent WaitForConnected from returning prematurely on restart\n"
+        "    xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    lp_paused_ = false;",
+        "    // Clear event group bits to prevent WaitForConnected from returning prematurely on restart\n"
+        "    xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    lp_paused_ = false;\n"
+        "    link_attempted_.store(false, std::memory_order_release);",
+        "WifiStation::Stop clear link_attempted",
     )
     txt = require_replace(
         txt,
@@ -2451,10 +2529,15 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    }",
         "    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {\n"
         "        xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);\n"
+        "        xEventGroupSetBits(this_->event_group_, WIFI_EVENT_DISCONNECTED_BIT);\n"
         "        uint8_t reason = 0;\n"
         "        if (event_data) {\n"
         "            reason = static_cast<const wifi_event_sta_disconnected_t*>(event_data)->reason;\n"
         "            this_->last_disconnect_reason_.store(reason, std::memory_order_release);\n"
+        "        }\n"
+        "        if (this_->disconnect_drain_.load(std::memory_order_acquire)) {\n"
+        "            this_->link_attempted_.store(false, std::memory_order_release);\n"
+        "            return;\n"
         "        }\n"
         "        const int max_retries = this_->direct_connect_.load(std::memory_order_acquire) ? 2 : MAX_RECONNECT_COUNT;\n"
         "        if (this_->reconnect_count_ < max_retries) {\n"
@@ -2471,10 +2554,11 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "            this_->StartConnect();\n"
         "            return;\n"
         "        }\n"
-        "        this_->direct_connect_.store(false, std::memory_order_release);\n"
+        "        const bool was_direct = this_->direct_connect_.exchange(false, std::memory_order_release);\n"
+        "        this_->link_attempted_.store(false, std::memory_order_release);\n"
         "        this_->connect_exhausted_.store(true, std::memory_order_release);\n"
         "        ESP_LOGI(TAG, \"No more AP to connect (reason=%u)\", static_cast<unsigned>(reason));\n"
-        "        if (this_->timer_handle_ != nullptr && !this_->lp_paused_ && this_->connect_exhausted_.load(std::memory_order_relaxed)) {\n"
+        "        if (!was_direct && this_->timer_handle_ != nullptr && !this_->lp_paused_ && this_->connect_exhausted_.load(std::memory_order_relaxed)) {\n"
         "            esp_timer_start_once(this_->timer_handle_, kScanRetryUs);\n"
         "        }\n"
         "    }",
@@ -2491,15 +2575,21 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "IpEventHandler clear flags",
     )
     connect_direct_impl = (
-        "\nesp_err_t WifiStation::ConnectDirect(const std::string& ssid, const std::string& password) {\n"
+        "\nvoid WifiStation::StopBackgroundScanTimer() {\n"
+        "    std::lock_guard<std::recursive_mutex> lock(s_lifecycle_mu);\n"
+        "    if (timer_handle_ != nullptr) {\n"
+        "        esp_timer_stop(timer_handle_);\n"
+        "    }\n"
+        "    connect_queue_.clear();\n"
+        "    scanning_ = false;\n"
+        "}\n"
+        "\nesp_err_t WifiStation::ConnectDirect(const std::string& ssid, const std::string& password,\n"
+        "                                     uint8_t channel, uint8_t authmode, bool compat_fallback) {\n"
         "    if (ssid.empty() || ssid.size() > 32 || password.size() > 64) return ESP_ERR_INVALID_ARG;\n"
         "    std::lock_guard<std::recursive_mutex> lock(s_lifecycle_mu);\n"
         "    connect_exhausted_.store(false, std::memory_order_release);\n"
         "    last_disconnect_reason_.store(0, std::memory_order_release);\n"
-        "    direct_connect_.store(true, std::memory_order_release);\n"
         "    fast_reconnect_on_start_ = false;\n"
-        "    ssid_ = ssid;\n"
-        "    password_ = password;\n"
         "    connect_queue_.clear();\n"
         "    reconnect_count_ = 0;\n"
         "    scanning_ = false;\n"
@@ -2517,23 +2607,38 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    }\n"
         "    if (timer_handle_ != nullptr) esp_timer_stop(timer_handle_);\n"
         "    (void)esp_wifi_scan_stop();\n"
-        "    (void)esp_wifi_disconnect();\n"
-        "    xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    const bool had_active_link = ((xEventGroupGetBits(event_group_) & WIFI_EVENT_CONNECTED) != 0) ||\n"
+        "                                 link_attempted_.load(std::memory_order_acquire);\n"
+        "    xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED | WIFI_EVENT_DISCONNECTED_BIT);\n"
+        "    if (had_active_link) {\n"
+        "        disconnect_drain_.store(true, std::memory_order_release);\n"
+        "        (void)esp_wifi_disconnect();\n"
+        "        (void)xEventGroupWaitBits(event_group_, WIFI_EVENT_DISCONNECTED_BIT, pdTRUE, pdFALSE, pdMS_TO_TICKS(450));\n"
+        "        disconnect_drain_.store(false, std::memory_order_release);\n"
+        "    } else {\n"
+        "        (void)esp_wifi_disconnect();\n"
+        "    }\n"
+        "    ssid_ = ssid;\n"
+        "    password_ = password;\n"
+        "    direct_connect_.store(true, std::memory_order_release);\n"
+        "    link_attempted_.store(true, std::memory_order_release);\n"
         "    wifi_config_t wifi_config = {};\n"
         "    std::memcpy(wifi_config.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof(wifi_config.sta.ssid)));\n"
         "    if (!password.empty()) {\n"
         "        std::memcpy(wifi_config.sta.password, password.data(), std::min(password.size(), sizeof(wifi_config.sta.password)));\n"
         "    }\n"
-        "    ApplyApSelection(wifi_config, !password.empty());\n"
+        "    ApplyApSelection(wifi_config, !password.empty(), channel, authmode, compat_fallback);\n"
         "    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);\n"
         "    if (err != ESP_OK) {\n"
         "        direct_connect_.store(false, std::memory_order_release);\n"
+        "        link_attempted_.store(false, std::memory_order_release);\n"
         "        return err;\n"
         "    }\n"
         "    if (on_connect_) on_connect_(ssid_);\n"
         "    err = esp_wifi_connect();\n"
         "    if (err != ESP_OK) {\n"
         "        direct_connect_.store(false, std::memory_order_release);\n"
+        "        link_attempted_.store(false, std::memory_order_release);\n"
         "    }\n"
         "    return err;\n"
         "}\n"
@@ -2553,6 +2658,45 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         new_ap_chk = "    if (!ssid || !*ssid || std::strlen(ssid) > 32 || sleeping_ || station_setup_) {"
         if old_ap_chk in wtxt:
             wr_cc.write_text(wtxt.replace(old_ap_chk, new_ap_chk, 1), encoding="utf-8")
+
+    # Remove hardcoded factory Wi-Fi credentials & disable plaintext Wi-Fi credential export to removable SD card
+    sm_cc = stage_dir / "components" / "esp-wifi-connect" / "ssid_manager.cc"
+    if sm_cc.exists():
+        stxt = sm_cc.read_text(encoding="utf-8")
+        stxt = require_replace(
+            stxt,
+            "    if (init_err == ESP_ERR_NVS_NOT_FOUND && ssid_list_.empty()) {\n"
+            "        ssid_list_.push_back({\"CloudZao-Test\", \"asdfghjkl\"});\n"
+            "    }\n",
+            "    // Factory test Wi-Fi seed intentionally omitted.\n",
+            "SsidManager remove factory test AP",
+        )
+        stxt = require_replace(
+            stxt,
+            "void SsidManager::SyncStorage() {\n"
+            "    if (!pending_ || !nvs_ready_ || !write_) return;\n"
+            "    auto text = Serialize(ssid_list_, true);\n"
+            "    if (text.empty()) {\n"
+            "        ESP_LOGE(TAG, \"NVS->SD serialize failed\");\n"
+            "        return;\n"
+            "    }\n"
+            "    text += '\\n';\n"
+            "    if (!write_(text)) return;\n"
+            "    if (!SaveToNvs(false)) {\n"
+            "        ESP_LOGE(TAG, \"NVS->SD pending acknowledgement failed; retry retained\");\n"
+            "        return;\n"
+            "    }\n"
+            "    ESP_LOGI(TAG, \"NVS->SD sync succeeded: %u networks\", unsigned(ssid_list_.size()));\n"
+            "}",
+            "void SsidManager::SyncStorage() {\n"
+            "    // Never mirror Wi-Fi passwords as plaintext JSON to the removable microSD card.\n"
+            "    if (pending_ && nvs_ready_) {\n"
+            "        (void)SaveToNvs(false);\n"
+            "    }\n"
+            "}",
+            "SsidManager disable plaintext SD sync",
+        )
+        sm_cc.write_text(stxt, encoding="utf-8")
 
 
 def strip_cpp_try_catch(src: str) -> str:
@@ -2768,7 +2912,136 @@ def main() -> int:
 
     print("3/6 Staging HarfBuzz 10.2.0 shaper component (Bangla & Arabic)...")
     if (UP_HARFBUZZ / "src").exists():
-        copy_tree(UP_HARFBUZZ / "src", STAGE_DIR / "components" / "harfbuzz" / "src")
+        hb_dst = STAGE_DIR / "components" / "harfbuzz" / "src"
+        copy_tree(UP_HARFBUZZ / "src", hb_dst)
+        # Prune unused HarfBuzz CJK/SE-Asian/Hebrew shapers (strictly keep arabic, default, dumber, indic for EN/BN/AR)
+        hb_cc = hb_dst / "harfbuzz.cc"
+        if hb_cc.exists():
+            hb_txt = hb_cc.read_text(encoding="utf-8")
+            for inc in (
+                '#include "hb-ot-shaper-hangul.cc"\n',
+                '#include "hb-ot-shaper-hebrew.cc"\n',
+                '#include "hb-ot-shaper-khmer.cc"\n',
+                '#include "hb-ot-shaper-myanmar.cc"\n',
+                '#include "hb-ot-shaper-thai.cc"\n',
+                '#include "hb-ot-shaper-use.cc"\n',
+            ):
+                hb_txt = hb_txt.replace(inc, "")
+            hb_cc.write_text(hb_txt, encoding="utf-8")
+        hb_sh = hb_dst / "hb-ot-shaper.hh"
+        if hb_sh.exists():
+            sh_txt = hb_sh.read_text(encoding="utf-8")
+            for item in (
+                "  HB_OT_SHAPER_IMPLEMENT (hangul) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (hebrew) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (khmer) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (myanmar) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (myanmar_zawgyi) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (thai) \\\n",
+                "  HB_OT_SHAPER_IMPLEMENT (use) \\\n",
+            ):
+                sh_txt = sh_txt.replace(item, "")
+            for sh_ref in (
+                "&_hb_ot_shaper_thai",
+                "&_hb_ot_shaper_hangul",
+                "&_hb_ot_shaper_hebrew",
+                "&_hb_ot_shaper_use",
+                "&_hb_ot_shaper_khmer",
+                "&_hb_ot_shaper_myanmar_zawgyi",
+                "&_hb_ot_shaper_myanmar",
+            ):
+                sh_txt = sh_txt.replace(sh_ref, "&_hb_ot_shaper_default")
+            hb_sh.write_text(sh_txt, encoding="utf-8")
+
+    # Strip cellular AT-modem sources from esp-ml307 (keep EspNetwork / Http / Udp / WebSocket for WifiBoard)
+    ml_cmake = STAGE_DIR / "components" / "esp-ml307" / "CMakeLists.txt"
+    if ml_cmake.exists():
+        ml_txt = ml_cmake.read_text(encoding="utf-8")
+        for cell_src in (
+            '        "src/at_uart.cc"\n',
+            '        "src/at_modem.cc"\n',
+            '        "src/ec801e/ec801e_at_modem.cc"\n',
+            '        "src/ec801e/ec801e_tcp.cc"\n',
+            '        "src/ec801e/ec801e_ssl.cc"\n',
+            '        "src/ec801e/ec801e_udp.cc"\n',
+            '        "src/ml307/ml307_at_modem.cc"\n',
+            '        "src/ml307/ml307_tcp.cc"\n',
+            '        "src/ml307/ml307_ssl.cc"\n',
+            '        "src/ml307/ml307_udp.cc"\n',
+            '        "src/ml307/ml307_http.cc"\n',
+        ):
+            ml_txt = ml_txt.replace(cell_src, "")
+        ml_cmake.write_text(ml_txt, encoding="utf-8")
+
+    # Strip dead CloudZao AP fileman web/logo/shutdown/calibration blobs & shrink resources.bin partition
+    min_res = STAGE_DIR / "main" / "assets" / "device_min"
+    min_res.mkdir(parents=True, exist_ok=True)
+    # Minimal 16-byte valid-header dummy .a2i1 so spiffs_create_partition_assets produces tiny clean resources.bin
+    (min_res / "min.a2i1").write_bytes(b"A2I1\x01\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00")
+    main_cmake_p = STAGE_DIR / "main" / "CMakeLists.txt"
+    if main_cmake_p.exists():
+        mc_txt = main_cmake_p.read_text(encoding="utf-8")
+        mc_txt = mc_txt.replace(
+            'set(BOARD_ASSET_DIR "${PROJECT_DIR}/main/assets/device")',
+            'set(BOARD_ASSET_DIR "${PROJECT_DIR}/main/assets/device_min")',
+            1,
+        )
+        main_cmake_p.write_text(mc_txt, encoding="utf-8")
+    assets_cmake = STAGE_DIR / "main" / "assets" / "assets.cmake"
+    if assets_cmake.exists():
+        # Preserve home_icon_pixels/quick_control_icons/reading_icons ONLY if screen_common/reading_assets still compile;
+        # always strip AP_FILEMAN_*, margin_calibration.png, bg_shutdown_*.a2i1.z, and cloudzao-logo.png (~52 KB flash!).
+        ac_minimal = """# Avocado OS trimmed assets.cmake: tiny resource partition (drops CloudZao ap_fileman, shutdown artwork, calibration PNG)
+set(_resource_include_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
+spiffs_create_partition_assets(
+    resources
+    "${BOARD_ASSET_DIR}"
+    IMPORT_INC_PATH "${_resource_include_dir}"
+    FLASH_IN_PROJECT
+    MMAP_FILE_SUPPORT_FORMAT ".a2i1"
+    DEPENDS "${BOARD_ASSET_DIR}"
+)
+add_dependencies(${COMPONENT_LIB} assets_resources_bin)
+
+set(LANG_LITERALS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/lang_literals.h")
+add_custom_command(OUTPUT "${LANG_LITERALS_HEADER}"
+    COMMAND "${PYTHON}" "${PROJECT_DIR}/tools/assets/gen_lang.py"
+        --source "${CMAKE_CURRENT_SOURCE_DIR}/assets/lang_home.cc"
+        --output "${LANG_LITERALS_HEADER}"
+    DEPENDS "${PROJECT_DIR}/tools/assets/gen_lang.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/lang_home.cc"
+    VERBATIM)
+add_custom_target(language_literals DEPENDS "${LANG_LITERALS_HEADER}")
+add_dependencies(${COMPONENT_LIB} language_literals)
+"""
+        assets_cmake.write_text(ac_minimal, encoding="utf-8")
+    # Also prune unused UI widget files that pulled home_icon_source / quick_control_icons / reading_icons
+    ui_cm = STAGE_DIR / "main" / "CMakeLists.txt"
+    if ui_cm.exists():
+        utxt = ui_cm.read_text(encoding="utf-8")
+        utxt = utxt.replace(
+            'file(GLOB UI_COMMON_SRCS ${APP_SOURCE_GLOB_FLAGS}\n'
+            '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/*.cc"\n',
+            'file(GLOB UI_COMMON_SRCS ${APP_SOURCE_GLOB_FLAGS}\n'
+            '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/screen_common.cc"\n'
+            '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/screen_frontlight.cc"\n'
+            '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/screen_scrollbar.cc"\n'
+            '    "${CMAKE_CURRENT_SOURCE_DIR}/ui/common/widgets/storage_error_text.cc"\n',
+            1,
+        )
+        ui_cm.write_text(utxt, encoding="utf-8")
+
+    # Disable FreeType TrueType bytecode interpreter VM (~25 KB flash saved; crisp light auto-hinter used for EN/BN/AR)
+    ft_opt = STAGE_DIR / "managed_components" / "espressif__freetype" / "freetype" / "include" / "freetype" / "config" / "ftoption.h"
+    if ft_opt.exists():
+        fto = ft_opt.read_text(encoding="utf-8")
+        fto = fto.replace(
+            "#define TT_CONFIG_OPTION_BYTECODE_INTERPRETER",
+            "/* #undef TT_CONFIG_OPTION_BYTECODE_INTERPRETER */",
+            1,
+        )
+        ft_opt.write_text(fto, encoding="utf-8")
 
     print("4/6 Copying portable avocado/ modules & compressed icon + web assets...")
     copy_tree(AVOCADO_SRC, STAGE_DIR / "main" / "avocado")

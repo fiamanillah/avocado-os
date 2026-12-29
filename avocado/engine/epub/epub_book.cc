@@ -7,8 +7,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string_view>
 #include <unordered_map>
 
@@ -85,13 +83,12 @@ bool BookDocument::open(const std::string& path, const std::string& cache_dir) {
 }
 
 bool BookDocument::open_txt(const std::string& path) {
-    std::ifstream f(path);
-    if (!f.good()) return false;
+    std::string raw;
+    if (!read_file_str(path, raw)) return false;
     meta_.is_epub = false;
     fallback_title_from_filename(meta_, path);
 
     std::vector<Paragraph> paras;
-    std::string line;
     std::string buf;
     auto push_buf = [&]() {
         std::string t = trim(buf);
@@ -102,15 +99,14 @@ bool BookDocument::open_txt(const std::string& path) {
         }
         buf.clear();
     };
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    for_each_line(raw, [&](const std::string& line) {
         if (trim(line).empty()) {
             push_buf();
         } else {
             if (!buf.empty()) buf.push_back(' ');
             buf += trim(line);
         }
-    }
+    });
     push_buf();
     if (paras.empty()) {
         Paragraph p;
@@ -580,6 +576,91 @@ BookMeta BookDocument::probe_meta(const std::string& path) {
     }
     parse_series_from_name(m.title, m.series, m.series_index);
     return m;
+}
+
+bool BookDocument::extract_cover_bytes(const std::string& path, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    const std::string ext = to_lower(fs::path(path).extension().string());
+    if (ext != ".epub") return false;
+    ZipReader z;
+    if (!z.open(path)) return false;
+    const std::string opf_path = find_opf_path_in_zip(z);
+    std::string opf;
+    if (opf_path.empty() || !z.read_entry(opf_path, opf)) return false;
+
+    const std::string opf_dir = dir_of(opf_path);
+    std::unordered_map<std::string, std::string> id_to_href;
+    std::string cover_id;
+    std::string cover_href;
+    std::string first_spine_href;
+
+    std::string_view opf_sv(opf);
+    size_t pos = 0;
+    while ((pos = opf_sv.find('<', pos)) != std::string_view::npos) {
+        size_t gt = opf_sv.find('>', pos + 1);
+        if (gt == std::string_view::npos) break;
+        std::string_view tag = trim_sv(opf_sv.substr(pos + 1, gt - pos - 1));
+        pos = gt + 1;
+        if (tag.empty() || tag[0] == '/' || tag[0] == '!' || tag[0] == '?') continue;
+        size_t ne = 0;
+        while (ne < tag.size() && !is_ascii_space(static_cast<unsigned char>(tag[ne])) && tag[ne] != '/') ++ne;
+        std::string_view tname = tag.substr(0, ne);
+        if (iequals_ascii(tname, "meta") && iequals_ascii(get_attr_sv(tag, "name"), "cover")) {
+            cover_id = get_attr(tag, "content");
+        } else if (iequals_ascii(tname, "item")) {
+            std::string id = get_attr(tag, "id");
+            std::string href = get_attr(tag, "href");
+            if (!id.empty() && !href.empty()) {
+                std::string full = normalize_zip_path(opf_dir, href);
+                if (cover_href.empty() && contains_ci(get_attr_sv(tag, "properties"), "cover-image")) {
+                    cover_href = full;
+                }
+                id_to_href.emplace(std::move(id), std::move(full));
+            }
+        } else if (first_spine_href.empty() && iequals_ascii(tname, "itemref")) {
+            auto it = id_to_href.find(get_attr(tag, "idref"));
+            if (it != id_to_href.end()) first_spine_href = it->second;
+        }
+    }
+
+    if (cover_href.empty() && !cover_id.empty()) {
+        auto it = id_to_href.find(cover_id);
+        if (it != id_to_href.end()) cover_href = it->second;
+    }
+    if (cover_href.empty()) {
+        for (const auto& kv : id_to_href) {
+            std::string lp = to_lower(kv.second);
+            if ((lp.find("cover") != std::string::npos || to_lower(kv.first).find("cover") != std::string::npos) &&
+                (lp.size() > 4 && (lp.rfind(".jpg") == lp.size() - 4 || lp.rfind(".png") == lp.size() - 4 ||
+                                   (lp.size() > 5 && lp.rfind(".jpeg") == lp.size() - 5)))) {
+                cover_href = kv.second;
+                break;
+            }
+        }
+    }
+    if (cover_href.empty() && !first_spine_href.empty()) {
+        std::string first_html;
+        if (z.read_entry(first_spine_href, first_html)) {
+            std::string_view fh(first_html);
+            size_t ipos = find_ci(fh, "<img");
+            if (ipos == std::string_view::npos) ipos = find_ci(fh, "<image");
+            if (ipos != std::string_view::npos) {
+                size_t gt = fh.find('>', ipos);
+                if (gt != std::string_view::npos) {
+                    std::string_view tag = fh.substr(ipos, gt - ipos);
+                    std::string src = get_attr(tag, "src");
+                    if (src.empty()) src = get_attr(tag, "xlink:href");
+                    if (src.empty()) src = get_attr(tag, "href");
+                    if (!src.empty()) {
+                        std::string cand = normalize_zip_path(dir_of(first_spine_href), src);
+                        if (z.has_entry(cand)) cover_href = std::move(cand);
+                    }
+                }
+            }
+        }
+    }
+    if (cover_href.empty()) return false;
+    return z.read_entry(cover_href, out_bytes);
 }
 
 }  // namespace avocado

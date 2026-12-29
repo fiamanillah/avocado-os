@@ -8,6 +8,7 @@
 
 #include "lvgl.h"
 #include "avocado/core/avocado_config.h"
+#include "avocado/core/avocado_util.h"
 #include "avocado/ui/avocado_app.h"
 #include "tests/test_common.h"
 
@@ -124,6 +125,11 @@ public:
         return (sim_wifi_on && sim_wifi_connected) ? "127.0.0.1" : "";
     }
     std::vector<std::string> saved_wifi_ssids() const override { return sim_saved_ssids; }
+    std::vector<avocado::WifiNetwork> scan_wifi() override {
+        ++scan_calls;
+        if (!sim_scan_results.empty()) return sim_scan_results;
+        return avocado::test::StubHal::scan_wifi();
+    }
     bool connect_saved_wifi(const std::string& ssid) override {
         ++saved_connect_calls;
         last_saved_connect_ssid = ssid;
@@ -151,6 +157,25 @@ public:
         }
         return true;
     }
+    avocado::HttpResponse http_request(const std::string& method, const std::string& url,
+                                       const std::vector<std::string>& headers,
+                                       const std::string& body) override {
+        if (sim_http_req) return sim_http_req(method, url, headers, body);
+        return avocado::test::StubHal::http_request(method, url, headers, body);
+    }
+    bool http_download_file(const std::string& url, const std::vector<std::string>& headers,
+                            const std::string& dest_path, std::string* err_out = nullptr,
+                            avocado::TransferProgressCb progress_cb = nullptr,
+                            const std::atomic<bool>* cancel_flag = nullptr) override {
+        if (sim_http_dl) return sim_http_dl(url, headers, dest_path, err_out);
+        return avocado::test::StubHal::http_download_file(url, headers, dest_path, err_out,
+                                                          std::move(progress_cb), cancel_flag);
+    }
+
+    std::function<avocado::HttpResponse(const std::string&, const std::string&,
+                                        const std::vector<std::string>&, const std::string&)> sim_http_req;
+    std::function<bool(const std::string&, const std::vector<std::string>&,
+                       const std::string&, std::string*)> sim_http_dl;
 
     int usb_msc_calls = 0;
     avocado::UsbMscState usb_state = avocado::UsbMscState::Off;
@@ -163,7 +188,9 @@ public:
     int wifi_toggle_calls = 0;
     int wifi_off_calls = 0;
     int saved_connect_calls = 0;
+    int scan_calls = 0;
     std::string last_saved_connect_ssid;
+    std::vector<avocado::WifiNetwork> sim_scan_results;
 
 private:
     std::string sd_root_;
@@ -556,20 +583,113 @@ static void test_touch_lock_and_plugin_manager() {
     app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
     TEST_CHECK(!hal.touch_locked());
 
-    // PluginManager install, path-traversal rejection, list, catalog parse, remove
+    // PluginManager install, RISC-V ELF32 + SHA-256 verification, path-traversal/HTTP downgrade rejection, Companion API & async store install
     const std::string apps_dir = tmp.str() + "/apps";
-    std::string fake_elf(128, '\0');
-    fake_elf[0] = '\x7f'; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
-    const std::string manifest = R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf"})";
+    auto make_rv32_elf = []() {
+        std::string e(128, '\0');
+        e[0] = '\x7f'; e[1] = 'E'; e[2] = 'L'; e[3] = 'F';
+        e[4] = 1; e[5] = 1;  // ELFCLASS32, little-endian
+        e[16] = 3;           // ET_DYN
+        e[18] = static_cast<char>(243);  // EM_RISCV
+        return e;
+    };
+    const std::string fake_elf = make_rv32_elf();
+    std::string bad_arch_elf = fake_elf;
+    bad_arch_elf[18] = 62;  // x86-64 must be rejected
+    const std::string bad_arch_sha = avocado::sha256_bytes(bad_arch_elf.data(), bad_arch_elf.size());
+    const std::string elf_sha = avocado::sha256_bytes(fake_elf.data(), fake_elf.size());
+    const std::string manifest_nosha =
+        R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf"})";
+    const std::string manifest_badsha =
+        R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf","sha256":"0000000000000000000000000000000000000000000000000000000000000000"})";
+    const std::string manifest_badarch =
+        std::string(R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf","sha256":")") +
+        bad_arch_sha + R"("})";
+    const std::string manifest =
+        std::string(R"({"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","entry":"app.elf","sha256":")") +
+        elf_sha + R"("})";
     TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "../bad", manifest, fake_elf));
     TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "calculator", manifest, "not-elf"));
+    TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "calculator", manifest_badarch, bad_arch_elf));
+    TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "calculator", manifest_nosha, fake_elf));
+    TEST_CHECK(!avocado::PluginManager::install_files(apps_dir, "calculator", manifest_badsha, fake_elf));
     TEST_CHECK(avocado::PluginManager::install_files(apps_dir, "calculator", manifest, fake_elf));
     auto list = avocado::PluginManager::list_installed(apps_dir);
-    TEST_CHECK(list.size() == 1 && list[0].id == "calculator" && list[0].name == "Calculator");
-    auto cat = avocado::PluginManager::parse_catalog_json(R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","elf_url":"https://example.com/app.elf"}]})");
-    TEST_CHECK(cat.size() == 1 && cat[0].id == "calculator");
+    TEST_CHECK(list.size() == 1 && list[0].id == "calculator" && list[0].name == "Calculator" &&
+               list[0].sha256 == elf_sha);
+    auto http_cat = avocado::PluginManager::parse_catalog_json(
+        R"({"plugins":[{"id":"bad","name":"Bad","elf_url":"http://example.com/app.elf","sha256":")" + elf_sha + R"("}]})");
+    TEST_CHECK(http_cat.empty());
+    auto cat = avocado::PluginManager::parse_catalog_json(
+        R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","description":"Uses } & { braces","elf_url":"https://example.com/app.elf","sha256":")" +
+        elf_sha + R"("}]})");
+    TEST_CHECK(cat.size() == 1 && cat[0].id == "calculator" && cat[0].sha256 == elf_sha);
     TEST_CHECK(avocado::PluginManager::remove_plugin(apps_dir, "calculator"));
     TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
+
+    // Companion /api/plugins/install end-to-end requires valid SHA-256 and installs cleanly
+    int code = 0;
+    std::string ctype, body;
+    TEST_CHECK(app.companion_api_request("POST", "/api/plugins/install?id=calculator", fake_elf, code, ctype, body));
+    TEST_CHECK(code == 422);
+    TEST_CHECK(app.companion_api_request("POST", "/api/plugins/install?id=calculator&name=Calc&sha256=" + elf_sha,
+                                         fake_elf, code, ctype, body));
+    TEST_CHECK(code == 200 && avocado::PluginManager::list_installed(apps_dir).size() == 1);
+    TEST_CHECK(app.companion_api_request("POST", "/api/plugins/remove?id=calculator", "", code, ctype, body));
+    TEST_CHECK(code == 200 && avocado::PluginManager::list_installed(apps_dir).empty());
+
+    // Async GitHub Plugin Store catalog fetch + catalog SHA-256 pin verification + install
+    hal.sim_http_req = [&](const std::string&, const std::string& url,
+                           const std::vector<std::string>&, const std::string&) -> avocado::HttpResponse {
+        avocado::HttpResponse r;
+        r.status_code = 200;
+        if (url.find("plugins.json") != std::string::npos) {
+            r.body = R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","elf_url":"https://example.com/calculator-app.elf","manifest_url":"https://example.com/calculator-manifest.json","sha256":")" +
+                     elf_sha + R"("}]})";
+        } else {
+            r.body = manifest;
+        }
+        return r;
+    };
+    hal.sim_http_dl = [&](const std::string&, const std::vector<std::string>&,
+                          const std::string& dst, std::string*) -> bool {
+        std::filesystem::create_directories(std::filesystem::path(dst).parent_path());
+        std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+        f.write(fake_elf.data(), static_cast<std::streamsize>(fake_elf.size()));
+        return f.good();
+    };
+    app.open_plugin_store();
+    std::function<lv_obj_t*(lv_obj_t*, const char*)> find_lbl = [&](lv_obj_t* obj, const char* txt_prefix) -> lv_obj_t* {
+        if (!obj) return nullptr;
+        const uint32_t n = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < n; ++i) {
+            lv_obj_t* ch = lv_obj_get_child(obj, i);
+            if (lv_obj_check_type(ch, &lv_label_class)) {
+                const char* t = lv_label_get_text(ch);
+                if (t && std::string(t).rfind(txt_prefix, 0) == 0) return ch;
+            }
+            if (lv_obj_t* hit = find_lbl(ch, txt_prefix)) return hit;
+        }
+        return nullptr;
+    };
+    lv_obj_t* fetch_lbl = find_lbl(lv_screen_active(), "Fetch Plugins");
+    if (!fetch_lbl) fetch_lbl = find_lbl(lv_screen_active(), "Switch to Full Mode & Fetch");
+    TEST_CHECK(fetch_lbl != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(fetch_lbl), LV_EVENT_CLICKED, nullptr);
+    for (int i = 0; i < 60 && !find_lbl(lv_screen_active(), "Calculator v1.0.0"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        app.tick(3500u + static_cast<uint32_t>(i * 20));
+    }
+    lv_obj_t* calc_lbl = find_lbl(lv_screen_active(), "Calculator v1.0.0");
+    TEST_CHECK(calc_lbl != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(calc_lbl), LV_EVENT_CLICKED, nullptr);
+    for (int i = 0; i < 60 && avocado::PluginManager::list_installed(apps_dir).empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        app.tick(5000u + static_cast<uint32_t>(i * 20));
+    }
+    app.tick(6500);
+    TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).size() == 1);
+    TEST_CHECK(!std::filesystem::exists(tmp.str() + "/metalio/e-ink/cache/plugin_dl.elf"));
 }
 
 static void test_companion_api_tick_and_digests() {
@@ -679,6 +799,51 @@ static void test_transfer_open_wifi_and_saved_networks() {
     }
     TEST_CHECK(hal.saved_connect_calls == 2);
     TEST_CHECK(app.wifi_last_failed_saved_ssid_for_test() == "BrokenSaved");
+
+    // 5. Render Wi-Fi settings, trigger Rescan Networks, and click BrokenSaved's Forget button directly
+    hal.sim_scan_results = {{"BrokenSaved", -48, true}};
+    app.open_wifi_settings_from_transfer();
+    std::function<lv_obj_t*(lv_obj_t*, const char*)> find_btn_with_label = [&](lv_obj_t* obj, const char* want) -> lv_obj_t* {
+        if (!obj) return nullptr;
+        uint32_t cnt = lv_obj_get_child_count(obj);
+        for (uint32_t idx = 0; idx < cnt; ++idx) {
+            lv_obj_t* ch = lv_obj_get_child(obj, idx);
+            if (lv_obj_check_type(ch, &lv_label_class)) {
+                const char* txt = lv_label_get_text(ch);
+                if (txt && std::string(txt) == want) {
+                    return lv_obj_get_parent(ch);
+                }
+            }
+            if (lv_obj_t* hit = find_btn_with_label(ch, want)) return hit;
+        }
+        return nullptr;
+    };
+    const int scans_before = hal.scan_calls;
+    if (lv_obj_t* full_btn = find_btn_with_label(lv_screen_active(), "Switch to Full Mode & Enable Wi-Fi")) {
+        lv_obj_send_event(full_btn, LV_EVENT_CLICKED, nullptr);
+    } else if (lv_obj_t* rescan_btn = find_btn_with_label(lv_screen_active(), "Rescan Networks")) {
+        lv_obj_send_event(rescan_btn, LV_EVENT_CLICKED, nullptr);
+    }
+    for (int t = 0; t < 40 && hal.scan_calls == scans_before; ++t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        app.tick(5100u + static_cast<uint32_t>(t * 50));
+    }
+    lv_obj_t* forget_btn = nullptr;
+    for (int t = 0; t < 40 && !forget_btn; ++t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        app.tick(5600u + static_cast<uint32_t>(t * 50));
+        forget_btn = find_btn_with_label(lv_screen_active(), "Forget");
+    }
+    TEST_CHECK(forget_btn != nullptr);
+    if (forget_btn) {
+        lv_obj_update_layout(lv_screen_active());
+        TEST_CHECK(lv_obj_get_height(forget_btn) >= 44);
+        TEST_CHECK(!lv_obj_has_flag(forget_btn, LV_OBJ_FLAG_EVENT_BUBBLE));
+        TEST_CHECK(!lv_obj_has_flag(forget_btn, LV_OBJ_FLAG_GESTURE_BUBBLE));
+        lv_obj_send_event(forget_btn, LV_EVENT_CLICKED, nullptr);
+        TEST_CHECK(!app.is_wifi_saved("BrokenSaved"));
+        TEST_CHECK(app.wifi_last_failed_saved_ssid_for_test().empty());
+    }
 }
 
 static void test_highlights_app_delete_button_touch() {
@@ -817,6 +982,223 @@ static void test_companion_sync_state_move_and_legacy_path() {
     TEST_CHECK(code == 200 && body == "[]");
 }
 
+static void test_power_settings_layout_and_sync_fixes() {
+    avocado::test::TempDir tmp("avocado_test_power_ui");
+    make_sample_txt_book(tmp, "books/Alpha.txt");
+    tmp.write_file("metalio/e-ink/settings/sys_config.json",
+                   "{\n  \"version\": 2,\n  \"fl_auto_off\": true,\n  \"fl_timeout_sec\": 300\n}\n");
+    reset_lvgl_layers();
+
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+
+    // 1. Power & Sleep UI with Light While Reading active must fit cleanly with no overlap/clipping
+    app.open_settings_category(8);
+    lv_obj_t* scr = lv_screen_active();
+    lv_obj_update_layout(scr);
+    lv_obj_t* body = nullptr;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(scr); ++i) {
+        lv_obj_t* ch = lv_obj_get_child(scr, i);
+        if (lv_obj_get_height(ch) == avocado::kDisplayHeight - 156 - 16) {
+            body = ch;
+            break;
+        }
+    }
+    TEST_CHECK(body != nullptr);
+    lv_area_t body_coords{};
+    lv_obj_get_coords(body, &body_coords);
+    const uint32_t cnt = lv_obj_get_child_count(body);
+    TEST_CHECK(cnt >= 8);
+    int32_t prev_y2 = body_coords.y1 - 1;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        lv_obj_t* child = lv_obj_get_child(body, i);
+        lv_area_t c{};
+        lv_obj_get_coords(child, &c);
+        TEST_CHECK(c.y1 > prev_y2);          // No vertical overlap
+        TEST_CHECK(c.y2 <= body_coords.y2);  // Lock Screen Style + Sleep Now inside viewport
+        prev_y2 = c.y2;
+    }
+    std::function<bool(lv_obj_t*, const char*)> has_label = [&](lv_obj_t* obj, const char* want) -> bool {
+        if (!obj) return false;
+        const uint32_t n = lv_obj_get_child_count(obj);
+        for (uint32_t idx = 0; idx < n; ++idx) {
+            lv_obj_t* ch = lv_obj_get_child(obj, idx);
+            if (lv_obj_check_type(ch, &lv_label_class)) {
+                const char* txt = lv_label_get_text(ch);
+                if (txt && std::string(txt) == want) return true;
+            }
+            if (has_label(ch, want)) return true;
+        }
+        return false;
+    };
+    TEST_CHECK(has_label(body, "Lock Screen Style"));
+    TEST_CHECK(has_label(body, "Sleep Now"));
+    TEST_CHECK(!has_label(body, "Screen Power Saver"));
+
+    // 2. Closed-book KoSync pct-only update resets stale chapter/page; note edit bumps clip_sig & updated_ts
+    int code = 0;
+    std::string ctype, body_s;
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/sync/progress?book=Alpha.txt&pct=25&ch=3&pg=2&ts=1700001000", "", code, ctype, body_s));
+    TEST_CHECK(code == 200 && body_s.find("\"chapter_idx\":3") != std::string::npos);
+
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/sync/progress?book=Alpha.txt&pct=65&ts=1700002000", "", code, ctype, body_s));
+    TEST_CHECK(code == 200 && body_s.find("\"chapter_idx\":0") != std::string::npos &&
+               body_s.find("\"page_idx\":0") != std::string::npos);
+
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/clippings/add",
+        "book=Alpha.txt\nch=1\npg=2\nts=1700002100\ntext=First quote\nnote=Initial\n",
+        code, ctype, body_s));
+    TEST_CHECK(code == 200);
+    std::string state1;
+    TEST_CHECK(app.companion_api_request("GET", "/api/sync/state", "", code, ctype, state1));
+    TEST_CHECK(state1.find("\"ts\":1700002100") != std::string::npos);
+
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/clippings/add",
+        "book=Alpha.txt\nch=1\npg=2\nts=1700002200\ntext=First quote\nnote=Edited note\n",
+        code, ctype, body_s));
+    TEST_CHECK(code == 200);
+    std::string state2;
+    TEST_CHECK(app.companion_api_request("GET", "/api/sync/state", "", code, ctype, state2));
+    TEST_CHECK(state2 != state1 && state2.find("\"ts\":1700002200") != std::string::npos);
+
+    // 3. Remote /api/settings cannot disable auto-standby or auto-poweroff via standby_min=0/poweroff_min=0
+    std::string cfg_before, cfg_after;
+    TEST_CHECK(app.companion_api_request("GET", "/api/settings", "", code, ctype, cfg_before));
+    TEST_CHECK(app.companion_api_request("POST", "/api/settings", "standby_min=0\npoweroff_min=0\n", code, ctype, body_s));
+    app.tick(20000);
+    TEST_CHECK(app.companion_api_request("GET", "/api/settings", "", code, ctype, cfg_after));
+    TEST_CHECK(cfg_after.find("\"standby_min\":0") == std::string::npos);
+    TEST_CHECK(cfg_after.find("\"poweroff_min\":0") == std::string::npos);
+
+    // 4. Flashcard flip updates only card body while keeping chrome header child intact
+    app.vocab_store().add_word("ephemeral", "Lasting for a very short time.");
+    app.open_flashcards_app(true);
+    lv_obj_t* root_scr = lv_screen_active();
+    TEST_CHECK(root_scr && lv_obj_get_child_count(root_scr) >= 2);
+    lv_obj_t* title_hdr_before = lv_obj_get_child(root_scr, 0);
+    app.flashcard_flip();
+    TEST_CHECK(lv_obj_get_child(root_scr, 0) == title_hdr_before);
+    TEST_CHECK(has_label(root_scr, "Again"));
+    TEST_CHECK(has_label(root_scr, "Easy"));
+}
+
+void test_library_caching_and_app_drawer() {
+    avocado::test::TempDir tmp("avocado_test_lib_drawer");
+    for (int i = 0; i < 7; ++i) {
+        tmp.write_file("books/Book_" + std::to_string(i + 1) + ".txt",
+                       "Sample plain-text book #" + std::to_string(i + 1) + ".\n");
+    }
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(1500);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    // 1. Instant Library open + O(1) in-place pagination preserves header chrome child
+    app.request_open_library();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Library);
+    TEST_CHECK(app.library_total_pages() >= 2);
+    lv_obj_t* lib_scr = lv_screen_active();
+    TEST_CHECK(lib_scr && lv_obj_get_child_count(lib_scr) >= 2);
+    lv_obj_t* hdr_before = lv_obj_get_child(lib_scr, 0);
+
+    hal.reset_counters();
+    app.library_turn_page(+1);
+    TEST_CHECK(app.library_page() == 1);
+    TEST_CHECK(lv_obj_get_child(lv_screen_active(), 0) == hdr_before);
+    TEST_CHECK(hal.ui_page_turn_calls == 1);
+
+    // 2. App Drawer opens as a grouped overlay without leaving current screen; Reading Sync clickable in Light Mode
+    app.set_power_mode(avocado::CpuPowerMode::PowerSaving);
+    app.open_apps_menu(0);
+    TEST_CHECK(app.apps_drawer_open());
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Library);
+
+    std::function<lv_obj_t*(lv_obj_t*, const char*)> find_label = [&](lv_obj_t* obj, const char* want) -> lv_obj_t* {
+        if (!obj) return nullptr;
+        const uint32_t n = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < n; ++i) {
+            lv_obj_t* ch = lv_obj_get_child(obj, i);
+            if (lv_obj_check_type(ch, &lv_label_class)) {
+                const char* txt = lv_label_get_text(ch);
+                if (txt && std::string(txt) == want) return ch;
+            }
+            if (lv_obj_t* hit = find_label(ch, want)) return hit;
+        }
+        return nullptr;
+    };
+    TEST_CHECK(find_label(lv_layer_top(), "App Drawer") != nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Light · View") == nullptr);
+    lv_obj_t* tools_lbl = find_label(lv_layer_top(), "11 tools");
+    TEST_CHECK(tools_lbl != nullptr);
+    const lv_font_t* tools_font = lv_obj_get_style_text_font(tools_lbl, LV_PART_MAIN);
+    TEST_CHECK(tools_font && tools_font->line_height >= 20);
+    lv_obj_t* sync_lbl = find_label(lv_layer_top(), "Sync");
+    TEST_CHECK(sync_lbl != nullptr);
+    lv_obj_t* sync_tile = lv_obj_get_parent(sync_lbl);
+    TEST_CHECK(sync_tile && !lv_obj_has_state(sync_tile, LV_STATE_DISABLED));
+
+    // Close button in App Drawer must be >= 56x56 inside overflow-visible header and dismiss drawer on click
+    std::function<lv_obj_t*(lv_obj_t*)> find_close_btn = [&](lv_obj_t* obj) -> lv_obj_t* {
+        if (!obj) return nullptr;
+        if (lv_obj_check_type(obj, &lv_button_class) &&
+            lv_obj_get_style_radius(obj, LV_PART_MAIN) == LV_RADIUS_CIRCLE) {
+            return obj;
+        }
+        const uint32_t n = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (lv_obj_t* hit = find_close_btn(lv_obj_get_child(obj, i))) return hit;
+        }
+        return nullptr;
+    };
+    lv_obj_t* xbtn = find_close_btn(lv_layer_top());
+    TEST_CHECK(xbtn != nullptr);
+    lv_obj_update_layout(lv_layer_top());
+    TEST_CHECK(lv_obj_get_width(xbtn) >= 56 && lv_obj_get_height(xbtn) >= 56);
+    TEST_CHECK(lv_obj_has_flag(lv_obj_get_parent(xbtn), LV_OBJ_FLAG_OVERFLOW_VISIBLE));
+    lv_obj_send_event(xbtn, LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(!app.apps_drawer_open());
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Library);
+
+    app.open_apps_menu(0);
+    TEST_CHECK(app.apps_drawer_open());
+    app.go_back();
+    TEST_CHECK(!app.apps_drawer_open());
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Library);
+
+    // 3. App Drawer pagination when 2+ plugins overflow the 12-tile page grid
+    std::string pg_elf(128, '\0');
+    pg_elf[0] = '\x7f'; pg_elf[1] = 'E'; pg_elf[2] = 'L'; pg_elf[3] = 'F';
+    pg_elf[4] = 1; pg_elf[5] = 1; pg_elf[16] = 3; pg_elf[18] = static_cast<char>(243);
+    const std::string pg_sha = avocado::sha256_bytes(pg_elf.data(), pg_elf.size());
+    for (int pi = 1; pi <= 2; ++pi) {
+        const std::string pid = "plug_" + std::to_string(pi);
+        const std::string manifest = "{\"id\":\"" + pid + "\",\"name\":\"Plug " + std::to_string(pi) +
+                                     "\",\"version\":\"1.0.0\",\"entry\":\"app.elf\",\"sha256\":\"" + pg_sha + "\"}";
+        TEST_CHECK(avocado::PluginManager::install_files(tmp.str() + "/apps", pid, manifest,
+                                                         pg_elf, nullptr));
+    }
+    app.open_apps_menu(0);
+    TEST_CHECK(find_label(lv_layer_top(), "13 tools") != nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Page 1 / 2") != nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Plug 1") != nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Plug 2") == nullptr);
+    lv_obj_t* next_lbl = find_label(lv_layer_top(), "Next >");
+    TEST_CHECK(next_lbl != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(next_lbl), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Page 2 / 2") != nullptr);
+    TEST_CHECK(find_label(lv_layer_top(), "Plug 2") != nullptr);
+    app.close_apps_menu(false);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -839,6 +1221,8 @@ int main() {
     TEST_CASE("transfer_open_wifi_and_saved_networks", test_transfer_open_wifi_and_saved_networks);
     TEST_CASE("highlights_app_delete_button_touch", test_highlights_app_delete_button_touch);
     TEST_CASE("companion_sync_state_move_and_legacy_path", test_companion_sync_state_move_and_legacy_path);
+    TEST_CASE("power_settings_layout_and_sync_fixes", test_power_settings_layout_and_sync_fixes);
+    TEST_CASE("library_caching_and_app_drawer", test_library_caching_and_app_drawer);
 
     reset_lvgl_layers();
     lv_deinit();

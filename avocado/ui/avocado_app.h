@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -114,10 +115,9 @@ public:
     void on_keyboard_enter() { keyboard_.handle_enter(); }
     void on_keyboard_escape() { keyboard_.handle_escape(); }
     void open_settings_category(int cat) { show_screen(ScreenId::SettingsDetail, cat); }
-    void open_apps_menu(int page = 0) {
-        apps_page_ = std::max(0, page);
-        show_screen(ScreenId::AppsMenu);
-    }
+    void open_apps_menu(int page = 0);
+    void close_apps_menu(bool full_refresh = true);
+    bool apps_drawer_open() const { return apps_drawer_backdrop_ != nullptr; }
     void apps_turn_page(int delta);
     void home_cycle_recent(int delta);
     int home_recent_index() const { return home_recent_idx_; }
@@ -139,6 +139,7 @@ public:
     void log_event(const char* tag, const std::string& msg);
     DiagLogger& diag() { return diag_; }
     ReadingStatsStore& stats_store() { return stats_store_; }
+    VocabularyStore& vocab_store() { return vocab_store_; }
     void open_dictionary_app(const std::string& word = "");
     void open_highlights_app(int tab = 0) {
         highlights_tab_ = (tab == 1) ? 1 : 0;
@@ -400,6 +401,8 @@ private:
     void start_ntp_sync_async();
     void start_storage_stats_async();
     void start_library_probe_async(bool refresh_dir_scan, bool open_library_on_done);
+    void start_plugin_catalog_fetch_async();
+    void start_plugin_install_async(const RemotePluginEntry& plugin);
     void process_async_radio_jobs_tick(uint32_t now_ms);
     bool start_web_drop_server();
     void process_transfer_start_tick(uint32_t now_ms);
@@ -431,8 +434,18 @@ private:
 
     void process_lazy_covers_tick();
     void process_incoming_transfers_tick();
+    void start_cover_worker();
+    void stop_cover_worker();
+    void notify_cover_worker();
     void enqueue_precache_targets(const std::string& path);
     void queue_uncached_media_precache();
+    void queue_next_page_covers(const std::vector<std::string>& next_page_covers);
+    bool library_query_matches_cache(const LibraryQuery& q) const;
+    void invalidate_library_sorted_cache();
+    void render_library_cards_content(lv_obj_t* container, bool grid_view);
+    void update_library_footer_ui(const LibraryPageResult& page_res);
+    bool refresh_library_page_in_place(int delta);
+    void render_apps_drawer_body();
 
     static const lv_font_t* fallback_xs() {
 #if LV_FONT_MONTSERRAT_16
@@ -517,6 +530,10 @@ private:
     void execute_key_action(KeyAction action);
     void stop_transfer_services();
     void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer, int return_detail = -1);
+    uint32_t app_now_ms() const;
+    void request_wifi_off_async();
+    void wait_wifi_off_worker();
+    void render_flashcard_content(lv_obj_t* body);
     void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
     std::string build_web_status_json();
     void refresh_sync_digests_locked();
@@ -599,6 +616,7 @@ private:
     AsyncNtpJob ntp_job_;
     AsyncStorageStatsJob storage_stats_job_;
     AsyncLibraryProbeJob library_probe_job_;
+    AsyncPluginJob plugin_job_;
     std::string ntp_status_;
     uint32_t last_wifi_poll_ms_ = 0;
     std::string last_polled_wifi_ip_;
@@ -886,12 +904,31 @@ private:
     std::string font_preview_cache_key_;
     const lv_image_dsc_t* font_preview_dsc_ = nullptr;
 
-    // Paginated Library state & lazy cover queues
+    // Paginated Library state & cached query slice + lazy background cover worker
     LibraryQuery library_query_;
+    LibraryQuery library_sorted_query_;
+    std::vector<LibraryItem> library_sorted_items_;
+    bool library_sorted_valid_ = false;
+    uint32_t library_data_rev_ = 1;
     std::vector<LibraryItem> library_page_items_;
+    int library_total_items_ = 0;
     int library_total_pages_ = 1;
     uint32_t library_render_gen_ = 0;
+    lv_obj_t* library_cards_wrap_ = nullptr;
+    lv_obj_t* library_page_lbl_ = nullptr;
+    lv_obj_t* library_prev_btn_ = nullptr;
+    lv_obj_t* library_next_btn_ = nullptr;
     std::deque<PendingCoverSlot> pending_covers_;
+
+    // Background cover decode & .athm/.nocov writer thread (zero UI/EPD stall)
+    std::mutex cover_bg_mu_;
+    std::condition_variable cover_bg_cv_;
+    std::deque<PrecacheJob> cover_priority_jobs_;
+    std::deque<PrecacheJob> cover_idle_jobs_;
+    bool cover_worker_stop_ = false;
+    bool cover_worker_paused_ = false;
+    std::atomic<bool> cover_ready_flag_{false};
+    std::thread cover_worker_;
 
     // Background transfer -> cover pre-cache & config queue (thread-safe intake, 1-thumb/tick drain)
     bool handle_companion_api(const std::string& method, const std::string& target,
@@ -909,6 +946,10 @@ private:
     bool incoming_precache_all_ = false;
     bool incoming_dict_reload_ = false;
     bool pending_wifi_off_ = false;
+    std::atomic<bool> wifi_off_busy_{false};
+    std::atomic<bool> wifi_off_done_{false};
+    std::thread wifi_off_worker_;
+    lv_obj_t* flashcard_body_ = nullptr;
     std::string web_status_json_;
     std::atomic<uint32_t> sync_rev_{1};
     std::atomic<uint64_t> sync_books_sig_{0};
@@ -972,6 +1013,10 @@ private:
     uint32_t vol_toast_hide_ms_ = 0;
     std::string last_transfer_ip_;
     lv_obj_t* library_sheet_backdrop_ = nullptr;
+    lv_obj_t* apps_drawer_backdrop_ = nullptr;
+    lv_obj_t* apps_drawer_sheet_ = nullptr;
+    lv_obj_t* apps_drawer_body_ = nullptr;
+    int apps_drawer_confirm_plugin_ = -1;
     lv_obj_t* reader_modal_backdrop_ = nullptr;
     ReaderModal reader_modal_ = ReaderModal::None;
 

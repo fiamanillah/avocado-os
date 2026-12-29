@@ -58,19 +58,7 @@ EspHal::EspHal() {
     tz_offset_hours_ = static_cast<int8_t>(std::clamp(NtpServer::GetInstance().UtcOffset() / 3600, -12, 14));
     const bool rtc_is_utc = Settings("clock").GetBool("rtc_utc");
     if (rtc_is_utc) {
-        const bool restored = TimeServiceRestoreRtc() && get_time().year >= 2024;
-        clock_trusted_.store(restored, std::memory_order_release);
-        if (!restored) {
-            ESP_LOGW(kTag, "RTC time invalid (<2024 or VL set), seeding temporary untrusted clock 2026-12-20 14:20");
-            struct tm ftm{};
-            ftm.tm_year = 2026 - 1900;
-            ftm.tm_mon = 12 - 1;
-            ftm.tm_mday = 20;
-            ftm.tm_hour = 14;
-            ftm.tm_min = 20;
-            timeval tv{mktime(&ftm), 0};
-            settimeofday(&tv, nullptr);
-        }
+        restore_or_seed_rtc();
     } else {
         // Legacy-local PCF8563 registers must wait until cfg_.timezone_offset_hours is applied
         // in AvocadoApp::init() before converting local->UTC, so NVS reset cannot shift dates.
@@ -344,6 +332,8 @@ bool EspHal::capture_screenshot_bmp(const std::string& path) {
     }
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
+    std::vector<char> io_buf(16384);
+    (void)std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
 
     constexpr uint32_t kW = 684;
     constexpr uint32_t kH = 1216;
@@ -378,27 +368,59 @@ bool EspHal::capture_screenshot_bmp(const std::string& path) {
               (std::fwrite(pal, 1, sizeof(pal), fp) == sizeof(pal));
 
     uint8_t row[kRowStride];
-    const int log_w = DisplayUiLogW();
-    const int log_h = DisplayUiLogH();
+    const int log_w = std::max(1, DisplayUiLogW());
+    const int log_h = std::max(1, DisplayUiLogH());
     const int off_x = (static_cast<int>(kW) - log_w) / 2;
     const int off_y = (static_cast<int>(kH) - log_h) / 2;
+    const int max_lx = log_w - 1;
+    const int max_ly = log_h - 1;
 
-    auto read_nibble = [&](int lx, int ly) -> uint8_t {
-        int px = 0, py = 0;
-        const int clx = std::clamp(lx - off_x, 0, std::max(0, log_w - 1));
-        const int cly = std::clamp(ly - off_y, 0, std::max(0, log_h - 1));
-        DisplayUiLogicalToPanel(clx, cly, &px, &py);
+    // Sample linear panel-mapping origin and steps once so the 831k-pixel loop avoids virtual/transform calls.
+    int px0 = 0, py0 = 0, px_x1 = 0, py_x1 = 0, px_y1 = 0, py_y1 = 0, px_far = 0, py_far = 0;
+    DisplayUiLogicalToPanel(0, 0, &px0, &py0);
+    DisplayUiLogicalToPanel(max_lx > 0 ? 1 : 0, 0, &px_x1, &py_x1);
+    DisplayUiLogicalToPanel(0, max_ly > 0 ? 1 : 0, &px_y1, &py_y1);
+    DisplayUiLogicalToPanel(max_lx, max_ly, &px_far, &py_far);
+    const int dpx_dx = max_lx > 0 ? (px_x1 - px0) : 0;
+    const int dpy_dx = max_lx > 0 ? (py_x1 - py0) : 0;
+    const int dpx_dy = max_ly > 0 ? (px_y1 - px0) : 0;
+    const int dpy_dy = max_ly > 0 ? (py_y1 - py0) : 0;
+    const bool affine_fast = (px0 + max_lx * dpx_dx + max_ly * dpx_dy == px_far) &&
+                             (py0 + max_lx * dpy_dx + max_ly * dpy_dy == py_far);
+
+    auto read_panel_nibble = [&](int px, int py) -> uint8_t {
         if (px < 0 || px >= fb.width || py < 0 || py >= fb.height) return 0x0F;
-        uint8_t byte = fb.pixels[py * fb.stride + (px >> 1)];
+        const uint8_t byte = fb.pixels[py * fb.stride + (px >> 1)];
         return static_cast<uint8_t>((px & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F));
+    };
+
+    auto read_nibble_exact = [&](int clx, int cly) -> uint8_t {
+        int px = 0, py = 0;
+        DisplayUiLogicalToPanel(clx, cly, &px, &py);
+        return read_panel_nibble(px, py);
     };
 
     for (int y = static_cast<int>(kH) - 1; y >= 0 && ok; --y) {
         std::memset(row, 0xFF, sizeof(row));
-        for (int x = 0; x < static_cast<int>(kW); x += 2) {
-            uint8_t hi = read_nibble(x, y);
-            uint8_t lo = read_nibble(x + 1, y);
-            row[x >> 1] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
+        const int cly = std::clamp(y - off_y, 0, max_ly);
+        if (affine_fast) {
+            const int row_px0 = px0 + cly * dpx_dy;
+            const int row_py0 = py0 + cly * dpy_dy;
+            for (int x = 0; x < static_cast<int>(kW); x += 2) {
+                const int clx0 = std::clamp(x - off_x, 0, max_lx);
+                const int clx1 = std::clamp(x + 1 - off_x, 0, max_lx);
+                const uint8_t hi = read_panel_nibble(row_px0 + clx0 * dpx_dx, row_py0 + clx0 * dpy_dx);
+                const uint8_t lo = read_panel_nibble(row_px0 + clx1 * dpx_dx, row_py0 + clx1 * dpy_dx);
+                row[x >> 1] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
+            }
+        } else {
+            for (int x = 0; x < static_cast<int>(kW); x += 2) {
+                const int clx0 = std::clamp(x - off_x, 0, max_lx);
+                const int clx1 = std::clamp(x + 1 - off_x, 0, max_lx);
+                const uint8_t hi = read_nibble_exact(clx0, cly);
+                const uint8_t lo = read_nibble_exact(clx1, cly);
+                row[x >> 1] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
+            }
         }
         if (std::fwrite(row, 1, kRowStride, fp) != kRowStride) ok = false;
     }

@@ -87,6 +87,8 @@ public:
 
     // Lightweight metadata-only probe for Library grid/list
     static BookMeta probe_meta(const std::string& path);
+    // Lightweight cover-only extractor (skips CSS, NCX/Nav TOC, and full spine indexing)
+    static bool extract_cover_bytes(const std::string& path, std::vector<uint8_t>& out_bytes);
 
 private:
     bool open_epub(const std::string& path, const std::string& cache_dir);

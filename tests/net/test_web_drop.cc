@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include "avocado/core/avocado_util.h"
 #include "avocado/engine/transfer/web_drop_server.h"
 #include "tests/test_common.h"
 
@@ -293,6 +294,39 @@ static void test_live_web_drop_api_and_security() {
     TEST_CHECK(curl_easy_perform(curl) == CURLE_OK);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     TEST_CHECK(code == 409 && fs::exists(tmp.path() / "books" / "SciFi" / "Moved.txt"));
+
+    // Plugin install requires valid SHA-256 and rejects missing or mismatched checksums
+    std::string plugin_elf = "\x7f" "ELF" + std::string(64, 'P');
+    const std::string wrong_sha(64, '0');
+    std::string no_sha_plug = raw_http_send(
+        srv.port(),
+        "POST /api/plugins/install?id=testplug HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nContent-Length: " +
+        std::to_string(plugin_elf.size()) + "\r\n\r\n" + plugin_elf);
+    TEST_CHECK(no_sha_plug.find("422") != std::string::npos);
+
+    std::string bad_sha_plug = raw_http_send(
+        srv.port(),
+        "POST /api/plugins/install?id=testplug HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nX-Avocado-Sha256: " + wrong_sha +
+        "\r\nContent-Length: " + std::to_string(plugin_elf.size()) + "\r\n\r\n" + plugin_elf);
+    TEST_CHECK(bad_sha_plug.find("422") != std::string::npos);
+
+    std::string good_sha_plug = raw_http_send(
+        srv.port(),
+        "POST /api/plugins/install?id=testplug HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "X-Avocado-Token: " + srv.auth_token() + "\r\nX-Avocado-Sha256: " +
+        avocado::sha256_bytes(plugin_elf.data(), plugin_elf.size()) +
+        "\r\nContent-Length: " + std::to_string(plugin_elf.size()) + "\r\n\r\n" + plugin_elf);
+    TEST_CHECK(good_sha_plug.find("200") != std::string::npos);
+
+    // Cookie-authenticated mutation must block cross-site Origin
+    std::string csrf_resp = raw_http_send(
+        srv.port(),
+        "POST /api/precache HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "Cookie: avocado_token=" + srv.auth_token() + "\r\n"
+        "Origin: http://evil.example\r\nContent-Length: 0\r\n\r\n");
+    TEST_CHECK(csrf_resp.find("403") != std::string::npos);
 
     // Bad SHA-256 on /api/ota must return 422 before committing
     std::string sha_ota = std::string(1, '\xE9') + std::string(128, 'A');

@@ -18,9 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <random>
-#include <sstream>
 #include <vector>
 
 #ifdef AVOCADO_TARGET_ESP32S31
@@ -114,6 +112,25 @@ std::string cookie_value(const std::string& cookie_hdr, const char* key) {
     return "";
 }
 
+bool same_origin_for_cookie_mutation(const std::string& headers) {
+    auto extract_authority = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto scheme_end = s.find("://");
+        if (scheme_end != std::string::npos) s = s.substr(scheme_end + 3);
+        auto slash = s.find('/');
+        if (slash != std::string::npos) s.resize(slash);
+        return s;
+    };
+    std::string host = header_value(headers, "host");
+    if (host.empty()) return true;
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string origin = header_value(headers, "origin");
+    if (!origin.empty()) return extract_authority(origin) == host;
+    const std::string referer = header_value(headers, "referer");
+    if (!referer.empty()) return extract_authority(referer) == host;
+    return true;
+}
+
 std::string query_param(const std::string& target, const std::string& key) {
     auto q = target.find('?');
     if (q == std::string::npos) return "";
@@ -160,15 +177,12 @@ bool send_all(int fd, const char* data, size_t len, const std::atomic<bool>* run
 void send_response(int fd, int code, const char* status, const char* ctype,
                    const std::string& body, const char* extra_hdr = nullptr,
                    const std::atomic<bool>* running = nullptr) {
-    std::ostringstream ss;
-    ss << "HTTP/1.1 " << code << " " << status << "\r\n"
-       << "Content-Type: " << ctype << "\r\n"
-       << "X-Content-Type-Options: nosniff\r\n"
-       << "Cache-Control: no-store\r\n";
-    if (extra_hdr && extra_hdr[0] != '\0') ss << extra_hdr;
-    ss << "Content-Length: " << body.size() << "\r\n"
-       << "Connection: close\r\n\r\n";
-    std::string hdr = ss.str();
+    StrBuf ss;
+    ss.fmt("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+           code, status, ctype);
+    if (extra_hdr && extra_hdr[0] != '\0') ss.add(extra_hdr);
+    ss.fmt("Content-Length: %zu\r\nConnection: close\r\n\r\n", body.size());
+    const std::string& hdr = ss.str();
     if (!send_all(fd, hdr.data(), hdr.size(), running)) return;
     if (!body.empty()) {
         send_all(fd, body.data(), body.size(), running);
@@ -560,6 +574,14 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
 
     if (!check_auth_or_limit(fd, headers, target, false)) return;
 
+    if (require_auth_ && !auth_token_.empty() &&
+        (method == "POST" || method == "PUT" || method == "DELETE") &&
+        header_value(headers, "x-avocado-token").empty() &&
+        !same_origin_for_cookie_mutation(headers)) {
+        send_response(fd, 403, "Forbidden", "text/plain", "Cross-origin mutation blocked");
+        return;
+    }
+
     const std::string te_hdr = lower_ascii(header_value(headers, "transfer-encoding"));
     if (te_hdr.find("chunked") != std::string::npos) {
         send_response(fd, 501, "Not Implemented", "text/plain", "Chunked encoding not supported");
@@ -599,13 +621,28 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         if (method == "POST" && target.rfind("/api/plugins/install", 0) == 0) {
             std::string expect_sha = lower_ascii(header_value(headers, "x-avocado-sha256"));
             if (expect_sha.empty()) expect_sha = lower_ascii(query_param(target, "sha256"));
-            if (!expect_sha.empty()) {
-                const std::string got_sha = sha256_bytes(req_body.data(), req_body.size());
-                if (!ct_equal(got_sha, expect_sha)) {
-                    send_response(fd, 422, "Unprocessable Entity", "application/json",
-                                  "{\"ok\":false,\"error\":\"Plugin SHA-256 verification failed\"}");
-                    return;
+            bool valid_hex = expect_sha.size() == 64;
+            if (valid_hex) {
+                for (char ch : expect_sha) {
+                    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                        valid_hex = false;
+                        break;
+                    }
                 }
+            }
+            if (!valid_hex) {
+                send_response(fd, 422, "Unprocessable Entity", "application/json",
+                              "{\"ok\":false,\"error\":\"Plugin SHA-256 checksum required\"}");
+                return;
+            }
+            const std::string got_sha = sha256_bytes(req_body.data(), req_body.size());
+            if (!ct_equal(got_sha, expect_sha)) {
+                send_response(fd, 422, "Unprocessable Entity", "application/json",
+                              "{\"ok\":false,\"error\":\"Plugin SHA-256 verification failed\"}");
+                return;
+            }
+            if (query_param(target, "sha256").empty()) {
+                target += (target.find('?') == std::string::npos ? "?sha256=" : "&sha256=") + got_sha;
             }
         }
         if (method == "POST" && target.rfind("/api/pair", 0) == 0 &&
@@ -633,8 +670,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     }
 
     if (method == "GET" && target.rfind("/api/books", 0) == 0) {
-        std::ostringstream ss;
-        ss << "[";
+        StrBuf ss;
+        ss.ch('[');
         std::error_code ec;
         bool first = true;
         fs::path bdir = fs::path(sd_root_) / "books";
@@ -646,36 +683,38 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 if (!it->is_regular_file(eec) || eec) continue;
                 std::string ext = lower_ext(it->path().filename().string());
                 if (ext != ".epub" && ext != ".txt") continue;
-                if (!first) ss << ",";
+                if (!first) ss.ch(',');
                 first = false;
                 uint64_t fsz = it->file_size(eec);
                 uint64_t kb = eec ? 0ull : ((fsz + 1023ull) / 1024ull);
-                ss << "{\"name\":\"" << json_escape(it->path().filename().string())
-                   << "\",\"kb\":" << kb << "}";
+                ss.add("{\"name\":\"").add(json_escape(it->path().filename().string()))
+                  .fmt("\",\"kb\":%llu}", static_cast<unsigned long long>(kb));
             }
         }
-        ss << "]";
+        ss.ch(']');
         send_response(fd, 200, "OK", "application/json", ss.str());
         return;
     }
 
     if (method == "GET" && target.rfind("/api/logs", 0) == 0) {
-        std::ostringstream out;
+        StrBuf out;
         auto dump_file = [&](const char* title, const fs::path& p) {
-            std::ifstream f(p, std::ios::binary | std::ios::ate);
-            out << "=== " << title << " ===\n";
-            if (f.good()) {
-                const std::streamoff fsz = f.tellg();
-                constexpr std::streamoff kTail = 8192;
-                const std::streamoff start = (fsz > kTail) ? (fsz - kTail) : 0;
-                const size_t want = static_cast<size_t>(std::max<std::streamoff>(0, fsz - start));
-                f.seekg(start, std::ios::beg);
+            out.fmt("=== %s ===\n", title);
+            std::FILE* fp = std::fopen(p.c_str(), "rb");
+            if (fp) {
+                std::fseek(fp, 0, SEEK_END);
+                const long fsz = std::ftell(fp);
+                constexpr long kTail = 8192;
+                const long start = (fsz > kTail) ? (fsz - kTail) : 0;
+                const size_t want = (fsz > start) ? static_cast<size_t>(fsz - start) : 0u;
+                std::fseek(fp, start, SEEK_SET);
                 std::string content(want, '\0');
-                if (want > 0) f.read(content.data(), static_cast<std::streamsize>(want));
-                content.resize(static_cast<size_t>(f.gcount()));
-                out << (content.empty() ? "(empty)\n" : content) << "\n";
+                const size_t got = (want > 0) ? std::fread(content.data(), 1, want, fp) : 0u;
+                content.resize(got);
+                std::fclose(fp);
+                out.add(content.empty() ? "(empty)\n" : content).ch('\n');
             } else {
-                out << "(none)\n";
+                out.add("(none)\n");
             }
         };
         fs::path sdir = fs::path(sd_root_) / "metalio/e-ink/settings";
@@ -706,16 +745,17 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             return;
         }
         std::error_code ec;
-        std::ostringstream ss;
-        ss << "{\"root\":\"" << json_escape(root) << "\",\"dir\":\"" << json_escape(rel) << "\",\"items\":[";
+        StrBuf ss;
+        ss.add("{\"root\":\"").add(json_escape(root)).add("\",\"dir\":\"").add(json_escape(rel)).add("\",\"items\":[");
         bool first = true;
         if (root == "clippings") {
             fs::path cp = fs::path(sd_root_) / "My Clippings.txt";
             if (fs::exists(cp, ec)) {
                 uint64_t kb = (fs::file_size(cp, ec) + 1023ull) / 1024ull;
-                ss << "{\"name\":\"My Clippings.txt\",\"is_dir\":false,\"kb\":" << kb << "}";
+                ss.fmt("{\"name\":\"My Clippings.txt\",\"is_dir\":false,\"kb\":%llu}",
+                       static_cast<unsigned long long>(kb));
             }
-            ss << "],\"all_folders\":[]}";
+            ss.add("],\"all_folders\":[]}");
             send_response(fd, 200, "OK", "application/json", ss.str());
             return;
         }
@@ -748,18 +788,19 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 if (eec) continue;
                 uint64_t fsz = is_dir ? 0ull : it->file_size(eec);
                 uint64_t kb = (is_dir || eec) ? 0ull : ((fsz + 1023ull) / 1024ull);
-                if (!first) ss << ",";
+                if (!first) ss.ch(',');
                 first = false;
-                ss << "{\"name\":\"" << json_escape(nm) << "\",\"is_dir\":"
-                   << (is_dir ? "true" : "false") << ",\"kb\":" << kb << "}";
+                ss.add("{\"name\":\"").add(json_escape(nm))
+                  .fmt("\",\"is_dir\":%s,\"kb\":%llu}",
+                       is_dir ? "true" : "false", static_cast<unsigned long long>(kb));
             }
         }
-        ss << "],\"all_folders\":[";
+        ss.add("],\"all_folders\":[");
         for (size_t i = 0; i < all_folders.size(); ++i) {
-            if (i > 0) ss << ",";
-            ss << "\"" << json_escape(all_folders[i]) << "\"";
+            if (i > 0) ss.ch(',');
+            ss.ch('"').add(json_escape(all_folders[i])).ch('"');
         }
-        ss << "]}";
+        ss.add("]}");
         send_response(fd, 200, "OK", "application/json", ss.str());
         return;
     }
@@ -855,8 +896,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot stat file");
             return;
         }
-        std::ifstream f(fp, std::ios::binary);
-        if (!f.good()) {
+        std::FILE* fp_dl = std::fopen(fp.c_str(), "rb");
+        if (!fp_dl) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot read file");
             return;
         }
@@ -867,19 +908,19 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         else if (ext == ".jpg" || ext == ".jpeg") ctype = "image/jpeg";
         else if (ext == ".png") ctype = "image/png";
         else if (ext == ".txt" || ext == ".log" || ext == ".tsv") ctype = "text/plain; charset=utf-8";
-        std::ostringstream hdr;
-        hdr << "HTTP/1.1 200 OK\r\n"
-            << "Content-Type: " << ctype << "\r\n"
-            << "Content-Disposition: attachment; filename=\"" << dl_name << "\"\r\n"
-            << "Content-Length: " << fsz << "\r\n"
-            << "X-Content-Type-Options: nosniff\r\n"
-            << "Connection: close\r\n\r\n";
-        std::string hs = hdr.str();
-        send_all(fd, hs.data(), hs.size(), &running_);
+        StrBuf hdr;
+        hdr.fmt("HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Disposition: attachment; filename=\"", ctype)
+           .add(dl_name)
+           .fmt("\"\r\nContent-Length: %llu\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                static_cast<unsigned long long>(fsz));
+        send_all(fd, hdr.str().data(), hdr.str().size(), &running_);
         char chunk[4096];
-        while (running_.load(std::memory_order_acquire) && (f.read(chunk, sizeof(chunk)) || f.gcount() > 0)) {
-            if (!send_all(fd, chunk, static_cast<size_t>(f.gcount()), &running_)) break;
+        while (running_.load(std::memory_order_acquire)) {
+            const size_t n = std::fread(chunk, 1, sizeof(chunk), fp_dl);
+            if (n > 0 && !send_all(fd, chunk, n, &running_)) break;
+            if (n < sizeof(chunk)) break;
         }
+        std::fclose(fp_dl);
         return;
     }
 
@@ -944,8 +985,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         {
             timeval upload_tv{30, 0};
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &upload_tv, sizeof(upload_tv));
-            std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
-            if (!out.good()) {
+            std::FILE* out = std::fopen(part_path.c_str(), "wb");
+            if (!out) {
                 send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot write file");
                 return;
             }
@@ -953,12 +994,12 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             const bool ok_body = read_body_with_deadline(
                 fd, buf, content_len, deadline, body_head,
                 [&](const char* p, size_t n) {
-                    out.write(p, static_cast<std::streamsize>(n));
-                    return out.good();
+                    return n == 0 || std::fwrite(p, 1, n, out) == n;
                 },
                 &running_);
-            if (!ok_body || !out.good()) {
-                out.close();
+            const bool flush_ok = ok_body && (std::fflush(out) == 0);
+            const bool close_ok = (std::fclose(out) == 0);
+            if (!flush_ok || !close_ok) {
                 fs::remove(part_path, ec);
                 send_response(fd, 400, "Bad Request", "text/plain", "Incomplete upload");
                 return;
@@ -1008,8 +1049,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         {
             timeval upload_tv{30, 0};
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &upload_tv, sizeof(upload_tv));
-            std::ofstream out(part_path, std::ios::binary | std::ios::trunc);
-            if (!out.good()) {
+            std::FILE* out = std::fopen(part_path.c_str(), "wb");
+            if (!out) {
                 send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot write OTA staging file");
                 return;
             }
@@ -1021,12 +1062,12 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                         first_byte = static_cast<uint8_t>(p[0]);
                         got_first = true;
                     }
-                    out.write(p, static_cast<std::streamsize>(n));
-                    return out.good();
+                    return n == 0 || std::fwrite(p, 1, n, out) == n;
                 },
                 &running_);
-            if (!ok_body || !out.good()) {
-                out.close();
+            const bool flush_ok = ok_body && (std::fflush(out) == 0);
+            const bool close_ok = (std::fclose(out) == 0);
+            if (!flush_ok || !close_ok) {
                 fs::remove(part_path, ec);
                 send_response(fd, 400, "Bad Request", "text/plain", "Incomplete firmware upload");
                 return;

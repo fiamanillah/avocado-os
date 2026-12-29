@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -180,6 +179,10 @@ void AvocadoApp::render_transfer() {
 
         if (is_ap) {
             ui::label(box, "1. Connect phone/laptop to Wi-Fi: Avocado-EInk4", f_sm(), ui::ink());
+            const std::string ap_pass = hal_.hotspot_password();
+            if (!ap_pass.empty()) {
+                ui::label(box, ("Password (WPA2): " + ap_pass).c_str(), f_sm(), ui::ink());
+            }
         } else {
             ui::label(box, "1. Connect phone/laptop to the same Wi-Fi network", f_sm(), ui::ink());
         }

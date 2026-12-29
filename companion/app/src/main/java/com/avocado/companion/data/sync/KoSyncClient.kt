@@ -27,10 +27,7 @@ data class KoSyncConfig(
  * HTTP client for KOReader Sync (KoSync) servers.
  */
 class KoSyncClient(
-    private val koHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build()
+    private val koHttp: OkHttpClient = DeviceDiscovery.sharedInternetClient()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -111,10 +108,19 @@ class KoSyncClient(
         user: String,
         authKey: String,
         docHash: String,
-        pct: Int
+        pct: Int,
+        deviceId: String = "android-companion"
     ): Boolean = runCatching {
-        val frac = (pct.coerceIn(0, 100) / 100.0)
-        val body = """{"document":"$docHash","progress":"${pct}%","percentage":$frac,"device":"avocado-companion","device_id":"android-companion"}"""
+        val clamped = pct.coerceIn(0, 100)
+        val frac = (clamped / 100.0)
+        val cleanDevId = deviceId.trim().ifBlank { "android-companion" }
+        val body = org.json.JSONObject()
+            .put("document", docHash)
+            .put("progress", "$clamped%")
+            .put("percentage", frac)
+            .put("device", "avocado-companion")
+            .put("device_id", cleanDevId)
+            .toString()
         val req = Request.Builder()
             .url("$baseUrl/syncs/progress")
             .header("Accept", "application/vnd.koreader.v1+json")

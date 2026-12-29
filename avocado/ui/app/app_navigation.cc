@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 #include "avocado/ui/theme/avocado_icons.h"
 
@@ -23,6 +22,10 @@ void AvocadoApp::go_back() {
     }
     if (kosync_dialog_backdrop_) {
         close_kosync_resume_dialog();
+        return;
+    }
+    if (apps_drawer_open()) {
+        close_apps_menu();
         return;
     }
     if (library_sheet_open()) {
@@ -144,7 +147,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             begin_power_off();
             break;
         case KeyAction::SleepWake: {
-            const uint32_t cur_ms = lv_tick_get();
+            const uint32_t cur_ms = app_now_ms();
             if (cur_ms > 0 && sleep_toggle_guard_ms_ > 0 &&
                 cur_ms >= sleep_toggle_guard_ms_ &&
                 (cur_ms - sleep_toggle_guard_ms_) < 1200u) {
@@ -152,7 +155,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             }
             sleep_toggle_guard_ms_ = cur_ms;
             if (screen_ == ScreenId::Sleep) {
-                last_activity_ms_ = cur_ms;
+                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? cur_ms : last_tick_ms_;
                 const ScreenId target = sleep_is_preview_
                                             ? ScreenId::LockScreenSettings
                                             : (prev_screen_ == ScreenId::Sleep ? ScreenId::Home : prev_screen_);
@@ -192,9 +195,9 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 hal_.set_frontlight(cfg_.frontlight);
                 // Drain any delayed button release/click from the waking press and refresh guard after SD/font restore.
                 hal_.drain_wakeup_keys();
-                const uint32_t awake_ms = lv_tick_get();
+                const uint32_t awake_ms = app_now_ms();
                 sleep_toggle_guard_ms_ = awake_ms;
-                last_activity_ms_ = awake_ms;
+                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? awake_ms : last_tick_ms_;
                 face_down_since_ms_ = 0;
             } else {
                 recorder_.stop_all();
@@ -226,8 +229,10 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             if (screen_ != ScreenId::Sleep) {
                 keyboard_.close();
                 close_quickbar(false);
+                close_library_sheet(false);
                 close_reader_modal(false);
-                show_screen(ScreenId::AppsMenu);
+                if (apps_drawer_open()) close_apps_menu();
+                else open_apps_menu();
             }
             break;
         case KeyAction::DictLookup:
@@ -266,12 +271,14 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             }
             break;
         case KeyAction::Back:
-            if (quickbar_open()) close_quickbar();
+            if (apps_drawer_open()) close_apps_menu();
+            else if (quickbar_open()) close_quickbar();
             else go_back();
             break;
         case KeyAction::Home:
             keyboard_.close();
             close_quickbar(false);
+            close_apps_menu(false);
             close_library_sheet(false);
             close_reader_modal(false);
             if (screen_ == ScreenId::Reader || progress_dirty_) {
@@ -289,8 +296,8 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     reader_turn_page(-1);
                 }
             }
-            else if (screen_ == ScreenId::Library && !library_sheet_open() && !quickbar_open() && !keyboard_.is_open()) library_turn_page(-1);
-            else if (screen_ == ScreenId::AppsMenu && !quickbar_open()) apps_turn_page(-1);
+            else if (screen_ == ScreenId::Library && !library_sheet_open() && !apps_drawer_open() && !quickbar_open() && !keyboard_.is_open()) library_turn_page(-1);
+            else if ((apps_drawer_open() || screen_ == ScreenId::AppsMenu) && !quickbar_open()) apps_turn_page(-1);
             else if (screen_ == ScreenId::Transfer && transfer_mode_ == 3 && !quickbar_open() && !keyboard_.is_open()) gdrive_turn_page(-1);
             else if (screen_ == ScreenId::Audiobooks && !quickbar_open() && !keyboard_.is_open()) audio_turn_page(-1);
             else if (screen_ == ScreenId::WallpaperPicker && turn_list_page(wallpaper_page_, wallpaper_total_pages_, -1)) {
@@ -322,6 +329,10 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     update_audio_live_labels();
                 }
             }
+            else if (screen_ == ScreenId::Calculator && active_plugin_id_.empty() &&
+                     turn_list_page(plugins_page_, plugins_total_pages_, -1)) {
+                show_screen(ScreenId::Calculator, -1, false);
+            }
             else if (screen_ == ScreenId::Home && !quickbar_open()) home_cycle_recent(-1);
             break;
         case KeyAction::NextPage:
@@ -334,8 +345,8 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     reader_turn_page(+1);
                 }
             }
-            else if (screen_ == ScreenId::Library && !library_sheet_open() && !quickbar_open() && !keyboard_.is_open()) library_turn_page(+1);
-            else if (screen_ == ScreenId::AppsMenu && !quickbar_open()) apps_turn_page(+1);
+            else if (screen_ == ScreenId::Library && !library_sheet_open() && !apps_drawer_open() && !quickbar_open() && !keyboard_.is_open()) library_turn_page(+1);
+            else if ((apps_drawer_open() || screen_ == ScreenId::AppsMenu) && !quickbar_open()) apps_turn_page(+1);
             else if (screen_ == ScreenId::Transfer && transfer_mode_ == 3 && !quickbar_open() && !keyboard_.is_open()) gdrive_turn_page(+1);
             else if (screen_ == ScreenId::Audiobooks && !quickbar_open() && !keyboard_.is_open()) audio_turn_page(+1);
             else if (screen_ == ScreenId::WallpaperPicker && turn_list_page(wallpaper_page_, wallpaper_total_pages_, +1)) {
@@ -369,6 +380,10 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     audio_player_.seek_relative(+30);
                     update_audio_live_labels();
                 }
+            }
+            else if (screen_ == ScreenId::Calculator && active_plugin_id_.empty() &&
+                     turn_list_page(plugins_page_, plugins_total_pages_, +1)) {
+                show_screen(ScreenId::Calculator, -1, false);
             }
             else if (screen_ == ScreenId::Home && !quickbar_open()) home_cycle_recent(+1);
             break;
@@ -489,6 +504,7 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     keyboard_.close();
     close_kosync_resume_dialog();
     close_quickbar(false);
+    close_apps_menu(false);
     close_library_sheet(false);
     close_reader_modal(false);
     if (vol_toast_) {
@@ -521,6 +537,9 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     cover_cache_.clear_pins();
     if (id != ScreenId::DictionaryApp && id != ScreenId::Reader) {
         dict_renderer_.release_buffer();
+    }
+    if (id == ScreenId::Library && (screen_ == ScreenId::Reader || screen_ == ScreenId::BookDetail)) {
+        invalidate_library_sorted_cache();
     }
     if (id != ScreenId::Reader && screen_ == ScreenId::Reader) {
         reader_repaginate_pending_ = false;
@@ -683,7 +702,15 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
 
 void AvocadoApp::request_open_library() {
     if (screen_ == ScreenId::Library) return;
-    if (library_cache_valid_) {
+    bool have_cached = false;
+    {
+        std::lock_guard<std::mutex> lk(companion_mu_);
+        have_cached = library_cache_valid_ || !cached_library_books_.empty() || library_index_.size() > 0;
+    }
+    if (have_cached) {
+        if (!library_cache_valid_) {
+            start_library_probe_async(/*refresh_dir_scan=*/true, /*open_library_on_done=*/false);
+        }
         show_screen(ScreenId::Library);
         return;
     }

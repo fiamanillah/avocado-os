@@ -39,86 +39,82 @@ void EspHal::on_bt_uart_rx(const std::vector<uint8_t>& data) {
             ESP_LOGI(kTag, "BT UART1 RX: %s", line.c_str());
         }
 
-        const size_t bt_pos = line.find("AT+BT:");
-        if (bt_pos != std::string::npos && line.size() >= bt_pos + 18) {
-            // CloudZao protocol: AT+BT:<12 hex addr><device name>
-            // Check AT+BT: BEFORE status substrings so device names containing "CONNECTED" etc. never corrupt state!
-            std::string addr = line.substr(bt_pos + 6, 12);
-            bool valid_hex = true;
-            for (char& ch : addr) {
-                if (!std::isxdigit(static_cast<unsigned char>(ch))) { valid_hex = false; break; }
-                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-            }
-            if (valid_hex) {
-                std::string name = line.substr(bt_pos + 18);
-                while (!name.empty() && (name.front() == ' ' || name.front() == ',' || name.front() == ':')) {
-                    name.erase(name.begin());
-                }
-                if (name.empty()) name = addr;
+        const BtUartEvent ev = avocado::parse_bt_uart_line(line);
+        switch (ev.kind) {
+            case BtUartEventKind::DeviceFound: {
                 std::lock_guard<std::mutex> lk(bt_rx_mu_);
                 bool found = false;
                 for (auto& d : bt_scan_results_) {
-                    if (d.addr == addr) {
-                        if (d.name == d.addr || name != addr) d.name = name;
+                    if (d.addr == ev.addr) {
+                        if (d.name == d.addr || ev.name != ev.addr) d.name = ev.name;
                         found = true;
                         break;
                     }
                 }
                 if (!found && bt_scan_results_.size() < 48) {
                     BtDevice d;
-                    d.addr = addr;
-                    d.name = name;
+                    d.addr = ev.addr;
+                    d.name = ev.name;
                     d.rssi = -60;
                     d.is_audio = true;
                     bt_scan_results_.push_back(std::move(d));
                 }
-                ESP_LOGI(kTag, "BT found: %s (%s)", name.c_str(), addr.c_str());
+                ESP_LOGI(kTag, "BT found: %s (%s)", ev.name.c_str(), ev.addr.c_str());
+                break;
             }
-        } else if (line.find("SET MODE ERR") != std::string::npos || line == "ERROR" || line == "FAIL") {
-            bt_mode_err_.store(true, std::memory_order_release);
-            ESP_LOGW(kTag, "BT chip mode error: %s", line.c_str());
-        } else if (line.find("SET MODE 2") != std::string::npos) {
-            bt_tx_mode_ready_.store(true, std::memory_order_release);
-            ESP_LOGI(kTag, "BT TX mode 2 confirmed ready");
-        } else if (line.find("SET MODE 1") != std::string::npos ||
-                   line.find("SET MODE 3") != std::string::npos) {
-            bt_tx_mode_ready_.store(false, std::memory_order_release);
-        } else if (line.find("INQUIRING START") != std::string::npos) {
-            bt_inq_started_.store(true, std::memory_order_release);
-            ESP_LOGI(kTag, "BT inquiry started");
-        } else if (line.find("INQ COMPLETE") != std::string::npos ||
-                   line.find("INQ END") != std::string::npos) {
-            bt_scan_done_.store(true, std::memory_order_release);
-            ESP_LOGI(kTag, "BT inquiry complete");
-        } else if (line.find("DISCONNECT") != std::string::npos) {
-            bt_tx_connected_.store(false, std::memory_order_release);
-            ESP_LOGI(kTag, "BT audio disconnected: %s", line.c_str());
-        } else if (line.find("CONNECT TIMEOUT") != std::string::npos ||
-                   line.find("CONNECT FAIL") != std::string::npos) {
-            bt_tx_connected_.store(false, std::memory_order_release);
-            bt_connect_failed_.store(true, std::memory_order_release);
-            ESP_LOGW(kTag, "BT audio connect failed: %s", line.c_str());
-        } else if (line.find("CONNECT SUCCESS") != std::string::npos ||
-                   line.find("A2DP CONNECT") != std::string::npos ||
-                   line.find("CONNECTED") != std::string::npos) {
-            bt_tx_connected_.store(true, std::memory_order_release);
-            ESP_LOGI(kTag, "BT audio connected: %s", line.c_str());
+            case BtUartEventKind::ModeError:
+                bt_mode_err_.store(true, std::memory_order_release);
+                ESP_LOGW(kTag, "BT chip mode error: %s", line.c_str());
+                break;
+            case BtUartEventKind::Mode2Ready:
+                bt_tx_mode_ready_.store(true, std::memory_order_release);
+                ESP_LOGI(kTag, "BT TX mode 2 confirmed ready");
+                break;
+            case BtUartEventKind::ModeNonTx:
+                bt_tx_mode_ready_.store(false, std::memory_order_release);
+                break;
+            case BtUartEventKind::InqStart:
+                bt_inq_started_.store(true, std::memory_order_release);
+                ESP_LOGI(kTag, "BT inquiry started");
+                break;
+            case BtUartEventKind::InqComplete:
+                bt_scan_done_.store(true, std::memory_order_release);
+                ESP_LOGI(kTag, "BT inquiry complete");
+                break;
+            case BtUartEventKind::Disconnected:
+                bt_tx_connected_.store(false, std::memory_order_release);
+                ESP_LOGI(kTag, "BT audio disconnected: %s", line.c_str());
+                break;
+            case BtUartEventKind::ConnectFailed:
+                bt_tx_connected_.store(false, std::memory_order_release);
+                bt_connect_failed_.store(true, std::memory_order_release);
+                ESP_LOGW(kTag, "BT audio connect failed: %s", line.c_str());
+                break;
+            case BtUartEventKind::Connected:
+                bt_tx_connected_.store(true, std::memory_order_release);
+                ESP_LOGI(kTag, "BT audio connected: %s", line.c_str());
+                break;
+            case BtUartEventKind::None:
+                break;
         }
     };
 
-    for (uint8_t c : data) {
-        if (c == '\r' || c == '\n') {
-            std::string line;
-            {
-                std::lock_guard<std::mutex> lk(bt_rx_mu_);
-                line = std::move(bt_rx_line_);
-                bt_rx_line_.clear();
+    std::vector<std::string> lines;
+    {
+        std::lock_guard<std::mutex> lk(bt_rx_mu_);
+        for (uint8_t c : data) {
+            if (c == '\r' || c == '\n') {
+                if (!bt_rx_line_.empty()) {
+                    lines.push_back(std::move(bt_rx_line_));
+                    bt_rx_line_.clear();
+                }
+            } else if (c >= 32 && bt_rx_line_.size() < 160) {
+                bt_rx_line_.push_back(static_cast<char>(c));
             }
-            if (!line.empty()) handle_line(line);
-        } else if (c >= 32) {
-            std::lock_guard<std::mutex> lk(bt_rx_mu_);
-            if (bt_rx_line_.size() < 160) bt_rx_line_.push_back(static_cast<char>(c));
         }
+    }
+    for (const auto& line : lines) {
+        handle_line(line);
     }
 }
 
@@ -213,7 +209,7 @@ void EspHal::set_wifi_enabled(bool on) {
 
 bool EspHal::wifi_enabled() const {
     auto& ws = WifiStation::GetInstance();
-    return wifi_on_.load(std::memory_order_acquire) ||
+    return (wifi_on_.load(std::memory_order_acquire) && !ws.IsLpPaused()) ||
            wifi_ap_on_.load(std::memory_order_acquire) ||
            ws.IsConnected();
 }
@@ -246,7 +242,32 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
         }
         const char* ap_ssid = ssid.empty() ? "Avocado-EInk4" : ssid.c_str();
         WifiApStartResult res = WifiRadio::GetInstance().StartAccessPoint(ap_ssid);
-        const bool ap_ok = (res == WifiApStartResult::Ok);
+        bool ap_ok = (res == WifiApStartResult::Ok);
+        if (ap_ok) {
+            static constexpr char kPassChars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            uint8_t rnd[8]{};
+            esp_fill_random(rnd, sizeof(rnd));
+            std::string pass(8, 'A');
+            for (size_t i = 0; i < pass.size(); ++i) {
+                pass[i] = kPassChars[rnd[i] % (sizeof(kPassChars) - 1)];
+            }
+            wifi_config_t ap_cfg{};
+            esp_err_t werr = esp_wifi_get_config(WIFI_IF_AP, &ap_cfg);
+            if (werr == ESP_OK) {
+                std::memset(ap_cfg.ap.password, 0, sizeof(ap_cfg.ap.password));
+                std::memcpy(ap_cfg.ap.password, pass.data(), pass.size());
+                ap_cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+                werr = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+            }
+            if (werr == ESP_OK) {
+                hotspot_pass_ = std::move(pass);
+            } else {
+                ESP_LOGW(kTag, "SoftAP WPA2-PSK config failed (%s) -> aborting open AP", esp_err_to_name(werr));
+                WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
+                hotspot_pass_.clear();
+                ap_ok = false;
+            }
+        }
         wifi_ap_on_.store(ap_ok, std::memory_order_release);
         if (!ap_ok) {
             ESP_LOGW(kTag, "StartAccessPoint('%s') failed (%d)", ap_ssid, static_cast<int>(res));
@@ -255,11 +276,12 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
             }
             return false;
         }
-        ESP_LOGI(kTag, "Wi-Fi SoftAP active: SSID='%s' IP=192.168.4.1", ap_ssid);
+        ESP_LOGI(kTag, "Wi-Fi SoftAP WPA2 active: SSID='%s' IP=192.168.4.1", ap_ssid);
         return true;
     } else {
         // Avoid LCD DMA underrun clear-flash when tearing down SoftAP during EPD scan
         Display::WaitPanelIdle(1500);
+        hotspot_pass_.clear();
         if (wifi_ap_on_.exchange(false)) {
             WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
         }
@@ -272,6 +294,12 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
 
 bool EspHal::wifi_hotspot_active() const {
     return wifi_ap_on_.load(std::memory_order_acquire);
+}
+
+std::string EspHal::hotspot_password() const {
+    if (!wifi_ap_on_.load(std::memory_order_acquire)) return "";
+    std::lock_guard<std::mutex> lk(wifi_mu_);
+    return hotspot_pass_;
 }
 
 std::string EspHal::wifi_ssid() const {
@@ -316,6 +344,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
     }
 
     auto& ws = WifiStation::GetInstance();
+    ws.StopBackgroundScanTimer();
     (void)esp_wifi_scan_stop();
     if (!ws.IsConnected() && ws.IsLinkInProgress()) {
         (void)esp_wifi_disconnect();
@@ -325,8 +354,8 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
     wifi_scan_config_t cfg{};
     cfg.show_hidden = false;
     cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    cfg.scan_time.active.min = 100;
-    cfg.scan_time.active.max = 250;
+    cfg.scan_time.active.min = 120;
+    cfg.scan_time.active.max = 300;
 
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -347,7 +376,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
         ESP_LOGW(kTag, "scan_wifi completed with 0 APs");
         return out;
     }
-    count = std::min<uint16_t>(count, 24);
+    count = std::min<uint16_t>(count, 64);
     std::vector<wifi_ap_record_t> recs(count);
     const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&count, recs.data());
     (void)esp_wifi_clear_ap_list();
@@ -356,24 +385,40 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
         return out;
     }
 
+    // Sort strongest-first BEFORE deduplicating/truncating so weak distant APs never crowd out the user's router.
+    std::sort(recs.begin(), recs.begin() + count, [](const wifi_ap_record_t& a, const wifi_ap_record_t& b) {
+        return a.rssi > b.rssi;
+    });
+
+    const int64_t now_us = esp_timer_get_time();
+    std::vector<WifiApCacheEntry> cache;
+    cache.reserve(std::min<size_t>(count, 32));
     for (uint16_t i = 0; i < count; ++i) {
         std::string ssid(reinterpret_cast<const char*>(recs[i].ssid));
         if (ssid.empty()) continue;
         bool dup = false;
-        for (auto& existing : out) {
-            if (existing.ssid == ssid) {
-                if (recs[i].rssi > existing.rssi) existing.rssi = recs[i].rssi;
+        for (size_t k = 0; k < out.size(); ++k) {
+            if (out[k].ssid == ssid) {
+                cache[k].multi_bssid = true;
+                if (recs[i].rssi > out[k].rssi) {
+                    out[k].rssi = recs[i].rssi;
+                    cache[k].rssi = recs[i].rssi;
+                    cache[k].channel = recs[i].primary;
+                    cache[k].authmode = static_cast<uint8_t>(recs[i].authmode);
+                }
                 dup = true;
                 break;
             }
         }
-        if (!dup) {
+        if (!dup && out.size() < 24) {
             out.push_back({ssid, recs[i].rssi, recs[i].authmode != WIFI_AUTH_OPEN});
+            cache.push_back({ssid, recs[i].rssi, recs[i].primary, static_cast<uint8_t>(recs[i].authmode), false, now_us});
         }
     }
-    std::sort(out.begin(), out.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
-        return a.rssi > b.rssi;
-    });
+    {
+        std::lock_guard<std::mutex> wlk(wifi_mu_);
+        wifi_scan_cache_ = std::move(cache);
+    }
     ESP_LOGI(kTag, "scan_wifi found %u unique APs", static_cast<unsigned>(out.size()));
     return out;
 }
@@ -381,6 +426,8 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
 bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) {
     if (ssid.empty() || ssid.size() > 32 || password.size() > 64) return false;
     auto& ws = WifiStation::GetInstance();
+    WifiApCacheEntry hint{};
+    bool has_hint = false;
     {
         std::lock_guard<std::mutex> wlk(wifi_mu_);
         wifi_abort_.store(false, std::memory_order_release);
@@ -403,31 +450,53 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
             wifi_on_ = true;
             return true;
         }
+        const int64_t now_us = esp_timer_get_time();
+        for (const auto& c : wifi_scan_cache_) {
+            if (c.ssid == ssid && (now_us - c.seen_us) <= 120000000LL) {
+                hint = c;
+                has_hint = true;
+                break;
+            }
+        }
         if (!wifi_power_held_.exchange(true)) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
         }
-        const esp_err_t err = ws.ConnectDirect(ssid, password);
-        if (err != ESP_OK) {
-            ESP_LOGE(kTag, "connect_wifi('%s') ConnectDirect failed: %s", ssid.c_str(), esp_err_to_name(err));
-            ws.SetUserEnabled(false);
-            wifi_on_ = false;
-            if (wifi_power_held_.exchange(false)) {
-                PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+    }
+
+    auto try_phase = [&](uint8_t channel, uint8_t authmode, bool compat_fallback, int max_slices) -> bool {
+        {
+            std::lock_guard<std::mutex> wlk(wifi_mu_);
+            const esp_err_t err = ws.ConnectDirect(ssid, password, channel, authmode, compat_fallback);
+            if (err != ESP_OK) {
+                ESP_LOGE(kTag, "connect_wifi('%s') ConnectDirect(ch=%u compat=%d) failed: %s",
+                         ssid.c_str(), static_cast<unsigned>(channel), compat_fallback ? 1 : 0, esp_err_to_name(err));
+                return false;
             }
-            return false;
+            wifi_on_ = true;
         }
-        wifi_on_ = true;
+        for (int slice = 0; slice < max_slices && !wifi_abort_.load(std::memory_order_acquire); ++slice) {
+            if (ws.WaitForConnected(200)) {
+                return true;
+            }
+            if (ws.IsConnectExhausted()) {
+                break;
+            }
+        }
+        return false;
+    };
+
+    // Phase 1: Targeted fast-scan connect on the scanned AP channel & authmode when available
+    const uint8_t target_ch = (has_hint && !hint.multi_bssid) ? hint.channel : 0;
+    const uint8_t target_auth = has_hint ? hint.authmode : 0;
+    bool connected = try_phase(target_ch, target_auth, /*compat_fallback=*/false, 45);
+
+    // Phase 2: All-channel compatibility fallback (relaxes PMF/SAE-H2E for home routers with mixed-mode quirks)
+    if (!connected && !wifi_abort_.load(std::memory_order_acquire)) {
+        ESP_LOGW(kTag, "connect_wifi('%s') phase1 failed (reason=%u) -> trying compatibility fallback",
+                 ssid.c_str(), static_cast<unsigned>(ws.LastDisconnectReason()));
+        connected = try_phase(/*channel=*/0, /*authmode=*/0, /*compat_fallback=*/true, 55);
     }
-    bool connected = false;
-    for (int slice = 0; slice < 90 && !wifi_abort_.load(std::memory_order_acquire); ++slice) {
-        if (ws.WaitForConnected(200)) {
-            connected = true;
-            break;
-        }
-        if (ws.IsConnectExhausted()) {
-            break;
-        }
-    }
+
     if (wifi_abort_.load(std::memory_order_acquire)) connected = false;
     std::lock_guard<std::mutex> wlk(wifi_mu_);
     if (connected) {
@@ -535,9 +604,8 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
         if (bt_audio_inited_) {
             BluetoothAudio_SetPa(false);
             if (!rec_active_) {
-                if (auto* codec = BluetoothAudio_GetCodec()) {
-                    codec->ReleaseHardware();
-                }
+                stop_audio_task_only();
+                release_codec_if_idle();
             }
             if (prev == BtAudioMode::HeadphonesTx) {
                 send_bt_uart_at("AT+DISCON\r\n");
@@ -624,9 +692,11 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
         }
         if (bt_tx_mode_ready_.load(std::memory_order_acquire)) {
             vTaskDelay(pdMS_TO_TICKS(250));
+            ESP_LOGI(kTag, "BT audio -> HeadphonesTx (AT+MODE=2 ready=1)");
+        } else {
+            ESP_LOGW(kTag, "BT Mode 2 unavailable -> rolling back to Idle so speaker PA is restored");
+            set_bt_audio_mode(BtAudioMode::Off);
         }
-        ESP_LOGI(kTag, "BT audio -> HeadphonesTx (AT+MODE=2 ready=%d)",
-                 bt_tx_mode_ready_.load(std::memory_order_relaxed) ? 1 : 0);
     }
 }
 
@@ -642,6 +712,10 @@ std::string EspHal::bt_audio_connected_addr() const {
     if (!bt_tx_connected_.load(std::memory_order_acquire)) return "";
     std::lock_guard<std::mutex> lk(bt_rx_mu_);
     return bt_audio_addr_;
+}
+bool EspHal::bt_audio_is_connected() const {
+    return bt_mode_.load(std::memory_order_acquire) == BtAudioMode::HeadphonesTx &&
+           bt_tx_connected_.load(std::memory_order_acquire);
 }
 
 std::vector<BtDevice> EspHal::peek_bt_audio_scan() const {
@@ -706,8 +780,8 @@ bool EspHal::connect_bt_audio(const std::string& addr) {
         set_bt_audio_mode(BtAudioMode::HeadphonesTx);
     }
     if (!bt_tx_mode_ready_.load(std::memory_order_acquire)) {
-        ESP_LOGW(kTag, "scan_bt_audio: BT TX mode 2 not ready, aborting scan");
-        return {};
+        ESP_LOGW(kTag, "connect_bt_audio: BT TX mode 2 not ready");
+        return false;
     }
     std::string friendly = hex12;
     {
@@ -758,13 +832,21 @@ void EspHal::disconnect_bt_audio() {
 }
 
 bool EspHal::forget_bt_audio(const std::string& addr) {
-    (void)addr;
+    if (bt_tx_connected_.load(std::memory_order_acquire)) {
+        send_bt_uart_at("AT+DISCON\r\n");
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
     send_bt_uart_at("AT+DELALL\r\n");
     bt_tx_connected_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(bt_rx_mu_);
-        bt_audio_addr_.clear();
-        bt_audio_name_.clear();
+        if (addr.empty() || bt_audio_addr_.empty() || bt_audio_addr_ == addr) {
+            bt_audio_addr_.clear();
+            bt_audio_name_.clear();
+        }
+    }
+    if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::HeadphonesTx) {
+        set_bt_audio_mode(BtAudioMode::Off);
     }
     return true;
 }
@@ -798,12 +880,12 @@ std::string EspHal::ble_pager_name() const {
 
 std::vector<BtDevice> EspHal::scan_ble_devices() {
     AvocadoTriggerBleScan();
-    // Wait up to 3.5s for NimBLE scan results to populate
+    // Wait up to 3.5s for NimBLE scan results to populate (check both manual scanning and auto searching).
     for (int i = 0; i < 35; ++i) {
         vTaskDelay(pdMS_TO_TICKS(100));
         auto s = BlePageTurnerGetSnapshot();
-        if (!s.searching && i >= 6) break;
-        if (s.count > 0 && i >= 15) break;
+        if (!s.scanning && !s.searching && i >= 8) break;
+        if (s.count > 0 && !s.scanning && i >= 15) break;
     }
     auto snap = BlePageTurnerGetSnapshot();
     std::vector<BtDevice> out;
@@ -823,7 +905,20 @@ std::vector<BtDevice> EspHal::scan_ble_devices() {
 
 bool EspHal::connect_ble_device(const std::string& addr) {
     if (addr.empty()) return false;
-    return BlePageTurnerConnect(addr.c_str()) || BlePageTurnerConnectSaved(addr.c_str());
+    if (!(BlePageTurnerConnect(addr.c_str()) || BlePageTurnerConnectSaved(addr.c_str()))) {
+        return false;
+    }
+    for (int i = 0; i < 60; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        auto s = BlePageTurnerGetSnapshot();
+        if (s.state == BlePageTurnerState::kConnected) {
+            return true;
+        }
+        if (s.state == BlePageTurnerState::kError) {
+            return false;
+        }
+    }
+    return BlePageTurnerGetSnapshot().state == BlePageTurnerState::kConnected;
 }
 
 bool EspHal::forget_ble_device(const std::string& addr) {

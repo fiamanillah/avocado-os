@@ -2,5 +2,5 @@
 
 #include "lvgl.h"
 
-extern const lv_image_dsc_t avocado_logo_dsc;
-extern const lv_image_dsc_t avocado_mini_dsc;
+const lv_image_dsc_t* avocado_logo_dsc_ptr();
+const lv_image_dsc_t* avocado_mini_dsc_ptr();

@@ -979,18 +979,20 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Test Paginated Apps Menu (Page 1 & Page 2 + hardware keys) + Reading Stats + Diagnostics + Power Saver
+        // Test Grouped 3-Column App Drawer Overlay (open + hardware keys + dismiss) + Reading Stats + Diagnostics + Power Saver
         app.open_apps_menu(0);
-        if (app.current_screen() != ScreenId::AppsMenu) return 37;
+        if (!app.apps_drawer_open()) return 37;
         lv_refr_now(disp);
         apply_eink_postprocess(hal, 3390);
         save_bmp("build-sim/apps_menu_preview.bmp", g_disp.eink_argb);
 
-        app.on_key(HardwareKey::BezelNext, KeyPressType::Short);  // Page 2 of Apps Menu
+        app.on_key(HardwareKey::BezelNext, KeyPressType::Short);
         lv_refr_now(disp);
         apply_eink_postprocess(hal, 3391);
         save_bmp("build-sim/apps_menu_p2_preview.bmp", g_disp.eink_argb);
-        app.on_key(HardwareKey::BezelPrev, KeyPressType::Short);  // Back to Page 1
+        app.on_key(HardwareKey::BezelPrev, KeyPressType::Short);
+        app.close_apps_menu(false);
+        if (app.apps_drawer_open()) return 38;
 
         // Reading Stats & Goals App (seed sample 12-week history if fresh so heatmap + chart preview is rich)
         if (app.stats_store().day_count() == 0) {
@@ -1103,6 +1105,10 @@ int main(int argc, char** argv) {
         hal.set_wifi_enabled(true);
         hal.set_ble_pager_enabled(true);
         app.set_power_mode(CpuPowerMode::PowerSaving);
+        for (int w = 0; w < 250 && hal.wifi_enabled(); ++w) {
+            app.tick(5);
+            SDL_Delay(2);
+        }
         if (hal.wifi_enabled() || hal.ble_pager_enabled()) return 58;
         app.open_settings_category(3);  // Wi-Fi screen in Light Mode (disabled state)
         lv_refr_now(disp);
@@ -1240,17 +1246,18 @@ int main(int argc, char** argv) {
         }
 
         app.on_key(HardwareKey::BezelHome, KeyPressType::Long);  // Back to Home
-        // Navigation back-stack regression test: Home -> Apps -> Settings -> Display -> Back x3 -> Home
+        // Navigation back-stack regression test: Home -> App Drawer -> Settings -> Display -> Back x2 -> Home
         app.open_apps_menu();
-        if (app.current_screen() != ScreenId::AppsMenu) return 47;
+        if (!app.apps_drawer_open() || app.current_screen() != ScreenId::Home) return 47;
+        app.go_back();
+        if (app.apps_drawer_open() || app.current_screen() != ScreenId::Home) return 51;
+        app.open_apps_menu();
         app.open_settings();
-        if (app.current_screen() != ScreenId::Settings) return 48;
+        if (app.apps_drawer_open() || app.current_screen() != ScreenId::Settings) return 48;
         app.open_display_tab(0);
         if (app.current_screen() != ScreenId::SettingsDetail) return 49;
         app.go_back();
         if (app.current_screen() != ScreenId::Settings) return 50;
-        app.go_back();
-        if (app.current_screen() != ScreenId::AppsMenu) return 51;
         app.go_back();
         if (app.current_screen() != ScreenId::Home) return 52;
 

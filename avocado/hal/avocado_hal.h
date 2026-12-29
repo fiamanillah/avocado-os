@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.47";
+    std::string running_version = "0.8.49";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -192,6 +192,7 @@ struct Hal {
         return on;
     }
     virtual bool wifi_hotspot_active() const { return false; }
+    virtual std::string hotspot_password() const { return ""; }
     virtual std::string wifi_ssid() const = 0;
     virtual std::string local_ip() const = 0;
     virtual std::vector<WifiNetwork> scan_wifi() { return {}; }
@@ -214,6 +215,9 @@ struct Hal {
     virtual BtAudioMode bt_audio_mode() const = 0;
     virtual std::string bt_audio_device() const = 0;
     virtual std::string bt_audio_connected_addr() const { return ""; }
+    virtual bool bt_audio_is_connected() const {
+        return !bt_audio_connected_addr().empty() || !bt_audio_device().empty();
+    }
     virtual std::vector<BtDevice> scan_bt_audio() { return {}; }
     virtual std::vector<BtDevice> peek_bt_audio_scan() const { return {}; }
     virtual bool connect_bt_audio(const std::string& addr) { (void)addr; return false; }
@@ -238,6 +242,7 @@ struct Hal {
     virtual RtcDateTime get_time() const = 0;
     virtual bool set_time(const RtcDateTime& dt) = 0;
     virtual bool time_is_trusted() const { return true; }
+    virtual uint32_t monotonic_ms() const { return 0; }
     virtual void set_timezone_offset(int8_t offset_hours) { (void)offset_hours; }
     virtual void set_ntp_auto_sync(bool on) { (void)on; }
     virtual bool sync_time_ntp() { return false; }
@@ -327,6 +332,7 @@ struct Hal {
         return false;
     }
     virtual void close_plugin() {}
+    virtual bool consume_plugin_exit_request() { return false; }
 
     // Diagnostics / HUD log
     virtual void log(const char* tag, const std::string& msg) = 0;

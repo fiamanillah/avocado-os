@@ -18,7 +18,10 @@ uint64_t __umoddi3(uint64_t, uint64_t);
 uint64_t __fixunsdfdi(double);
 }
 
+#include "avocado/core/avocado_util.h"
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -26,13 +29,50 @@ namespace avocado {
 
 namespace {
 
+std::string read_plugin_manifest_sha256(const std::string& elf_path) {
+    const size_t slash = elf_path.rfind('/');
+    if (slash == std::string::npos) return "";
+    const std::string mf_path = elf_path.substr(0, slash + 1) + "manifest.json";
+    FILE* mf = std::fopen(mf_path.c_str(), "rb");
+    if (!mf) return "";
+    char m_buf[4096]{};
+    const size_t n = std::fread(m_buf, 1, sizeof(m_buf) - 1, mf);
+    std::fclose(mf);
+    if (n == 0) return "";
+    std::string sha;
+    if (!json_extract_str(std::string(m_buf, n), "sha256", sha) || !is_valid_sha256_hex(sha)) {
+        return "";
+    }
+    return sha;
+}
+
 struct PluginSession {
-    bool loaded = false;
+    std::atomic<bool> loaded{false};
+    bool elf_initialized = false;
+    lv_obj_t* container = nullptr;
     esp_elf_t elf{};
     avocado_plugin_api_t api{};
 };
 
 PluginSession s_plugin;
+std::mutex s_plugin_mu;
+
+void close_plugin_locked() {
+    s_plugin.loaded.store(false, std::memory_order_release);
+    if (s_plugin.container) {
+        lv_obj_t* c = s_plugin.container;
+        s_plugin.container = nullptr;
+        lv_obj_clean(c);
+    }
+    if (s_plugin.elf_initialized) {
+        esp_elf_deinit(&s_plugin.elf);
+        s_plugin.elf_initialized = false;
+    }
+}
+
+static void p_exit_app(void* host) {
+    if (host) static_cast<EspHal*>(host)->request_plugin_exit();
+}
 
 static const lv_font_t* plugin_font(int size) {
     const lv_font_t* def =
@@ -101,6 +141,7 @@ static void* p_button(void* parent, int x, int y, int w, int h, const char* text
     if (on_click) {
         lv_obj_set_user_data(b, ctx);
         lv_obj_add_event_cb(b, [](lv_event_t* e) {
+            if (!s_plugin.loaded.load(std::memory_order_acquire)) return;
             auto fn = reinterpret_cast<void (*)(void*)>(lv_event_get_user_data(e));
             void* uctx = lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)));
             if (fn) fn(uctx);
@@ -158,15 +199,23 @@ std::once_flag s_plugin_syms_once;
 }  // namespace
 
 void EspHal::close_plugin() {
-    if (s_plugin.loaded) {
-        esp_elf_deinit(&s_plugin.elf);
-        s_plugin.loaded = false;
-    }
+    std::lock_guard<std::mutex> lk(s_plugin_mu);
+    close_plugin_locked();
+}
+
+bool EspHal::consume_plugin_exit_request() {
+    return plugin_exit_requested_.exchange(false, std::memory_order_acq_rel);
 }
 
 bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                            std::string* err_out) {
-    close_plugin();
+    std::lock_guard<std::mutex> lk(s_plugin_mu);
+    close_plugin_locked();
+    plugin_exit_requested_.store(false, std::memory_order_relaxed);
+    if (!lv_root) {
+        if (err_out) *err_out = "Missing UI container";
+        return false;
+    }
     FILE* fp = std::fopen(elf_path.c_str(), "rb");
     if (!fp) {
         if (err_out) *err_out = "Cannot open plugin ELF";
@@ -175,7 +224,7 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     std::fseek(fp, 0, SEEK_END);
     long sz = std::ftell(fp);
     std::fseek(fp, 0, SEEK_SET);
-    if (sz <= 64 || sz > 512 * 1024) {
+    if (sz < 52 || sz > 512 * 1024) {
         std::fclose(fp);
         if (err_out) *err_out = "Invalid ELF size";
         return false;
@@ -187,18 +236,49 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         if (err_out) *err_out = "Failed reading ELF";
         return false;
     }
+    if (buf[0] != 0x7Fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F' ||
+        buf[4] != 1u || buf[5] != 1u ||
+        (static_cast<uint16_t>(buf[18]) | (static_cast<uint16_t>(buf[19]) << 8)) != 243u) {
+        if (err_out) *err_out = "Invalid RISC-V ELF32 binary";
+        return false;
+    }
+
+    const std::string expected_sha = read_plugin_manifest_sha256(elf_path);
+    if (expected_sha.empty()) {
+        if (err_out) *err_out = "Missing or invalid plugin SHA-256 in manifest.json";
+        return false;
+    }
+    const std::string actual_sha = sha256_bytes(buf.data(), buf.size());
+    if (!ct_equal_hex(actual_sha, expected_sha)) {
+        if (err_out) *err_out = "Plugin SHA-256 mismatch — execution blocked";
+        return false;
+    }
 
     std::call_once(s_plugin_syms_once, []() { esp_elf_register_symbol(kPluginSyms); });
     if (esp_elf_init(&s_plugin.elf) != 0) {
         if (err_out) *err_out = "esp_elf_init failed";
         return false;
     }
+    s_plugin.elf_initialized = true;
     if (esp_elf_relocate(&s_plugin.elf, buf.data(), buf.size()) != 0) {
-        esp_elf_deinit(&s_plugin.elf);
+        close_plugin_locked();
         if (err_out) *err_out = "esp_elf_relocate failed";
         return false;
     }
-    s_plugin.loaded = true;
+    // Release raw ELF file buffer immediately now that sections live in esp_elf heap
+    buf.clear();
+    buf.shrink_to_fit();
+
+    auto* cont = static_cast<lv_obj_t*>(lv_root);
+    s_plugin.container = cont;
+    lv_obj_add_event_cb(cont, [](lv_event_t* e) {
+        if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+            s_plugin.loaded.store(false, std::memory_order_release);
+            s_plugin.container = nullptr;
+        }
+    }, LV_EVENT_DELETE, nullptr);
+
+    s_plugin.loaded.store(true, std::memory_order_release);
     s_plugin.api = {};
     s_plugin.api.abi_version = AVOCADO_PLUGIN_ABI_VERSION;
     s_plugin.api.width = w;
@@ -211,12 +291,12 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     s_plugin.api.set_align = p_set_align;
     s_plugin.api.set_font_size = p_set_font_size;
     s_plugin.api.set_border = p_set_border;
-    s_plugin.api.exit_app = nullptr;
+    s_plugin.api.exit_app = p_exit_app;
 
     char* argv[1] = {reinterpret_cast<char*>(&s_plugin.api)};
     const int rc = esp_elf_request(&s_plugin.elf, 0, 1, argv);
     if (rc != 0) {
-        close_plugin();
+        close_plugin_locked();
         if (err_out) *err_out = "Plugin entry returned error";
         return false;
     }

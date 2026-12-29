@@ -88,7 +88,7 @@ bool ZipReader::open(const std::string& path) {
         return false;
     }
 
-    entries_.reserve(entry_count);
+    entries_.reserve(std::min<size_t>(entry_count, cd.size() / 46u));
     size_t pos = 0;
     while (pos + 46 <= cd.size()) {
         if (rd32(&cd[pos]) != 0x02014b50u) break;
@@ -157,20 +157,27 @@ std::vector<std::string> ZipReader::list_entries() const {
     return out;
 }
 
-bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) const {
-    out.clear();
+bool ZipReader::prepare_entry_read(const std::string& name, ZipEntry& out_entry) const {
     if (!fp_) return false;
     auto it = entries_.find(name);
     if (it == entries_.end()) return false;
 
     const ZipEntry& e = it->second;
-    // Sanity guard against corrupt/absurd entries
+    // Sanity guard against corrupt entries & ZIP bombs (deflate max ~1032:1)
 #ifdef AVOCADO_TARGET_ESP32S31
     constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
 #else
     constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
 #endif
     if (e.uncomp_size > kMaxEntryBytes || e.comp_size > kMaxEntryBytes) return false;
+    if (e.method == 0) {
+        if (e.uncomp_size != e.comp_size) return false;
+    } else if (e.method == 8) {
+        const uint64_t max_uncomp = static_cast<uint64_t>(std::max<uint32_t>(1u, e.comp_size)) * 1032ULL + 64ULL;
+        if (static_cast<uint64_t>(e.uncomp_size) > max_uncomp) return false;
+    } else {
+        return false;
+    }
 
     const uint64_t lhdr_off = static_cast<uint64_t>(e.local_hdr_offset);
     if (lhdr_off > static_cast<uint64_t>(LONG_MAX) || lhdr_off + 30u > file_size_) {
@@ -184,22 +191,30 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
         return false;
     }
 
-    uint16_t name_len = rd16(lhdr + 26);
-    uint16_t extra_len = rd16(lhdr + 28);
-    if (lhdr_off + 30u + static_cast<uint64_t>(name_len) + static_cast<uint64_t>(extra_len) > file_size_) {
+    const uint16_t name_len = rd16(lhdr + 26);
+    const uint16_t extra_len = rd16(lhdr + 28);
+    const uint64_t data_off = lhdr_off + 30u + static_cast<uint64_t>(name_len) + static_cast<uint64_t>(extra_len);
+    if (data_off > file_size_ || data_off + static_cast<uint64_t>(e.comp_size) > file_size_) {
         return false;
     }
     if (std::fseek(fp_, name_len + extra_len, SEEK_CUR) != 0) return false;
+    out_entry = e;
+    return true;
+}
 
-    if (e.method == 0) {
-        out.resize(e.uncomp_size);
-        if (e.uncomp_size == 0) return true;
-        return std::fread(out.data(), 1, out.size(), fp_) == out.size();
-    }
-
-    if (e.method != 8) return false;  // Only STORE (0) and DEFLATE (8)
+bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) const {
+    out.clear();
+    ZipEntry e{};
+    if (!prepare_entry_read(name, e)) return false;
     if (e.uncomp_size == 0) return true;
     out.resize(e.uncomp_size);
+    if (e.method == 0) {
+        if (std::fread(out.data(), 1, out.size(), fp_) != out.size()) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
     return read_entry_raw(name, nullptr, &out);
 }
 
@@ -325,31 +340,8 @@ bool ZipReader::read_entry_prefix(const std::string& name, std::vector<uint8_t>&
 
 bool ZipReader::read_entry(const std::string& name, std::string& out) const {
     out.clear();
-    if (!fp_) return false;
-    auto it = entries_.find(name);
-    if (it == entries_.end()) return false;
-    const ZipEntry& e = it->second;
-#ifdef AVOCADO_TARGET_ESP32S31
-    constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
-#else
-    constexpr uint32_t kMaxEntryBytes = 32u * 1024u * 1024u;
-#endif
-    if (e.uncomp_size > kMaxEntryBytes || e.comp_size > kMaxEntryBytes) return false;
-
-    const uint64_t lhdr_off = static_cast<uint64_t>(e.local_hdr_offset);
-    if (lhdr_off > static_cast<uint64_t>(LONG_MAX) || lhdr_off + 30u > file_size_) return false;
-    uint8_t lhdr[30];
-    if (std::fseek(fp_, static_cast<long>(lhdr_off), SEEK_SET) != 0 ||
-        std::fread(lhdr, 1, sizeof(lhdr), fp_) != sizeof(lhdr) ||
-        rd32(lhdr) != 0x04034b50u) {
-        return false;
-    }
-    const uint16_t name_len = rd16(lhdr + 26);
-    const uint16_t extra_len = rd16(lhdr + 28);
-    if (lhdr_off + 30u + static_cast<uint64_t>(name_len) + static_cast<uint64_t>(extra_len) > file_size_) {
-        return false;
-    }
-    if (std::fseek(fp_, name_len + extra_len, SEEK_CUR) != 0) return false;
+    ZipEntry e{};
+    if (!prepare_entry_read(name, e)) return false;
     if (e.uncomp_size == 0) return true;
     out.resize(e.uncomp_size);
     if (e.method == 0) {
@@ -358,10 +350,6 @@ bool ZipReader::read_entry(const std::string& name, std::string& out) const {
             return false;
         }
         return true;
-    }
-    if (e.method != 8) {
-        out.clear();
-        return false;
     }
     return read_entry_raw(name, &out, nullptr);
 }

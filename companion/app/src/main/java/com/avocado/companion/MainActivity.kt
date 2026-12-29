@@ -112,6 +112,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     val wallpapers by vm.wallpapers.collectAsState()
     val busyMsg by vm.busyMessage.collectAsState()
     val syncStageLabel by vm.syncStageLabel.collectAsState()
+    val syncEtaSeconds by vm.syncEtaSeconds.collectAsState()
     val toastMsg by vm.toastMessage.collectAsState()
     val autoDetectNote by vm.autoDetectNote.collectAsState()
     val isAutoDetecting by vm.isAutoDetecting.collectAsState()
@@ -206,6 +207,9 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 )
             }
             if (syncStageLabel != null) {
+                val etaText = syncEtaSeconds?.takeIf { it > 0 }?.let { sec ->
+                    if (sec >= 60) "~${sec / 60}m ${sec % 60}s left" else "~${sec}s left"
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -221,6 +225,14 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (etaText != null) {
+                        Text(
+                            text = etaText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Folio.Leaf,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
                     TextButton(onClick = { vm.cancelBackgroundSync() }) {
                         Text(
                             text = "Stop Sync",

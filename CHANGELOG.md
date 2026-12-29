@@ -17,6 +17,30 @@
 
 ---
 
+## [v0.8.49] — 2026-12-29
+- **Agent / Author**: Antigravity AI
+- **Title**: Shrink firmware Flash & resources footprint, remove App Drawer subtitles, and add unified App Drawer pagination
+- **Summary**:
+  - Removed dead CloudZao UI widgets, shutdown `a2i1.z` / `ap_fileman` web / calibration PNG / `factory_test_audio.ogg` / `epd_font24` / `font_misans_regular_160_2` embeds, cellular `esp-ml307` AT-modem sources, and oversized `resources` assets (saving ~280 KB in `resources.bin` + Flash).
+  - Pruned unused HarfBuzz CJK/SE-Asian/Hebrew shapers (`hangul`, `hebrew`, `khmer`, `myanmar`, `thai`, `use`) while preserving English, Bangla (`indic`), and Arabic (`arabic` + BiDi) shaping; disabled FreeType TrueType bytecode VM (`TT_CONFIG_OPTION_BYTECODE_INTERPRETER`) and unused LVGL modules (`MONTSERRAT_14`, `SPAN`, `MSGBOX`).
+  - Eliminated duplicate `MetalioEInk4PlusBoard` C1/C2 constructor cloning, PackBits-RLE compressed `avocado_logo_img.cc` (`21 KB -> 6.9 KB`), extracted shared Companion API reply/KV helpers, and added `ota_0` free/used reporting to `build_firmware.sh`.
+  - Redesigned the App Drawer into a clean zero-subtitle icon + name 3x4 grid with automatic multi-page pagination (`Page X / Y`, `< Prev` / `Next >`, and bezel keys) spanning all built-in apps and installed SD plugins.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `avocado/ui/`, `firmware/sdkconfig.avocado`, `firmware/overlay/`, `firmware/tools/`, `tests/ui/test_app_refresh.cc`
+- **Verification**: `test_apply_overlay`, `make test`, `make test-asan`, simulator headless checks (English/Bangla/Arabic), ESP32-S31 build, device flash, and GitHub Release `v0.8.49`.
+
+---
+
+## [v0.8.48] — 2026-12-29
+- **Agent / Author**: Antigravity AI
+- **Title**: Fix plugin installation, harden ELF lifecycle & security, and upgrade App Drawer UX
+- **Summary**:
+  - Stamped SHA-256 checksums into `plugins/calculator/manifest.json` and `plugins/plugins.json`, wired `plugins/calculator` build + manifest stamping into `firmware/tools/build_firmware.sh`, and added bounds/NaN guards to `plugins/calculator/decimal.h`.
+  - Fixed ESP32-S31 GitHub Release plugin download truncation (`cfg.buffer_size_tx = 2048` in `EspHal::http_download_file`) and Companion API `/api/plugins/install` SHA-256 forwarding (`web_drop_server.cc`, `companion_api.cc`).
+  - Eliminated LVGL UAF in `EspHal::close_plugin()` / `launch_plugin()` by mutex-guarding `s_plugin`, clearing plugin container widgets before `esp_elf_deinit()`, releasing raw ELF buffer right after relocation, validating RISC-V ELF32 headers, and wiring `exit_app`.
+  - Moved GitHub plugin catalog fetch & install off the LVGL UI thread onto `AsyncPluginJob`, enforcing HTTPS catalog URLs, catalog SHA-256 pin verification, atomic `.tmp` writes, temp file cleanup, Wi-Fi state restoration, wrapped error status, `"Update"`/`"Remove"` buttons, and bezel key paging.
+  - Redesigned the App Drawer Close (`×`) button (`56×56`, `ext_click_area(16)`, `OVERFLOW_VISIBLE` on 66 px header) and enlarged `"11 tools"`, section headers, and tile subtitles from 16 px (`f_xs`) to 20 px (`f_sm`).
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `plugins/`, `avocado/hal/avocado_hal.h`, `avocado/engine/plugins/plugin_manager.cc`, `avocado/engine/transfer/web_drop_server.cc`, `avocado/ui/`, `firmware/overlay/main/`, `firmware/tools/build_firmware.sh`, `tests/ui/test_app_refresh.cc`
+
 ## [v0.8.47] — 2026-12-29
 - **Agent / Author**: Antigravity AI
 - **Title**: Fix ESP32-S31 Wi-Fi connection failures, WPA3/PMF config, and saved credential retries
