@@ -166,7 +166,7 @@ void AvocadoApp::render_wifi_settings() {
             pc.max_length = 63;
             pc.on_submit = [a, ssid](const std::string& pass) {
                 if (pass.size() > 63) return;
-                a->start_wifi_connect_async(ssid, pass, true);
+                a->start_wifi_connect_async(ssid, pass, true, false);
                 a->show_screen(ScreenId::SettingsDetail, 3, false);
             };
             a->open_keyboard(pc);
@@ -308,8 +308,8 @@ void AvocadoApp::render_wifi_settings() {
                     a->show_screen(ScreenId::SettingsDetail, 3, false);
                     return;
                 }
-                // Connect directly without prompting for password if network is already remembered
-                if (a->is_wifi_saved(net.ssid)) {
+                // Connect directly without prompting unless the saved credential just failed
+                if (a->is_wifi_saved(net.ssid) && a->wifi_last_failed_saved_ssid_ != net.ssid) {
                     const std::string fallback_pass = (a->cfg_.wifi_ssid == net.ssid) ? a->cfg_.wifi_pass : "";
                     a->start_wifi_connect_async(net.ssid, fallback_pass, false, /*from_saved=*/true);
                     a->show_screen(ScreenId::SettingsDetail, 3, false);

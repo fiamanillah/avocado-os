@@ -261,6 +261,7 @@ public:
     ScreenId current_screen() const { return screen_; }
     int settings_detail() const { return settings_detail_; }
     int transfer_mode_for_test() const { return transfer_mode_; }
+    const std::string& wifi_last_failed_saved_ssid_for_test() const { return wifi_last_failed_saved_ssid_; }
     void open_wifi_settings_from_transfer();
     bool is_wifi_saved(const std::string& ssid) const;
     void start_wifi_connect_async(const std::string& ssid, const std::string& pass, bool save_creds,
@@ -612,6 +613,7 @@ private:
     std::string key_err_msg_;
     std::vector<WifiNetwork> wifi_networks_;
     std::string wifi_status_;
+    std::string wifi_last_failed_saved_ssid_;
     int wifi_page_ = 0;
     int wifi_total_pages_ = 1;
 

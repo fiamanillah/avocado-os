@@ -2234,8 +2234,38 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             )
             e4p_pwr.write_text(txt.rstrip() + "\n" + helper, encoding="utf-8")
 
-    # Harden staged esp-wifi-connect/wifi_station.cc (Monoleaf overlay already uses esp_netif_destroy_default_wifi
-    # and checked ApplyWifiProfile/Start; patch remaining abort checks and SetUserEnabled missing-netif path).
+    # Harden staged esp-wifi-connect/wifi_station.{h,cc}:
+    # - Add ConnectDirect() (direct STA connect without redundant driver teardown/scans, supports hidden SSIDs)
+    # - Enable PMF capable + WPA3 SAE H2E + WPA1/2/3 threshold compatibility
+    # - Track disconnect reason / fast-fail on exhausted auth retries
+    ws_h = stage_dir / "components" / "esp-wifi-connect" / "include" / "wifi_station.h"
+    if not ws_h.exists():
+        raise RuntimeError(f"Expected file missing: {ws_h}")
+    htxt = ws_h.read_text(encoding="utf-8")
+    if "ConnectDirect(" not in htxt:
+        old_h_pub = "    void AddAuth(const std::string &&ssid, const std::string &&password);\n"
+        new_h_pub = (
+            "    void AddAuth(const std::string &&ssid, const std::string &&password);\n"
+            "    esp_err_t ConnectDirect(const std::string& ssid, const std::string& password);\n"
+            "    bool IsConnectExhausted() const { return connect_exhausted_.load(std::memory_order_acquire); }\n"
+            "    uint8_t LastDisconnectReason() const { return last_disconnect_reason_.load(std::memory_order_acquire); }\n"
+        )
+        if old_h_pub not in htxt:
+            raise RuntimeError("wifi_station.h patch anchor missing: public methods")
+        htxt = htxt.replace(old_h_pub, new_h_pub, 1)
+        old_h_priv = "    bool scanning_ = false; // 扫网中（未连上时相对关联/重连）\n"
+        new_h_priv = (
+            "    bool scanning_ = false; // 扫网中（未连上时相对关联/重连）\n"
+            "    std::atomic<bool> skip_boot_scan_{false};\n"
+            "    std::atomic<bool> direct_connect_{false};\n"
+            "    std::atomic<bool> connect_exhausted_{false};\n"
+            "    std::atomic<uint8_t> last_disconnect_reason_{0};\n"
+        )
+        if old_h_priv not in htxt:
+            raise RuntimeError("wifi_station.h patch anchor missing: private fields")
+        htxt = htxt.replace(old_h_priv, new_h_priv, 1)
+        ws_h.write_text(htxt, encoding="utf-8")
+
     ws_cc = stage_dir / "components" / "esp-wifi-connect" / "wifi_station.cc"
     if not ws_cc.exists():
         raise RuntimeError(f"Expected file missing: {ws_cc}")
@@ -2247,6 +2277,29 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         if old not in src:
             raise RuntimeError(f"wifi_station.cc patch anchor missing: {label}")
         return src.replace(old, new, 1)
+
+    txt = require_replace(
+        txt,
+        "static void ApplyApSelection(wifi_config_t& config) {\n"
+        "    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;\n"
+        "    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;\n"
+        "    config.sta.bssid_set = false;\n"
+        "    memset(config.sta.bssid, 0, sizeof(config.sta.bssid));\n"
+        "    config.sta.channel = 0;\n"
+        "}",
+        "static void ApplyApSelection(wifi_config_t& config, bool has_password = true) {\n"
+        "    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;\n"
+        "    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;\n"
+        "    config.sta.bssid_set = false;\n"
+        "    memset(config.sta.bssid, 0, sizeof(config.sta.bssid));\n"
+        "    config.sta.channel = 0;\n"
+        "    config.sta.pmf_cfg.capable = true;\n"
+        "    config.sta.pmf_cfg.required = false;\n"
+        "    config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;\n"
+        "    config.sta.threshold.authmode = has_password ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;\n"
+        "}",
+        "ApplyApSelection",
+    )
 
     txt = require_replace(
         txt,
@@ -2302,6 +2355,191 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    }",
         "WifiStation::SetUserEnabled",
     )
+    txt = require_replace(
+        txt,
+        "    ApplyApSelection(wifi_config);\n"
+        "    // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。",
+        "    ApplyApSelection(wifi_config, !ap_record.password.empty());\n"
+        "    // 回调执行期间可能已切换为 AP，驱动返回模式或停止错误时结束本次连接。",
+        "StartConnect ApplyApSelection",
+    )
+    txt = require_replace(
+        txt,
+        "    if (event_id == WIFI_EVENT_STA_START) {\n"
+        "        if (this_->max_tx_power_ != 0) {\n"
+        "            esp_wifi_set_max_tx_power(this_->max_tx_power_);\n"
+        "        }\n"
+        "        if (this_->fast_reconnect_on_start_) {\n"
+        "            this_->fast_reconnect_on_start_ = false;\n"
+        "            wifi_config_t cfg = {};\n"
+        "            if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK && cfg.sta.ssid[0] != '\\0') {\n"
+        "                ApplyApSelection(cfg);\n"
+        "                if (this_->lp_paused_ || esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) return;\n"
+        "                this_->reconnect_count_ = 0;\n"
+        "                this_->scanning_ = false;\n"
+        "                if (this_->on_connect_ && !this_->ssid_.empty()) {\n"
+        "                    this_->on_connect_(this_->ssid_);\n"
+        "                }\n"
+        "                esp_wifi_connect();\n"
+        "                return;\n"
+        "            }\n"
+        "        }\n"
+        "        this_->scanning_ = true;\n"
+        "        esp_wifi_scan_start(nullptr, false);\n"
+        "        if (this_->on_scan_begin_) {\n"
+        "            this_->on_scan_begin_();\n"
+        "        }",
+        "    if (event_id == WIFI_EVENT_STA_START) {\n"
+        "        if (this_->max_tx_power_ != 0) {\n"
+        "            esp_wifi_set_max_tx_power(this_->max_tx_power_);\n"
+        "        }\n"
+        "        if (this_->skip_boot_scan_.exchange(false, std::memory_order_acq_rel)) {\n"
+        "            this_->scanning_ = false;\n"
+        "            return;\n"
+        "        }\n"
+        "        if (this_->fast_reconnect_on_start_) {\n"
+        "            this_->fast_reconnect_on_start_ = false;\n"
+        "            wifi_config_t cfg = {};\n"
+        "            if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK && cfg.sta.ssid[0] != '\\0') {\n"
+        "                ApplyApSelection(cfg, cfg.sta.password[0] != '\\0');\n"
+        "                if (this_->lp_paused_ || esp_wifi_set_config(WIFI_IF_STA, &cfg) != ESP_OK) return;\n"
+        "                this_->reconnect_count_ = 0;\n"
+        "                this_->scanning_ = false;\n"
+        "                if (this_->on_connect_ && !this_->ssid_.empty()) {\n"
+        "                    this_->on_connect_(this_->ssid_);\n"
+        "                }\n"
+        "                esp_wifi_connect();\n"
+        "                return;\n"
+        "            }\n"
+        "        }\n"
+        "        this_->scanning_ = true;\n"
+        "        esp_wifi_scan_start(nullptr, false);\n"
+        "        if (this_->on_scan_begin_) {\n"
+        "            this_->on_scan_begin_();\n"
+        "        }",
+        "WifiEventHandler STA_START",
+    )
+    txt = require_replace(
+        txt,
+        "void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, int32_t event_id, void* /*event_data*/) {",
+        "void WifiStation::WifiEventHandler(void* arg, esp_event_base_t /*event_base*/, int32_t event_id, void* event_data) {",
+        "WifiEventHandler signature",
+    )
+    txt = require_replace(
+        txt,
+        "    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {\n"
+        "        xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);\n"
+        "        if (this_->reconnect_count_ < MAX_RECONNECT_COUNT) {\n"
+        "            this_->scanning_ = false;\n"
+        "            if (this_->on_connect_ && !this_->ssid_.empty()) {\n"
+        "                this_->on_connect_(this_->ssid_);\n"
+        "            }\n"
+        "            esp_wifi_connect();\n"
+        "            this_->reconnect_count_++;\n"
+        "            ESP_LOGI(TAG, \"Reconnecting %s (attempt %d / %d)\", this_->ssid_.c_str(), this_->reconnect_count_, MAX_RECONNECT_COUNT);\n"
+        "            return;\n"
+        "        }\n\n"
+        "        if (!this_->connect_queue_.empty()) {\n"
+        "            this_->StartConnect();\n"
+        "            return;\n"
+        "        }\n"
+        "        \n"
+        "        ESP_LOGI(TAG, \"No more AP to connect, wait for next scan\");\n"
+        "        if (this_->timer_handle_ != nullptr && !this_->lp_paused_) {\n"
+        "            esp_timer_start_once(this_->timer_handle_, kScanRetryUs);\n"
+        "        }\n"
+        "    }",
+        "    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {\n"
+        "        xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);\n"
+        "        uint8_t reason = 0;\n"
+        "        if (event_data) {\n"
+        "            reason = static_cast<const wifi_event_sta_disconnected_t*>(event_data)->reason;\n"
+        "            this_->last_disconnect_reason_.store(reason, std::memory_order_release);\n"
+        "        }\n"
+        "        const int max_retries = this_->direct_connect_.load(std::memory_order_acquire) ? 2 : MAX_RECONNECT_COUNT;\n"
+        "        if (this_->reconnect_count_ < max_retries) {\n"
+        "            this_->scanning_ = false;\n"
+        "            if (this_->on_connect_ && !this_->ssid_.empty()) {\n"
+        "                this_->on_connect_(this_->ssid_);\n"
+        "            }\n"
+        "            esp_wifi_connect();\n"
+        "            this_->reconnect_count_++;\n"
+        "            ESP_LOGI(TAG, \"Reconnecting %s (attempt %d / %d, reason=%u)\", this_->ssid_.c_str(), this_->reconnect_count_, max_retries, static_cast<unsigned>(reason));\n"
+        "            return;\n"
+        "        }\n\n"
+        "        if (!this_->connect_queue_.empty()) {\n"
+        "            this_->StartConnect();\n"
+        "            return;\n"
+        "        }\n"
+        "        this_->direct_connect_.store(false, std::memory_order_release);\n"
+        "        this_->connect_exhausted_.store(true, std::memory_order_release);\n"
+        "        ESP_LOGI(TAG, \"No more AP to connect (reason=%u)\", static_cast<unsigned>(reason));\n"
+        "        if (this_->timer_handle_ != nullptr && !this_->lp_paused_ && this_->connect_exhausted_.load(std::memory_order_relaxed)) {\n"
+        "            esp_timer_start_once(this_->timer_handle_, kScanRetryUs);\n"
+        "        }\n"
+        "    }",
+        "WifiEventHandler STA_DISCONNECTED",
+    )
+    txt = require_replace(
+        txt,
+        "    xEventGroupSetBits(this_->event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    this_->scanning_ = false;",
+        "    this_->direct_connect_.store(false, std::memory_order_release);\n"
+        "    this_->connect_exhausted_.store(false, std::memory_order_release);\n"
+        "    xEventGroupSetBits(this_->event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    this_->scanning_ = false;",
+        "IpEventHandler clear flags",
+    )
+    connect_direct_impl = (
+        "\nesp_err_t WifiStation::ConnectDirect(const std::string& ssid, const std::string& password) {\n"
+        "    if (ssid.empty() || ssid.size() > 32 || password.size() > 64) return ESP_ERR_INVALID_ARG;\n"
+        "    std::lock_guard<std::recursive_mutex> lock(s_lifecycle_mu);\n"
+        "    connect_exhausted_.store(false, std::memory_order_release);\n"
+        "    last_disconnect_reason_.store(0, std::memory_order_release);\n"
+        "    direct_connect_.store(true, std::memory_order_release);\n"
+        "    fast_reconnect_on_start_ = false;\n"
+        "    ssid_ = ssid;\n"
+        "    password_ = password;\n"
+        "    connect_queue_.clear();\n"
+        "    reconnect_count_ = 0;\n"
+        "    scanning_ = false;\n"
+        "    skip_boot_scan_.store(true, std::memory_order_release);\n"
+        "    esp_err_t err = ESP_OK;\n"
+        "    if (!IsUserEnabled()) {\n"
+        "        err = SetUserEnabled(true);\n"
+        "    } else if (station_netif_ == nullptr || lp_paused_) {\n"
+        "        err = Start();\n"
+        "    }\n"
+        "    skip_boot_scan_.store(false, std::memory_order_release);\n"
+        "    if (err != ESP_OK) {\n"
+        "        direct_connect_.store(false, std::memory_order_release);\n"
+        "        return err;\n"
+        "    }\n"
+        "    if (timer_handle_ != nullptr) esp_timer_stop(timer_handle_);\n"
+        "    (void)esp_wifi_scan_stop();\n"
+        "    (void)esp_wifi_disconnect();\n"
+        "    xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);\n"
+        "    wifi_config_t wifi_config = {};\n"
+        "    std::memcpy(wifi_config.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof(wifi_config.sta.ssid)));\n"
+        "    if (!password.empty()) {\n"
+        "        std::memcpy(wifi_config.sta.password, password.data(), std::min(password.size(), sizeof(wifi_config.sta.password)));\n"
+        "    }\n"
+        "    ApplyApSelection(wifi_config, !password.empty());\n"
+        "    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);\n"
+        "    if (err != ESP_OK) {\n"
+        "        direct_connect_.store(false, std::memory_order_release);\n"
+        "        return err;\n"
+        "    }\n"
+        "    if (on_connect_) on_connect_(ssid_);\n"
+        "    err = esp_wifi_connect();\n"
+        "    if (err != ESP_OK) {\n"
+        "        direct_connect_.store(false, std::memory_order_release);\n"
+        "    }\n"
+        "    return err;\n"
+        "}\n"
+    )
+    if "WifiStation::ConnectDirect(" not in txt:
+        txt = txt + connect_direct_impl
     ws_cc.write_text(txt, encoding="utf-8")
 
     # Allow pure SoftAP startup in WifiRadio::StartAccessPoint without requiring WifiStation::IsUserEnabled()

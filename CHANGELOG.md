@@ -17,6 +17,15 @@
 
 ---
 
+## [v0.8.47] — 2026-12-29
+- **Agent / Author**: Antigravity AI
+- **Title**: Fix ESP32-S31 Wi-Fi connection failures, WPA3/PMF config, and saved credential retries
+- **Summary**:
+  - Updated `EspHal::connect_wifi()` in `firmware/overlay/main/hal/esp_hal_radio.cc` and patched `WifiStation` (`ConnectDirect`, `ApplyApSelection`) in `firmware/tools/apply_overlay.py` to avoid tearing down and double-scanning the Wi-Fi driver, configure `pmf_cfg.capable = true`, `WPA3_SAE_PWE_BOTH`, and `WIFI_AUTH_WPA_PSK`/`OPEN` thresholds, and connect directly within an 18 s window with early exit on exhausted retries.
+  - Updated `EspHal::scan_wifi()` to skip scans cleanly when `WifiStation::IsLpPaused()` is active and free AP scan records immediately after reading.
+  - Deferred `AddAuth()` credential persistence until after a successful Wi-Fi connection and added `wifi_last_failed_saved_ssid_` tracking in `avocado_app.h`, `transfer_async.cc`, and `settings_network.cc` so a failed saved password prompts the user to re-enter it on retry.
+  - Extended `tests/firmware/test_apply_overlay.py` and `tests/ui/test_app_refresh.cc` to cover the Wi-Fi HAL patches and failed saved-credential fallback behavior.
+
 ## [v0.8.46] — 2026-12-29
 - **Agent / Author**: Antigravity AI
 - **Summary**: Fixed ESP32-S31 boot loop (`PMIC stage=sy_probe err=0x105`) caused by keeping `P14` (`CFG_PIN_BT_PA_PWR` / `VOUT`) off at boot.

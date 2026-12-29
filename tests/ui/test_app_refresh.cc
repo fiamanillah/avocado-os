@@ -127,6 +127,10 @@ public:
     bool connect_saved_wifi(const std::string& ssid) override {
         ++saved_connect_calls;
         last_saved_connect_ssid = ssid;
+        if (sim_fail_saved_connect) {
+            sim_wifi_connected = false;
+            return false;
+        }
         for (const auto& s : sim_saved_ssids) {
             if (s == ssid) {
                 sim_wifi_on = true;
@@ -152,6 +156,7 @@ public:
     avocado::UsbMscState usb_state = avocado::UsbMscState::Off;
     bool sim_wifi_on = true;
     bool sim_wifi_connected = true;
+    bool sim_fail_saved_connect = false;
     bool sim_ap_on = false;
     std::string sim_wifi_ssid = "TestWiFi";
     std::vector<std::string> sim_saved_ssids;
@@ -660,6 +665,20 @@ static void test_transfer_open_wifi_and_saved_networks() {
     app.go_back();
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Transfer);
     TEST_CHECK(app.transfer_mode_for_test() == 2);
+
+    // 4. Failed saved-network connect records wifi_last_failed_saved_ssid_ so user isn't locked out
+    hal.sim_wifi_connected = false;
+    hal.sim_wifi_ssid.clear();
+    hal.sim_saved_ssids = {"BrokenSaved"};
+    hal.sim_fail_saved_connect = true;
+    TEST_CHECK(app.is_wifi_saved("BrokenSaved"));
+    app.start_wifi_connect_async("BrokenSaved", "", false, true);
+    for (int t = 0; t < 50 && app.wifi_last_failed_saved_ssid_for_test().empty(); ++t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        app.tick(3900u + static_cast<uint32_t>(t * 50));
+    }
+    TEST_CHECK(hal.saved_connect_calls == 2);
+    TEST_CHECK(app.wifi_last_failed_saved_ssid_for_test() == "BrokenSaved");
 }
 
 static void test_highlights_app_delete_button_touch() {

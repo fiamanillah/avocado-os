@@ -78,6 +78,10 @@ def main() -> int:
         assert "kBtDmaDescNum = 8" in bt_cc and "55100" in bt_cc
         aud_cc = (stage / "main" / "boards" / "common" / "audio" / "audio_codec.cc").read_text(encoding="utf-8")
         assert "if (output_volume_.load() == volume)" in aud_cc
+        ws_h = (stage / "components" / "esp-wifi-connect" / "include" / "wifi_station.h").read_text(encoding="utf-8")
+        ws_cc = (stage / "components" / "esp-wifi-connect" / "wifi_station.cc").read_text(encoding="utf-8")
+        assert "ConnectDirect(" in ws_h and "WifiStation::ConnectDirect(" in ws_cc
+        assert "WPA3_SAE_PWE_BOTH" in ws_cc and "pmf_cfg.capable = true" in ws_cc
 
         # 5. Verify CMakelists & every source listed in avocado_sources.cmake exists in stage
         av_cmake = (stage / "main" / "avocado_sources.cmake").read_text(encoding="utf-8")

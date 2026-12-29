@@ -316,6 +316,7 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
         wifi_connect_job_.active.store(false, std::memory_order_relaxed);
         wifi_connecting_ = false;
         if (wifi_connect_job_.ok) {
+            wifi_last_failed_saved_ssid_.clear();
             if (wifi_connect_job_.save_creds) {
                 cfg_.wifi_ssid = wifi_connect_job_.ssid;
                 cfg_.wifi_pass = wifi_connect_job_.pass;
@@ -328,7 +329,12 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
             wifi_status_ = "Connected to " + wifi_connect_job_.ssid;
             if (cfg_.ntp_auto_sync) start_ntp_sync_async();
         } else {
-            wifi_status_ = "Connection failed for " + wifi_connect_job_.ssid;
+            if (wifi_connect_job_.from_saved) {
+                wifi_last_failed_saved_ssid_ = wifi_connect_job_.ssid;
+                wifi_status_ = "Saved password failed for " + wifi_connect_job_.ssid + " · tap to re-enter";
+            } else {
+                wifi_status_ = "Connection failed for " + wifi_connect_job_.ssid;
+            }
         }
         refresh_status_bar();
         if (screen_ == ScreenId::SettingsDetail && settings_detail_ == 3) {

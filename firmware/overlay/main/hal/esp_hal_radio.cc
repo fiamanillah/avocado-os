@@ -291,7 +291,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
     if (wifi_ap_on_) {
         set_wifi_hotspot(false);
     }
-    if (!wifi_enabled()) {
+    if (!wifi_enabled() || WifiStation::GetInstance().IsLpPaused()) {
         set_wifi_enabled(true);
         vTaskDelay(pdMS_TO_TICKS(150));
     }
@@ -349,7 +349,9 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
     }
     count = std::min<uint16_t>(count, 24);
     std::vector<wifi_ap_record_t> recs(count);
-    if (esp_wifi_scan_get_ap_records(&count, recs.data()) != ESP_OK) {
+    const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&count, recs.data());
+    (void)esp_wifi_clear_ap_list();
+    if (rec_err != ESP_OK) {
         ESP_LOGW(kTag, "scan_wifi get_ap_records failed");
         return out;
     }
@@ -377,7 +379,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
 }
 
 bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) {
-    if (ssid.empty() || ssid.size() > 32 || password.size() > 63) return false;
+    if (ssid.empty() || ssid.size() > 32 || password.size() > 64) return false;
     auto& ws = WifiStation::GetInstance();
     {
         std::lock_guard<std::mutex> wlk(wifi_mu_);
@@ -394,10 +396,6 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
             ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
         }
         Display::WaitPanelIdle(1500);
-        // Save credentials BEFORE starting Wi-Fi so the initial scan sees them
-        std::string s_copy = ssid;
-        std::string p_copy = password;
-        ws.AddAuth(std::move(s_copy), std::move(p_copy));
         if (ws.IsConnected() && ws.GetSsid() == ssid) {
             if (!wifi_power_held_.exchange(true)) {
                 PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
@@ -405,16 +403,12 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
             wifi_on_ = true;
             return true;
         }
-        if (ws.IsConnected() || ws.IsLinkInProgress()) {
-            ws.Stop();
-        }
-        // Set user-enabled BEFORE acquiring ForegroundNetwork to avoid PowerPolicy pause race
-        ws.SetUserEnabled(true);
         if (!wifi_power_held_.exchange(true)) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::ForegroundNetwork);
         }
-        esp_err_t err = ws.Start();
+        const esp_err_t err = ws.ConnectDirect(ssid, password);
         if (err != ESP_OK) {
+            ESP_LOGE(kTag, "connect_wifi('%s') ConnectDirect failed: %s", ssid.c_str(), esp_err_to_name(err));
             ws.SetUserEnabled(false);
             wifi_on_ = false;
             if (wifi_power_held_.exchange(false)) {
@@ -422,25 +416,39 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
             }
             return false;
         }
+        wifi_on_ = true;
     }
     bool connected = false;
-    for (int slice = 0; slice < 60 && !wifi_abort_.load(std::memory_order_acquire); ++slice) {
+    for (int slice = 0; slice < 90 && !wifi_abort_.load(std::memory_order_acquire); ++slice) {
         if (ws.WaitForConnected(200)) {
             connected = true;
+            break;
+        }
+        if (ws.IsConnectExhausted()) {
             break;
         }
     }
     if (wifi_abort_.load(std::memory_order_acquire)) connected = false;
     std::lock_guard<std::mutex> wlk(wifi_mu_);
-    wifi_on_ = connected;
-    if (!connected) {
-        ws.Stop();
-        ws.SetUserEnabled(false);
-        if (wifi_power_held_.exchange(false)) {
-            PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
-        }
-    } else {
+    if (connected) {
+        wifi_on_ = true;
+        std::string s_copy = ssid;
+        std::string p_copy = password;
+        ws.AddAuth(std::move(s_copy), std::move(p_copy));
         maybe_trigger_auto_ntp_sync();
+    } else {
+        ESP_LOGE(kTag, "connect_wifi('%s') failed (abort=%d reason=%u)", ssid.c_str(),
+                 wifi_abort_.load(std::memory_order_relaxed) ? 1 : 0,
+                 static_cast<unsigned>(ws.LastDisconnectReason()));
+        (void)esp_wifi_disconnect();
+        if (wifi_abort_.load(std::memory_order_acquire)) {
+            ws.Stop();
+            ws.SetUserEnabled(false);
+            wifi_on_ = false;
+            if (wifi_power_held_.exchange(false)) {
+                PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+            }
+        }
     }
     return connected;
 }
