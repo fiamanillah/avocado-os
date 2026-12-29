@@ -125,9 +125,9 @@ public:
         stats_tab_ = (tab == 1) ? 1 : 0;
         show_screen(ScreenId::Stats);
     }
-    void open_plugin_app(const std::string& id) {
+    void open_plugin_app(std::string id) {
         installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
-        active_plugin_id_ = id;
+        active_plugin_id_ = std::move(id);
         show_screen(ScreenId::Calculator);
     }
     void open_plugin_store() {

@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.52] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed use-after-free crash in `open_plugin_app()` triggered when launching Calculator from the Plugin Store or App Drawer.
+- **Root Cause**: Hardware coredump from `lv_epdiy_tick` (`std::bad_alloc` `sz=0x5000541d`) showed `open_plugin_app(const std::string& id)` received `installed_plugins_[i].id` by reference and immediately reassigned `installed_plugins_ = PluginManager::list_installed(...)`, freeing the underlying string before `active_plugin_id_ = id`.
+- **Changes**:
+  - Changed `AvocadoApp::open_plugin_app(std::string id)` in `avocado/ui/avocado_app.h` to take `id` by value and move it into `active_plugin_id_`.
+  - Exercised clicking `"Open"` from the Plugin Store inside `test_touch_lock_and_plugin_manager` under ASan.
+- **Files Modified**: `avocado/ui/avocado_app.h`, `tests/ui/test_app_refresh.cc`, `VERSION`, `avocado/hal/avocado_hal.h`, `CHANGELOG.md`
+- **Verification**: `test_apply_overlay.py`, `make test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.52`.
+
 ## [v0.8.51] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Fixed PSRAM ELF execute fault on ESP32-S31 (`CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n`), fixed plugin exit PSRAM leak, and redesigned the Plugin Store as deduplicated icon app cards with Open/Update/Delete controls and semver checks.

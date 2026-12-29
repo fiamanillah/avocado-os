@@ -715,6 +715,13 @@ static void test_touch_lock_and_plugin_manager() {
     TEST_CHECK(find_lbl(lv_screen_active(), "Delete") != nullptr);
     TEST_CHECK(find_lbl(lv_screen_active(), "Update") == nullptr);
 
+    // Clicking Open (which passes installed_plugins_[i].id) must not UAF when refreshing plugins
+    lv_obj_t* open_lbl = find_lbl(lv_screen_active(), "Open");
+    lv_obj_send_event(lv_obj_get_parent(open_lbl), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Calculator);
+    app.open_plugin_store();
+    TEST_CHECK(find_lbl(lv_screen_active(), "Delete") != nullptr);
+
     // Remote v1.1.0 triggers Update button on the unified card
     hal.sim_http_req = [&](const std::string&, const std::string&,
                            const std::vector<std::string>&, const std::string&) -> avocado::HttpResponse {
