@@ -145,7 +145,7 @@ void AvocadoApp::detach_all_ui_for_font_swap() {
         reader_bmk_icon_ = nullptr;
         reset_reader_zone_widgets();
         if (screen_ == ScreenId::Calculator) hal_.close_plugin();
-        hal_.set_plugin_fonts(nullptr, nullptr, nullptr, nullptr);
+        hal_.set_plugin_fonts(nullptr, nullptr, nullptr, nullptr, nullptr);
         lv_obj_clean(root_);
         cover_cache_.clear_pins();
     }

@@ -20,6 +20,7 @@ enum {
     AVOCADO_FONT_SM = 1,
     AVOCADO_FONT_MD = 2,
     AVOCADO_FONT_LG = 3,
+    AVOCADO_FONT_ICON = 4,
 };
 
 enum {
@@ -46,6 +47,10 @@ typedef struct avocado_plugin_api {
     int (*load_data)(void* host, char* buf, int max_len);
     int (*save_data)(void* host, const char* data, int len);
     int (*get_date)(void* host, int* year, int* month, int* day);
+    void (*prompt_text)(void* host, const char* title, const char* placeholder,
+                        const char* initial, int max_len,
+                        void (*on_done)(void* ctx, const char* text), void* ctx);
+    void (*set_button_style)(void* widget, int style_kind);
     uint32_t ext_magic;
 } avocado_plugin_api_t;
 

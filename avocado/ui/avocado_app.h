@@ -135,6 +135,8 @@ public:
         active_plugin_id_.clear();
         show_screen(ScreenId::Calculator);
     }
+    bool uninstall_plugin(const std::string& id, std::string* removed_name = nullptr);
+    void plugin_store_action(int act, size_t idx);
     void set_power_mode(CpuPowerMode mode);
     bool is_power_saver() const { return cfg_.cpu_mode == CpuPowerMode::PowerSaving; }
     void notify_user_activity(uint32_t now_ms);
@@ -335,6 +337,8 @@ private:
     void render_recorder_app();
     void render_stats_app();
     void render_plugin_host();
+    void render_active_plugin();
+    void render_plugin_store();
     void render_loading_screen();
     void render_settings();
     void render_settings_detail(int category);

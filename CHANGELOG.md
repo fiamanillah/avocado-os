@@ -17,6 +17,18 @@
 
 ---
 
+## [v0.8.55] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Completed plugin ecosystem audit fixes (v1.1.0 `Tasks` incremental toggle & O(1) append, HAL prompt/session isolation, atomic rollback install, Store/Drawer cleanup, Android `icon` propagation, shared `plugin.mk`, and expanded tests).
+- **Root Cause**: Pre-layout zero width in `p_set_align()`, unguarded `prompt_text` callback across plugin switches, unconditional white fill in `p_set_border()`, non-atomic ELF+manifest replacement, duplicated Store/Drawer cleanup logic, missing `set_button_style` API requiring full screen rebuild on checkbox toggle, trapped failed-launch screen, missing Android `icon` param, and duplicated Makefiles.
+- **Changes**:
+  - Extended `avocado_plugin_api_t` with `set_button_style`, added `session_gen` generation guard & `close_plugin()` handler cleanup, fixed `p_set_align()` width fallback + `p_set_text()` button label unwrapping + `p_set_border()` button fill preservation in `esp_hal_plugin.cc`.
+  - Updated `PluginManager::install_files()` with dual staging & `.bak` rollback on failure, extracted `AvocadoApp::uninstall_plugin()`, split `render_active_plugin()` / `render_plugin_store()`, added `"Back to Store"` recovery + clear OS compatibility message, and deduplicated Store callbacks.
+  - Updated `plugins/tasks/tasks.c` (`O(1)` append + newest-first display + incremental `All`-tab checkbox toggles via `set_button_style`) and extracted shared `plugins/plugin.mk`.
+  - Added `icon` metadata propagation in Android Companion (`PluginInfoDto`, `WifiDeviceTransport`, `UsbOtgDeviceTransport`, `MainViewModel`, `TsvAndOptimizerTest`), `manifest.json == plugins.json` check in `test_apply_overlay.py`, and `test_plugin_prompt_and_error_recovery` in `tests/ui/test_app_refresh.cc`.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `avocado/hal/avocado_plugin_api.h`, `firmware/overlay/main/hal/esp_hal_plugin.cc`, `avocado/engine/plugins/plugin_manager.cc`, `avocado/ui/avocado_app.h`, `avocado/ui/apps/flashcards_calc_screen.cc`, `avocado/ui/apps/apps_menu_screen.cc`, `plugins/plugin.mk`, `plugins/calculator/Makefile`, `plugins/tasks/Makefile`, `plugins/tasks/tasks.c`, `plugins/tasks/manifest.json`, `plugins/plugins.json`, `companion/app/src/main/java/com/avocado/companion/...`, `companion/app/src/test/java/com/avocado/companion/TsvAndOptimizerTest.kt`, `tests/firmware/test_apply_overlay.py`, `tests/ui/test_app_refresh.cc`
+- **Verification**: `make -C plugins/calculator && make -C plugins/tasks`, `python3 tests/firmware/test_apply_overlay.py`, `make test`, `make test-asan`, Gradle `:app:testDebugUnitTest`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.55`.
+
 ## [v0.8.54] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Added the `Tasks` (`plugins/tasks`) daily habit & task management RISC-V ELF plugin, backward-compatible `AVO2` host plugin APIs (`clear`, sandboxed `load_data`/`save_data`, `get_date`), and multi-plugin release packaging.

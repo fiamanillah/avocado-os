@@ -562,7 +562,8 @@ class UsbOtgDeviceTransport(
         version: String,
         desc: String,
         elfUrl: String,
-        expectedSha256: String
+        expectedSha256: String,
+        icon: String
     ): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
         val cleanExpect = expectedSha256.trim().lowercase()
@@ -590,6 +591,7 @@ class UsbOtgDeviceTransport(
             .put("name", name)
             .put("version", version)
             .put("description", desc)
+            .put("icon", icon)
             .put("entry", "app.elf")
             .put("sha256", sha)
             .toString()

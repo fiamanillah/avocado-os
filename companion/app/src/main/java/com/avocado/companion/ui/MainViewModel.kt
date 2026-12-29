@@ -826,7 +826,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun installGithubPlugin(p: PluginInfoDto, onResult: (Boolean, String) -> Unit) {
         viewModelScope.launch {
-            val ok = activeTransport().installPluginFromUrl(p.id, p.name, p.version, p.description, p.elf_url, p.sha256)
+            val ok = activeTransport().installPluginFromUrl(p.id, p.name, p.version, p.description, p.elf_url, p.sha256, p.icon)
             onResult(ok, if (ok) "Installed ${p.name} to /apps/${p.id}" else "Install failed (check Wi-Fi/USB & token)")
         }
     }

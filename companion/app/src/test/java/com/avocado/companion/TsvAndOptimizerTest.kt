@@ -76,10 +76,11 @@ class TsvAndOptimizerTest {
 
         val json = Json { ignoreUnknownKeys = true }
         val dto = json.decodeFromString<PluginInfoDto>(
-            """{"id":"calculator","name":"Calculator","version":"1.0.0","description":"Math","elf_url":"https://example.com/app.elf"}"""
+            """{"id":"calculator","name":"Calculator","version":"1.0.0","icon":"calculator","description":"Math","elf_url":"https://example.com/app.elf"}"""
         )
         assertEquals("calculator", dto.id)
         assertEquals("Calculator", dto.name)
+        assertEquals("calculator", dto.icon)
     }
 
     @Test

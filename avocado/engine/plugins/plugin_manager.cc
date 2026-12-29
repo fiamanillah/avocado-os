@@ -165,19 +165,46 @@ bool PluginManager::install_files(const std::string& apps_dir, const std::string
 
     const std::string tmp_elf = pdir + "/" + entry + ".tmp";
     const std::string dst_elf = pdir + "/" + entry;
+    const std::string bak_elf = pdir + "/" + entry + ".bak";
     const std::string tmp_mf = pdir + "/manifest.json.tmp";
     const std::string dst_mf = pdir + "/manifest.json";
 
-    if (!write_file_str(tmp_elf, elf_bytes) || !atomic_replace_file(tmp_elf, dst_elf)) {
+    if (!write_file_str(tmp_elf, elf_bytes) || !write_file_str(tmp_mf, manifest_json)) {
         fs::remove(tmp_elf, ec);
+        fs::remove(tmp_mf, ec);
+        if (err_out) *err_out = "Failed staging plugin files";
+        return false;
+    }
+    const bool had_dst_elf = fs::exists(dst_elf, ec);
+    if (had_dst_elf && !atomic_replace_file(dst_elf, bak_elf)) {
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_mf, ec);
+        fs::remove(bak_elf, ec);
+        if (err_out) *err_out = "Failed backing up ELF binary";
+        return false;
+    }
+    if (!atomic_replace_file(tmp_elf, dst_elf)) {
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_mf, ec);
+        if (had_dst_elf && fs::exists(bak_elf, ec)) {
+            atomic_replace_file(bak_elf, dst_elf);
+        }
+        fs::remove(bak_elf, ec);
         if (err_out) *err_out = "Failed writing ELF binary";
         return false;
     }
-    if (!write_file_str(tmp_mf, manifest_json) || !atomic_replace_file(tmp_mf, dst_mf)) {
+    if (!atomic_replace_file(tmp_mf, dst_mf)) {
         fs::remove(tmp_mf, ec);
+        if (had_dst_elf && fs::exists(bak_elf, ec)) {
+            atomic_replace_file(bak_elf, dst_elf);
+        } else {
+            fs::remove(dst_elf, ec);
+            fs::remove(bak_elf, ec);
+        }
         if (err_out) *err_out = "Failed writing manifest.json";
         return false;
     }
+    fs::remove(bak_elf, ec);
     return true;
 }
 

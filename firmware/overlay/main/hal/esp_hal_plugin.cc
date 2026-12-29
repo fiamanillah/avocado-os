@@ -59,9 +59,11 @@ std::string read_plugin_manifest_sha256(const std::string& elf_path) {
 
 struct PluginSession {
     std::atomic<bool> loaded{false};
+    std::atomic<uint32_t> session_gen{0};
     bool elf_initialized = false;
     lv_obj_t* container = nullptr;
     std::string data_path;
+    std::function<void(Hal::PluginTextPrompt)> prompt_handler;
     esp_elf_t elf{};
     avocado_plugin_api_t api{};
 };
@@ -71,6 +73,7 @@ std::mutex s_plugin_mu;
 
 void close_plugin_locked() {
     s_plugin.loaded.store(false, std::memory_order_release);
+    s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
     s_plugin.data_path.clear();
     if (s_plugin.container) {
         lv_obj_t* c = s_plugin.container;
@@ -87,14 +90,15 @@ static void p_exit_app(void* host) {
     if (host) static_cast<EspHal*>(host)->request_plugin_exit();
 }
 
-const lv_font_t* s_plugin_fonts[4]{};
+const lv_font_t* s_plugin_fonts[5]{};
 
 static const lv_font_t* plugin_font(int size) {
-    const int idx = (size == AVOCADO_FONT_XS) ? 0
-                    : (size == AVOCADO_FONT_SM) ? 1
-                    : (size == AVOCADO_FONT_MD) ? 2
-                    : (size == AVOCADO_FONT_LG) ? 3
-                                                : 1;
+    const int idx = (size == AVOCADO_FONT_XS)     ? 0
+                    : (size == AVOCADO_FONT_SM)   ? 1
+                    : (size == AVOCADO_FONT_MD)   ? 2
+                    : (size == AVOCADO_FONT_LG)   ? 3
+                    : (size == AVOCADO_FONT_ICON) ? 4
+                                                  : 1;
     if (s_plugin_fonts[idx]) return s_plugin_fonts[idx];
     if (s_plugin_fonts[1]) return s_plugin_fonts[1];
 #if defined(LV_FONT_MONTSERRAT_20) && LV_FONT_MONTSERRAT_20
@@ -115,6 +119,18 @@ static void* p_label(void* parent, int x, int y, int w, int h, const char* text)
     return l;
 }
 
+static void apply_button_style(lv_obj_t* b, int style_kind) {
+    const bool solid = (style_kind == AVOCADO_BTN_SOLID);
+    lv_obj_set_style_border_width(b, style_kind == AVOCADO_BTN_BOLD ? 3 : 2, 0);
+    lv_obj_set_style_bg_color(b, solid ? lv_color_black() : lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    if (lv_obj_get_child_count(b) > 0) {
+        if (lv_obj_t* lbl = lv_obj_get_child(b, 0)) {
+            lv_obj_set_style_text_color(lbl, solid ? lv_color_white() : lv_color_black(), 0);
+        }
+    }
+}
+
 static void* p_button(void* parent, int x, int y, int w, int h, const char* text,
                       void (*on_click)(void* ctx), void* ctx, int style_kind) {
     if (!parent) return nullptr;
@@ -124,16 +140,12 @@ static void* p_button(void* parent, int x, int y, int w, int h, const char* text
     lv_obj_set_style_radius(b, 12, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_border_color(b, lv_color_black(), 0);
-    lv_obj_set_style_border_width(b, style_kind == AVOCADO_BTN_BOLD ? 3 : 2, 0);
-    const bool solid = (style_kind == AVOCADO_BTN_SOLID);
-    lv_obj_set_style_bg_color(b, solid ? lv_color_black() : lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
 
     lv_obj_t* lbl = lv_label_create(b);
     lv_label_set_text(lbl, text ? text : "");
-    lv_obj_set_style_text_color(lbl, solid ? lv_color_white() : lv_color_black(), 0);
     lv_obj_set_style_text_font(lbl, plugin_font(AVOCADO_FONT_MD), 0);
     lv_obj_center(lbl);
+    apply_button_style(b, style_kind);
 
     if (on_click) {
         lv_obj_set_user_data(b, ctx);
@@ -148,20 +160,55 @@ static void* p_button(void* parent, int x, int y, int w, int h, const char* text
 }
 
 static void p_set_text(void* widget, const char* text) {
-    if (widget) lv_label_set_text(static_cast<lv_obj_t*>(widget), text ? text : "");
+    if (!widget) return;
+    auto* o = static_cast<lv_obj_t*>(widget);
+    if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+        if (lv_obj_t* lbl = lv_obj_get_child(o, 0)) {
+            lv_label_set_text(lbl, text ? text : "");
+        }
+        return;
+    }
+    lv_label_set_text(o, text ? text : "");
 }
 
 static void p_set_align(void* widget, int align) {
     if (!widget) return;
+    auto* o = static_cast<lv_obj_t*>(widget);
     lv_text_align_t ta = LV_TEXT_ALIGN_LEFT;
-    if (align == AVOCADO_ALIGN_CENTER) ta = LV_TEXT_ALIGN_CENTER;
-    else if (align == AVOCADO_ALIGN_RIGHT) ta = LV_TEXT_ALIGN_RIGHT;
-    lv_obj_set_style_text_align(static_cast<lv_obj_t*>(widget), ta, 0);
+    lv_align_t ba = LV_ALIGN_LEFT_MID;
+    if (align == AVOCADO_ALIGN_CENTER) {
+        ta = LV_TEXT_ALIGN_CENTER;
+        ba = LV_ALIGN_CENTER;
+    } else if (align == AVOCADO_ALIGN_RIGHT) {
+        ta = LV_TEXT_ALIGN_RIGHT;
+        ba = LV_ALIGN_RIGHT_MID;
+    }
+    lv_obj_set_style_text_align(o, ta, 0);
+    if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+        lv_obj_t* lbl = lv_obj_get_child(o, 0);
+        if (lbl) {
+            lv_obj_align(lbl, ba, (ba == LV_ALIGN_LEFT_MID) ? 12 : (ba == LV_ALIGN_RIGHT_MID ? -12 : 0), 0);
+            lv_obj_set_style_text_align(lbl, ta, 0);
+            const int32_t rw = lv_obj_get_width(o);
+            const int32_t sw = lv_obj_get_style_width(o, LV_PART_MAIN);
+            const int32_t bw = (rw > 0) ? rw : sw;
+            if (bw > 48 && bw <= 2048 && ba == LV_ALIGN_LEFT_MID) {
+                lv_obj_set_width(lbl, bw - 24);
+                lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+            }
+        }
+    }
 }
 
 static void p_set_font_size(void* widget, int size) {
     if (!widget) return;
-    lv_obj_set_style_text_font(static_cast<lv_obj_t*>(widget), plugin_font(size), 0);
+    auto* o = static_cast<lv_obj_t*>(widget);
+    const lv_font_t* f = plugin_font(size);
+    lv_obj_set_style_text_font(o, f, 0);
+    if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+        lv_obj_t* lbl = lv_obj_get_child(o, 0);
+        if (lbl) lv_obj_set_style_text_font(lbl, f, 0);
+    }
 }
 
 static void p_set_border(void* widget, int radius, int border_w) {
@@ -170,8 +217,18 @@ static void p_set_border(void* widget, int radius, int border_w) {
     lv_obj_set_style_radius(o, radius, 0);
     lv_obj_set_style_border_width(o, border_w, 0);
     lv_obj_set_style_border_color(o, lv_color_black(), 0);
-    lv_obj_set_style_bg_color(o, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    if (!lv_obj_check_type(o, &lv_button_class)) {
+        lv_obj_set_style_bg_color(o, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    }
+}
+
+static void p_set_button_style(void* widget, int style_kind) {
+    if (!widget) return;
+    auto* o = static_cast<lv_obj_t*>(widget);
+    if (lv_obj_check_type(o, &lv_button_class)) {
+        apply_button_style(o, style_kind);
+    }
 }
 
 static void p_clear(void* widget) {
@@ -210,6 +267,34 @@ static int p_get_date(void* host, int* year, int* month, int* day) {
     return 0;
 }
 
+static void p_prompt_text(void* host, const char* title, const char* placeholder,
+                          const char* initial, int max_len,
+                          void (*on_done)(void* ctx, const char* text), void* ctx) {
+    (void)host;
+    std::function<void(Hal::PluginTextPrompt)> handler;
+    uint32_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(s_plugin_mu);
+        if (!s_plugin.loaded.load(std::memory_order_acquire)) return;
+        handler = s_plugin.prompt_handler;
+        gen = s_plugin.session_gen.load(std::memory_order_acquire);
+    }
+    if (!handler) return;
+    Hal::PluginTextPrompt req;
+    req.title = title ? title : "Input";
+    req.placeholder = placeholder ? placeholder : "";
+    req.initial = initial ? initial : "";
+    req.max_len = (max_len > 0 && max_len <= 128) ? max_len : 64;
+    req.on_submit = [gen, on_done, ctx](const std::string& val) {
+        if (!s_plugin.loaded.load(std::memory_order_acquire) ||
+            s_plugin.session_gen.load(std::memory_order_acquire) != gen) {
+            return;
+        }
+        if (on_done) on_done(ctx, val.c_str());
+    };
+    handler(std::move(req));
+}
+
 const esp_elfsym kPluginSyms[] = {
     ESP_ELFSYM_EXPORT(__eqdf2),
     ESP_ELFSYM_EXPORT(__gtdf2),
@@ -245,17 +330,25 @@ std::once_flag s_plugin_syms_once;
 
 }  // namespace
 
-void EspHal::set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg) {
+void EspHal::set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
+                              const void* icon_sm) {
     std::lock_guard<std::mutex> lk(s_plugin_mu);
     s_plugin_fonts[0] = static_cast<const lv_font_t*>(xs);
     s_plugin_fonts[1] = static_cast<const lv_font_t*>(sm);
     s_plugin_fonts[2] = static_cast<const lv_font_t*>(md);
     s_plugin_fonts[3] = static_cast<const lv_font_t*>(lg);
+    s_plugin_fonts[4] = static_cast<const lv_font_t*>(icon_sm);
+}
+
+void EspHal::set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) {
+    std::lock_guard<std::mutex> lk(s_plugin_mu);
+    s_plugin.prompt_handler = std::move(fn);
 }
 
 void EspHal::close_plugin() {
     std::lock_guard<std::mutex> lk(s_plugin_mu);
     close_plugin_locked();
+    s_plugin.prompt_handler = nullptr;
 }
 
 bool EspHal::consume_plugin_exit_request() {
@@ -329,6 +422,7 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     lv_obj_add_event_cb(cont, [](lv_event_t* e) {
         if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
             s_plugin.loaded.store(false, std::memory_order_release);
+            s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
             s_plugin.container = nullptr;
         }
     }, LV_EVENT_DELETE, nullptr);
@@ -353,6 +447,8 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     s_plugin.api.load_data = p_load_data;
     s_plugin.api.save_data = p_save_data;
     s_plugin.api.get_date = p_get_date;
+    s_plugin.api.prompt_text = p_prompt_text;
+    s_plugin.api.set_button_style = p_set_button_style;
     s_plugin.api.ext_magic = AVOCADO_PLUGIN_EXT_MAGIC;
 
     char* argv[1] = {reinterpret_cast<char*>(&s_plugin.api)};

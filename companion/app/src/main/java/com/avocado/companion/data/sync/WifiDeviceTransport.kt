@@ -550,7 +550,8 @@ class WifiDeviceTransport(
         version: String,
         desc: String,
         elfUrl: String,
-        expectedSha256: String
+        expectedSha256: String,
+        icon: String
     ): Boolean =
         withContext(Dispatchers.IO) {
             val cleanExpect = expectedSha256.trim().lowercase()
@@ -572,7 +573,7 @@ class WifiDeviceTransport(
             if (cleanExpect.isNotEmpty() && !sha.equals(cleanExpect, ignoreCase = true)) {
                 return@withContext false
             }
-            val url = "${baseUrl()}/api/plugins/install?id=${enc(id)}&name=${enc(name)}&version=${enc(version)}&description=${enc(desc)}"
+            val url = "${baseUrl()}/api/plugins/install?id=${enc(id)}&name=${enc(name)}&version=${enc(version)}&description=${enc(desc)}&icon=${enc(icon)}"
             runCatching {
                 val req = reqBuilder(url)
                     .header("X-Avocado-Sha256", sha)

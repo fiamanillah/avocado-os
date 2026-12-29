@@ -172,10 +172,29 @@ public:
                                                           std::move(progress_cb), cancel_flag);
     }
 
+    void set_plugin_prompt_handler(std::function<void(avocado::Hal::PluginTextPrompt)> fn) override {
+        sim_prompt_handler = std::move(fn);
+    }
+    bool launch_plugin(const std::string&, void*, int, int, std::string* err_out = nullptr) override {
+        if (!sim_launch_ok) {
+            if (err_out) *err_out = sim_launch_err;
+            return false;
+        }
+        return true;
+    }
+    void close_plugin() override {
+        ++plugin_close_calls;
+        sim_prompt_handler = nullptr;
+    }
+
     std::function<avocado::HttpResponse(const std::string&, const std::string&,
                                         const std::vector<std::string>&, const std::string&)> sim_http_req;
     std::function<bool(const std::string&, const std::vector<std::string>&,
                        const std::string&, std::string*)> sim_http_dl;
+    std::function<void(avocado::Hal::PluginTextPrompt)> sim_prompt_handler;
+    bool sim_launch_ok = false;
+    std::string sim_launch_err = "Plugin entry returned error";
+    int plugin_close_calls = 0;
 
     int usb_msc_calls = 0;
     avocado::UsbMscState usb_state = avocado::UsbMscState::Off;
@@ -1254,6 +1273,76 @@ void test_library_caching_and_app_drawer() {
     app.close_apps_menu(false);
 }
 
+static void test_plugin_prompt_and_error_recovery() {
+    avocado::test::TempDir tmp("avocado_test_plugin_prompt");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+
+    const std::string apps_dir = tmp.str() + "/apps";
+    std::string fake_elf(128, '\0');
+    fake_elf[0] = 0x7F; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
+    fake_elf[4] = 1; fake_elf[5] = 1;
+    fake_elf[16] = 3;  // ET_DYN
+    fake_elf[18] = static_cast<char>(243);
+    const std::string elf_sha = avocado::sha256_bytes(fake_elf.data(), fake_elf.size());
+    const std::string mf = R"({"id":"tasks","name":"Tasks","version":"1.1.0","icon":"tasks","entry":"app.elf","sha256":")" + elf_sha + "\"}";
+    std::string ierr;
+    TEST_CHECK(avocado::PluginManager::install_files(apps_dir, "tasks", mf, fake_elf, &ierr));
+    // Re-install / upgrade path exercises backup & atomic replace cleanly
+    TEST_CHECK(avocado::PluginManager::install_files(apps_dir, "tasks", mf, fake_elf, &ierr));
+
+    auto find_lbl = [](lv_obj_t* obj, const char* exact) -> lv_obj_t* {
+        std::function<lv_obj_t*(lv_obj_t*)> walk = [&](lv_obj_t* n) -> lv_obj_t* {
+            if (!n) return nullptr;
+            if (lv_obj_check_type(n, &lv_label_class)) {
+                const char* t = lv_label_get_text(n);
+                if (t && std::string(t) == exact) return n;
+            }
+            const uint32_t cnt = lv_obj_get_child_count(n);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (lv_obj_t* hit = walk(lv_obj_get_child(n, i))) return hit;
+            }
+            return nullptr;
+        };
+        return walk(obj);
+    };
+
+    // 1. Launch error clears active_plugin_id_, shows OS-version hint + Back to Store
+    hal.sim_launch_ok = false;
+    app.open_plugin_app("tasks");
+    TEST_CHECK(find_lbl(lv_screen_active(), "Back to Store") != nullptr);
+    lv_obj_t* back_lbl = find_lbl(lv_screen_active(), "Back to Store");
+    lv_obj_send_event(lv_obj_get_parent(back_lbl), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Plugin Store") != nullptr);
+
+    // 2. Valid plugin prompt_text opens AvocadoKeyboard and delivers text on Enter
+    hal.sim_launch_ok = true;
+    app.open_plugin_app("tasks");
+    TEST_CHECK(hal.sim_prompt_handler != nullptr);
+    std::string submitted;
+    avocado::Hal::PluginTextPrompt req;
+    req.title = "New Task";
+    req.placeholder = "Task...";
+    req.max_len = 63;
+    req.on_submit = [&](const std::string& v) { submitted = v; };
+    hal.sim_prompt_handler(req);
+    TEST_CHECK(app.keyboard_open());
+    app.on_text_input("Buy coffee");
+    app.on_keyboard_enter();
+    TEST_CHECK(!app.keyboard_open());
+    TEST_CHECK(submitted == "Buy coffee");
+
+    // 3. Shared uninstall_plugin closes running plugin session before deleting files
+    const int before_close = hal.plugin_close_calls;
+    std::string removed_name;
+    TEST_CHECK(app.uninstall_plugin("tasks", &removed_name));
+    TEST_CHECK(removed_name == "Tasks");
+    TEST_CHECK(hal.plugin_close_calls == before_close + 1);
+    TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1278,6 +1367,7 @@ int main() {
     TEST_CASE("companion_sync_state_move_and_legacy_path", test_companion_sync_state_move_and_legacy_path);
     TEST_CASE("power_settings_layout_and_sync_fixes", test_power_settings_layout_and_sync_fixes);
     TEST_CASE("library_caching_and_app_drawer", test_library_caching_and_app_drawer);
+    TEST_CASE("plugin_prompt_and_error_recovery", test_plugin_prompt_and_error_recovery);
 
     reset_lvgl_layers();
     lv_deinit();

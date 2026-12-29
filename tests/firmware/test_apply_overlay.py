@@ -129,6 +129,20 @@ def main() -> int:
                     sym = dynstr[st_name:end].decode("ascii")
                     assert sym in exported, f"Plugin {calc_elf.parent.name} symbol '{sym}' missing from kPluginSyms"
 
+        # 6b. Verify every plugin manifest.json matches plugins/plugins.json (version, sha256, icon)
+        import json
+
+        cat = json.loads((root / "plugins" / "plugins.json").read_text(encoding="utf-8"))
+        by_id = {p["id"]: p for p in cat.get("plugins", [])}
+        for mf_path in sorted((root / "plugins").glob("*/manifest.json")):
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            pid = mf["id"]
+            assert pid in by_id, f"Plugin '{pid}' missing from plugins/plugins.json"
+            for k in ("version", "sha256", "icon"):
+                assert mf.get(k) == by_id[pid].get(k), (
+                    f"Plugin '{pid}' {k} mismatch: manifest={mf.get(k)!r} vs catalog={by_id[pid].get(k)!r}"
+                )
+
         # 7. Verify PSRAM PMP protection allows executing PSRAM ELFs when ELF_LOADER_LOAD_PSRAM=y
         sdk_av = (root / "firmware" / "sdkconfig.avocado").read_text(encoding="utf-8")
         if "CONFIG_ELF_LOADER_LOAD_PSRAM=y" in sdk_av:

@@ -119,6 +119,7 @@ data class PluginInfoDto(
     val name: String = "",
     val version: String = "1.0.0",
     val description: String = "",
+    val icon: String = "",
     val elf_url: String = "",
     val sha256: String = ""
 )
@@ -239,7 +240,8 @@ interface DeviceTransport {
         version: String,
         desc: String,
         elfUrl: String,
-        expectedSha256: String = ""
+        expectedSha256: String = "",
+        icon: String = ""
     ): Boolean = false
     suspend fun removePlugin(id: String): Boolean = false
     suspend fun pairDevice(deviceId: String, deviceName: String): String? = null

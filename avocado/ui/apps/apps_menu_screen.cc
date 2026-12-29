@@ -387,8 +387,7 @@ void AvocadoApp::render_apps_drawer_body() {
             if (a->apps_drawer_confirm_plugin_ >= 0 &&
                 a->apps_drawer_confirm_plugin_ < static_cast<int>(a->installed_plugins_.size())) {
                 const std::string pid = a->installed_plugins_[static_cast<size_t>(a->apps_drawer_confirm_plugin_)].id;
-                PluginManager::remove_plugin(a->paths_.apps_dir(), pid);
-                a->installed_plugins_ = PluginManager::list_installed(a->paths_.apps_dir());
+                a->uninstall_plugin(pid);
             }
             a->apps_drawer_confirm_plugin_ = -1;
             if (a->apps_drawer_body_) {
