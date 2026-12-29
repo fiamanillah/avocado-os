@@ -29,6 +29,7 @@ uint64_t __umoddi3(uint64_t, uint64_t);
 }
 
 #include "avocado/core/avocado_util.h"
+#include "avocado/core/avocado_paths.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -60,6 +61,7 @@ struct PluginSession {
     std::atomic<bool> loaded{false};
     bool elf_initialized = false;
     lv_obj_t* container = nullptr;
+    std::string data_path;
     esp_elf_t elf{};
     avocado_plugin_api_t api{};
 };
@@ -69,6 +71,7 @@ std::mutex s_plugin_mu;
 
 void close_plugin_locked() {
     s_plugin.loaded.store(false, std::memory_order_release);
+    s_plugin.data_path.clear();
     if (s_plugin.container) {
         lv_obj_t* c = s_plugin.container;
         s_plugin.container = nullptr;
@@ -169,6 +172,42 @@ static void p_set_border(void* widget, int radius, int border_w) {
     lv_obj_set_style_border_color(o, lv_color_black(), 0);
     lv_obj_set_style_bg_color(o, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+}
+
+static void p_clear(void* widget) {
+    if (widget) lv_obj_clean(static_cast<lv_obj_t*>(widget));
+}
+
+static int p_load_data(void* host, char* buf, int max_len) {
+    (void)host;
+    if (!buf || max_len <= 1 || s_plugin.data_path.empty()) return -1;
+    std::string contents;
+    if (!read_file_str(s_plugin.data_path, contents, static_cast<size_t>(max_len - 1))) return -1;
+    const size_t n = std::min(contents.size(), static_cast<size_t>(max_len - 1));
+    if (n > 0) std::memcpy(buf, contents.data(), n);
+    buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
+static int p_save_data(void* host, const char* data, int len) {
+    (void)host;
+    if (!data || len < 0 || len > 16384 || s_plugin.data_path.empty()) return -1;
+    const std::string tmp = s_plugin.data_path + ".tmp";
+    if (!write_file_str(tmp, std::string_view(data, static_cast<size_t>(len))) ||
+        !atomic_replace_file(tmp, s_plugin.data_path)) {
+        std::remove(tmp.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+static int p_get_date(void* host, int* year, int* month, int* day) {
+    if (!host) return -1;
+    const auto dt = static_cast<EspHal*>(host)->get_time();
+    if (year) *year = dt.year;
+    if (month) *month = dt.month;
+    if (day) *day = dt.day;
+    return 0;
 }
 
 const esp_elfsym kPluginSyms[] = {
@@ -294,6 +333,8 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         }
     }, LV_EVENT_DELETE, nullptr);
 
+    const size_t slash = elf_path.rfind('/');
+    s_plugin.data_path = (slash != std::string::npos) ? (elf_path.substr(0, slash + 1) + "data.tsv") : "";
     s_plugin.loaded.store(true, std::memory_order_release);
     s_plugin.api = {};
     s_plugin.api.abi_version = AVOCADO_PLUGIN_ABI_VERSION;
@@ -308,6 +349,11 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     s_plugin.api.set_font_size = p_set_font_size;
     s_plugin.api.set_border = p_set_border;
     s_plugin.api.exit_app = p_exit_app;
+    s_plugin.api.clear = p_clear;
+    s_plugin.api.load_data = p_load_data;
+    s_plugin.api.save_data = p_save_data;
+    s_plugin.api.get_date = p_get_date;
+    s_plugin.api.ext_magic = AVOCADO_PLUGIN_EXT_MAGIC;
 
     char* argv[1] = {reinterpret_cast<char*>(&s_plugin.api)};
     const int rc = esp_elf_request(&s_plugin.elf, 0, 1, argv);

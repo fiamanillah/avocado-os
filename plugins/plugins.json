@@ -9,6 +9,16 @@
       "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-app.elf",
       "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-manifest.json",
       "sha256": "370f0cdc4cf6af607619de0b0367786017ffc506a766413291a7648bca4a632f"
+    },
+    {
+      "id": "tasks",
+      "name": "Tasks",
+      "version": "1.0.0",
+      "description": "Daily habits & task checklist",
+      "icon": "tasks",
+      "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-app.elf",
+      "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-manifest.json",
+      "sha256": "309eb1cf4722095059114ca37698f4aef19da631eed52aecc9ca8f7b5137bb60"
     }
   ]
 }

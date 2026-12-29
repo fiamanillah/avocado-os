@@ -98,12 +98,15 @@ def main() -> int:
             if s.endswith((".cc", ".c")) and not s.startswith("#"):
                 assert (stage / "main" / s).exists(), f"Missing staged source: {s}"
 
-        # 6. Verify every undefined symbol in built-in plugin ELF is exported in kPluginSyms
+        # 6. Verify every undefined symbol in built-in plugin ELFs is exported in kPluginSyms
         import re
         import struct
 
-        calc_elf = root / "plugins" / "calculator" / "app.elf"
-        if calc_elf.exists():
+        plug_cc = (root / "firmware" / "overlay" / "main" / "hal" / "esp_hal_plugin.cc").read_text(
+            encoding="utf-8"
+        )
+        exported = set(re.findall(r"ESP_ELFSYM_EXPORT\(([^)]+)\)", plug_cc))
+        for calc_elf in sorted((root / "plugins").glob("*/app.elf")):
             data = calc_elf.read_bytes()
             shoff = struct.unpack_from("<I", data, 32)[0]
             shentsize, shnum = struct.unpack_from("<HH", data, 46)
@@ -116,19 +119,15 @@ def main() -> int:
                 if sh_type == 11:  # SHT_DYNSYM
                     dynsym = (sh_off, sh_size, sh_link)
                     break
-            assert dynsym is not None, "calculator app.elf missing SHT_DYNSYM"
+            assert dynsym is not None, f"{calc_elf} missing SHT_DYNSYM"
             str_off, str_size = struct.unpack_from("<II", data, shoff + dynsym[2] * shentsize + 16)
             dynstr = data[str_off : str_off + str_size]
-            plug_cc = (root / "firmware" / "overlay" / "main" / "hal" / "esp_hal_plugin.cc").read_text(
-                encoding="utf-8"
-            )
-            exported = set(re.findall(r"ESP_ELFSYM_EXPORT\(([^)]+)\)", plug_cc))
             for sym_off in range(dynsym[0], dynsym[0] + dynsym[1], 16):
                 st_name, _val, _sz, _info, _oth, st_shndx = struct.unpack_from("<IIIBBH", data, sym_off)
                 if st_name and st_shndx == 0:  # SHN_UNDEF
                     end = dynstr.index(0, st_name)
                     sym = dynstr[st_name:end].decode("ascii")
-                    assert sym in exported, f"Plugin symbol '{sym}' missing from kPluginSyms"
+                    assert sym in exported, f"Plugin {calc_elf.parent.name} symbol '{sym}' missing from kPluginSyms"
 
         # 7. Verify PSRAM PMP protection allows executing PSRAM ELFs when ELF_LOADER_LOAD_PSRAM=y
         sdk_av = (root / "firmware" / "sdkconfig.avocado").read_text(encoding="utf-8")

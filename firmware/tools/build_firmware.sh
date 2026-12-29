@@ -78,14 +78,16 @@ if [ -f "$BUILD_OUT/flash_args" ]; then
   (cd "$BUILD_OUT" && python3 -m esptool --chip esp32s31 merge-bin -o "$RELEASE_DIR/$FULL_NAME" @flash_args)
 fi
 
-# Build and stamp SD plugin binaries + manifests cleanly into release dir
-if [ -f "$ROOT/plugins/calculator/Makefile" ]; then
+# Build and stamp all SD plugin binaries + manifests cleanly into release dir
+for pdir in "$ROOT"/plugins/*/; do
+  [ -f "$pdir/Makefile" ] || continue
+  pid="$(basename "$pdir")"
   if command -v riscv32-esp-elf-gcc >/dev/null 2>&1 || ls /home/*/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-gcc >/dev/null 2>&1; then
-    make -C "$ROOT/plugins/calculator"
+    make -C "$pdir"
   fi
-fi
-[ -f "$ROOT/plugins/calculator/app.elf" ] && cp "$ROOT/plugins/calculator/app.elf" "$RELEASE_DIR/calculator-app.elf"
-[ -f "$ROOT/plugins/calculator/manifest.json" ] && cp "$ROOT/plugins/calculator/manifest.json" "$RELEASE_DIR/calculator-manifest.json"
+  [ -f "$pdir/app.elf" ] && cp "$pdir/app.elf" "$RELEASE_DIR/${pid}-app.elf"
+  [ -f "$pdir/manifest.json" ] && cp "$pdir/manifest.json" "$RELEASE_DIR/${pid}-manifest.json"
+done
 
 (cd "$RELEASE_DIR" && sha256sum *.bin *.fontpack 2>/dev/null > SHA256SUMS.txt)
 

@@ -7,6 +7,7 @@ extern "C" {
 #endif
 
 #define AVOCADO_PLUGIN_ABI_VERSION 1u
+#define AVOCADO_PLUGIN_EXT_MAGIC   0x41564F32u  /* 'AVO2': clear/load_data/save_data/get_date */
 
 enum {
     AVOCADO_ALIGN_LEFT = 0,
@@ -41,6 +42,11 @@ typedef struct avocado_plugin_api {
     void (*set_font_size)(void* widget, int size);
     void (*set_border)(void* widget, int radius, int border_w);
     void (*exit_app)(void* host);
+    void (*clear)(void* widget);
+    int (*load_data)(void* host, char* buf, int max_len);
+    int (*save_data)(void* host, const char* data, int len);
+    int (*get_date)(void* host, int* year, int* month, int* day);
+    uint32_t ext_magic;
 } avocado_plugin_api_t;
 
 #ifdef __cplusplus

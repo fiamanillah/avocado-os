@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.54] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Added the `Tasks` (`plugins/tasks`) daily habit & task management RISC-V ELF plugin, backward-compatible `AVO2` host plugin APIs (`clear`, sandboxed `load_data`/`save_data`, `get_date`), and multi-plugin release packaging.
+- **Changes**:
+  - Extended `avocado_plugin_api_t` with `AVOCADO_PLUGIN_EXT_MAGIC`, `clear`, `load_data`, `save_data`, and `get_date` in `avocado_plugin_api.h` and `esp_hal_plugin.cc` (sandboxed to `<plugin_dir>/data.tsv`).
+  - Built `plugins/tasks` (`tasks.c`, `manifest.json`, `Makefile`) with Daily/One-off filters, automatic morning reset for daily habits, task toggle/delete, quick presets, and on-screen E-Ink QWERTY composer.
+  - Added `"tasks"` entry to `plugins/plugins.json`, `ICON_CIRCLE_CHECK` mapping in `apps_internal.h`, multi-plugin build loop in `build_firmware.sh`, and multi-ELF symbol verification in `test_apply_overlay.py`.
+- **Files Modified**: `avocado/hal/avocado_plugin_api.h`, `firmware/overlay/main/hal/esp_hal_plugin.cc`, `avocado/ui/apps/apps_internal.h`, `plugins/tasks/*`, `plugins/plugins.json`, `firmware/tools/build_firmware.sh`, `tests/firmware/test_apply_overlay.py`, `VERSION`, `avocado/hal/avocado_hal.h`, `CHANGELOG.md`
+- **Verification**: `make -C plugins/tasks`, `test_apply_overlay.py`, `make test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.54`.
+
 ## [v0.8.53] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Fixed missing math symbols/icons (`±`, `÷`, `×`, `−`, `·`) in Calculator and SD plugins by binding Avocado's FreeType UI fonts (`f_xs`–`f_lg`) into `esp_hal_plugin.cc`.

@@ -1,0 +1,9 @@
+{
+  "id": "tasks",
+  "name": "Tasks",
+  "version": "1.0.0",
+  "description": "Daily habits & task checklist",
+  "icon": "tasks",
+  "entry": "app.elf",
+  "sha256": "309eb1cf4722095059114ca37698f4aef19da631eed52aecc9ca8f7b5137bb60"
+}
