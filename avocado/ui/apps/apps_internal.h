@@ -39,4 +39,17 @@ inline lv_obj_t* make_app_section_hdr(lv_obj_t* parent, const char* title, const
     return ui::section_header(parent, title, font, w);
 }
 
+inline const char* plugin_icon_glyph(const std::string& id, const std::string& icon) {
+    const std::string key = !icon.empty() ? icon : id;
+    if (key == "calculator") return icons::ICON_SLIDERS;
+    if (key == "clock") return icons::ICON_CLOCK;
+    if (key == "timer") return icons::ICON_TIMER;
+    if (key == "book") return icons::ICON_BOOK;
+    if (key == "dict") return icons::ICON_BOOK_A;
+    if (key == "audio") return icons::ICON_HEADPHONES;
+    if (key == "notes") return icons::ICON_HIGHLIGHTER;
+    if (key == "zap") return icons::ICON_ZAP;
+    return icons::ICON_GRID;
+}
+
 }  // namespace avocado

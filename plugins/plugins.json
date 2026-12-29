@@ -5,6 +5,7 @@
       "name": "Calculator",
       "version": "1.0.0",
       "description": "12-digit sequential calculator",
+      "icon": "calculator",
       "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-app.elf",
       "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-manifest.json",
       "sha256": "370f0cdc4cf6af607619de0b0367786017ffc506a766413291a7648bca4a632f"

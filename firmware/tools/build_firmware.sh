@@ -43,6 +43,10 @@ fi
 echo "=== [1/3] Staging Avocado OS v${VERSION} overlay ==="
 python3 "$ROOT/firmware/tools/apply_overlay.py"
 
+if [ -f "$BUILD_OUT/sdkconfig" ] && [ "$ROOT/firmware/sdkconfig.avocado" -nt "$BUILD_OUT/sdkconfig" ]; then
+  rm -f "$BUILD_OUT/sdkconfig" "$STAGE_DIR/sdkconfig"
+fi
+
 echo "=== [2/3] Compiling ESP32-S31 firmware (470-global) ==="
 (cd "$STAGE_DIR" && python3 tools/firmware/build_board.py 470-global build)
 

@@ -617,13 +617,21 @@ static void test_touch_lock_and_plugin_manager() {
     auto list = avocado::PluginManager::list_installed(apps_dir);
     TEST_CHECK(list.size() == 1 && list[0].id == "calculator" && list[0].name == "Calculator" &&
                list[0].sha256 == elf_sha);
+    TEST_CHECK(avocado::PluginManager::compare_semver("1.0.10", "1.0.2") > 0);
+    TEST_CHECK(avocado::PluginManager::compare_semver("1.1.0", "1.0.9") > 0);
+    TEST_CHECK(avocado::PluginManager::compare_semver("1.0", "1.0.0") == 0);
+    TEST_CHECK(avocado::PluginManager::compare_semver("1.0.0", "1.1.0") < 0);
+
     auto http_cat = avocado::PluginManager::parse_catalog_json(
         R"({"plugins":[{"id":"bad","name":"Bad","elf_url":"http://example.com/app.elf","sha256":")" + elf_sha + R"("}]})");
     TEST_CHECK(http_cat.empty());
+    auto unpinned_cat = avocado::PluginManager::parse_catalog_json(
+        R"({"plugins":[{"id":"bad2","name":"Bad2","elf_url":"https://example.com/app.elf"}]})");
+    TEST_CHECK(unpinned_cat.empty());
     auto cat = avocado::PluginManager::parse_catalog_json(
-        R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","description":"Uses } & { braces","elf_url":"https://example.com/app.elf","sha256":")" +
+        R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.0.0","icon":"calculator","description":"Uses } & { braces","elf_url":"https://example.com/app.elf","sha256":")" +
         elf_sha + R"("}]})");
-    TEST_CHECK(cat.size() == 1 && cat[0].id == "calculator" && cat[0].sha256 == elf_sha);
+    TEST_CHECK(cat.size() == 1 && cat[0].id == "calculator" && cat[0].icon == "calculator" && cat[0].sha256 == elf_sha);
     TEST_CHECK(avocado::PluginManager::remove_plugin(apps_dir, "calculator"));
     TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
 
@@ -672,17 +680,28 @@ static void test_touch_lock_and_plugin_manager() {
         }
         return nullptr;
     };
+    std::function<int(lv_obj_t*, const char*)> count_lbl = [&](lv_obj_t* obj, const char* exact) -> int {
+        if (!obj) return 0;
+        int cnt = 0;
+        if (lv_obj_check_type(obj, &lv_label_class)) {
+            const char* t = lv_label_get_text(obj);
+            if (t && std::string(t) == exact) ++cnt;
+        }
+        const uint32_t n = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < n; ++i) cnt += count_lbl(lv_obj_get_child(obj, i), exact);
+        return cnt;
+    };
     lv_obj_t* fetch_lbl = find_lbl(lv_screen_active(), "Fetch Plugins");
     if (!fetch_lbl) fetch_lbl = find_lbl(lv_screen_active(), "Switch to Full Mode & Fetch");
     TEST_CHECK(fetch_lbl != nullptr);
     lv_obj_send_event(lv_obj_get_parent(fetch_lbl), LV_EVENT_CLICKED, nullptr);
-    for (int i = 0; i < 60 && !find_lbl(lv_screen_active(), "Calculator v1.0.0"); ++i) {
+    for (int i = 0; i < 60 && !find_lbl(lv_screen_active(), "Install"); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         app.tick(3500u + static_cast<uint32_t>(i * 20));
     }
-    lv_obj_t* calc_lbl = find_lbl(lv_screen_active(), "Calculator v1.0.0");
-    TEST_CHECK(calc_lbl != nullptr);
-    lv_obj_send_event(lv_obj_get_parent(calc_lbl), LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* inst_lbl = find_lbl(lv_screen_active(), "Install");
+    TEST_CHECK(inst_lbl != nullptr && count_lbl(lv_screen_active(), "Calculator") == 1);
+    lv_obj_send_event(lv_obj_get_parent(inst_lbl), LV_EVENT_CLICKED, nullptr);
     for (int i = 0; i < 60 && avocado::PluginManager::list_installed(apps_dir).empty(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         app.tick(5000u + static_cast<uint32_t>(i * 20));
@@ -690,6 +709,35 @@ static void test_touch_lock_and_plugin_manager() {
     app.tick(6500);
     TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).size() == 1);
     TEST_CHECK(!std::filesystem::exists(tmp.str() + "/metalio/e-ink/cache/plugin_dl.elf"));
+    // Deduplicated card: Calculator appears once with Open and Delete (no false Update)
+    TEST_CHECK(count_lbl(lv_screen_active(), "Calculator") == 1);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Open") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Delete") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Update") == nullptr);
+
+    // Remote v1.1.0 triggers Update button on the unified card
+    hal.sim_http_req = [&](const std::string&, const std::string&,
+                           const std::vector<std::string>&, const std::string&) -> avocado::HttpResponse {
+        avocado::HttpResponse r;
+        r.status_code = 200;
+        r.body = R"({"plugins":[{"id":"calculator","name":"Calculator","version":"1.1.0","icon":"calculator","description":"Math","elf_url":"https://example.com/calculator-app.elf","sha256":")" +
+                 elf_sha + R"("}]})";
+        return r;
+    };
+    lv_obj_t* refetch = find_lbl(lv_screen_active(), "Fetch Plugins");
+    TEST_CHECK(refetch != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(refetch), LV_EVENT_CLICKED, nullptr);
+    for (int i = 0; i < 60 && !find_lbl(lv_screen_active(), "Update"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        app.tick(7000u + static_cast<uint32_t>(i * 20));
+    }
+    TEST_CHECK(find_lbl(lv_screen_active(), "Update") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Open") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Delete") != nullptr);
+    lv_obj_t* del_lbl = find_lbl(lv_screen_active(), "Delete");
+    lv_obj_send_event(lv_obj_get_parent(del_lbl), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
+    TEST_CHECK(find_lbl(lv_screen_active(), "Install") != nullptr);
 }
 
 static void test_companion_api_tick_and_digests() {

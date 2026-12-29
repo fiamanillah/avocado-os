@@ -17,6 +17,19 @@
 
 ---
 
+## [v0.8.51] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed PSRAM ELF execute fault on ESP32-S31 (`CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n`), fixed plugin exit PSRAM leak, and redesigned the Plugin Store as deduplicated icon app cards with Open/Update/Delete controls and semver checks.
+- **Root Cause**: `CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=y` locked PSRAM as `PMP_NAPOT | RW` in ESP-IDF's `cpu_region_protect.c`, causing an Instruction Access Fault and OS reboot when launching PSRAM-loaded Calculator. Additionally, the Store showed duplicate list rows without icons and used `!=` version string comparison.
+- **Changes**:
+  - Set `CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n` in `firmware/sdkconfig.avocado` so PSRAM allows `RWX` while keeping internal Flash/IRAM/DRAM PMP protection locked.
+  - Always call `hal_.close_plugin()` in `show_screen()` when leaving or switching inside `ScreenId::Calculator`.
+  - Added `icon` metadata to `PluginInfo`/`RemotePluginEntry`, `plugins.json`, `manifest.json`, and `companion_api.cc`, plus `PluginManager::compare_semver`, mandatory `sha256` pinning in `parse_catalog_json`, and removed pass-through wrappers in `plugin_manager.cc`.
+  - Redesigned `render_plugin_host()` in `flashcards_calc_screen.cc` into a deduplicated 2-column app-card grid with `50x50` Lucide icon badges, semantic version update badges, and separate `Install` / `Open` / `Update` / `Delete` buttons with cached SD reads.
+  - Added PSRAM PMP assertion to `tests/firmware/test_apply_overlay.py` and Store card/update/delete/semver coverage to `tests/ui/test_app_refresh.cc`.
+- **Files Modified**: `firmware/sdkconfig.avocado`, `avocado/ui/app/app_navigation.cc`, `avocado/ui/avocado_app.h`, `avocado/engine/plugins/plugin_manager.h`, `avocado/engine/plugins/plugin_manager.cc`, `avocado/ui/apps/apps_internal.h`, `avocado/ui/apps/apps_menu_screen.cc`, `avocado/ui/apps/flashcards_calc_screen.cc`, `avocado/ui/transfer/transfer_async.cc`, `avocado/ui/transfer/companion_api.cc`, `plugins/plugins.json`, `plugins/calculator/manifest.json`, `tests/firmware/test_apply_overlay.py`, `tests/ui/test_app_refresh.cc`, `VERSION`, `avocado/hal/avocado_hal.h`, `CHANGELOG.md`
+- **Verification**: `test_apply_overlay.py`, `make test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, flashed to `/dev/ttyACM0`, released `v0.8.51`.
+
 ## [v0.8.50] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Fixed `esp_elf_relocate failed` when launching Calculator and other C plugins by exporting `__ledf2` and remaining RISC-V double-precision/int64/libc runtime helpers in `kPluginSyms`.

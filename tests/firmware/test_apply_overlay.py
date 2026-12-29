@@ -130,6 +130,13 @@ def main() -> int:
                     sym = dynstr[st_name:end].decode("ascii")
                     assert sym in exported, f"Plugin symbol '{sym}' missing from kPluginSyms"
 
+        # 7. Verify PSRAM PMP protection allows executing PSRAM ELFs when ELF_LOADER_LOAD_PSRAM=y
+        sdk_av = (root / "firmware" / "sdkconfig.avocado").read_text(encoding="utf-8")
+        if "CONFIG_ELF_LOADER_LOAD_PSRAM=y" in sdk_av:
+            assert "CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n" in sdk_av, (
+                "CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n required so ESP32-S31 PMP allows PSRAM X"
+            )
+
     print("PASS: test_apply_overlay")
     return 0
 

@@ -259,7 +259,8 @@ void AvocadoApp::render_apps_drawer_body() {
         {icons::ICON_SETTINGS, "Settings", 7},
     };
     for (size_t pi = 0; pi < installed_plugins_.size(); ++pi) {
-        items.push_back({icons::ICON_GRID, installed_plugins_[pi].name, 1000 + static_cast<int>(pi)});
+        const auto& p = installed_plugins_[pi];
+        items.push_back({plugin_icon_glyph(p.id, p.icon), p.name, 1000 + static_cast<int>(pi)});
     }
 
     // 3x4 grid = 12 crisp icon+name tiles per drawer page; overflows cleanly into additional pages.

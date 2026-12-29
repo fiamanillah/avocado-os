@@ -510,6 +510,7 @@ void AvocadoApp::process_incoming_transfers_tick() {
                 audio_cache_valid_ = false;
                 wallpapers_cache_valid_ = false;
                 sync_rev_.fetch_add(1, std::memory_order_relaxed);
+                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
                 if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
                     show_screen(ScreenId::Calculator, -1, false);
                 }
@@ -1522,7 +1523,9 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             ss.add("{\"id\":\"").add(json_escape(list[i].id))
               .add("\",\"name\":\"").add(json_escape(list[i].name))
               .add("\",\"version\":\"").add(json_escape(list[i].version))
-              .add("\",\"description\":\"").add(json_escape(list[i].description)).add("\"}");
+              .add("\",\"description\":\"").add(json_escape(list[i].description))
+              .add("\",\"icon\":\"").add(json_escape(list[i].icon))
+              .add("\",\"sha256\":\"").add(json_escape(list[i].sha256)).add("\"}");
         }
         ss.ch(']');
         out_body = ss.take();
@@ -1534,6 +1537,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         std::string name = WebDropServer::query_param(target, "name");
         std::string ver = WebDropServer::query_param(target, "version");
         std::string desc = WebDropServer::query_param(target, "description");
+        std::string icon = WebDropServer::query_param(target, "icon");
         std::string sha = lower_ascii(WebDropServer::query_param(target, "sha256"));
         if (!is_valid_sha256_hex(sha)) {
             out_code = 422;
@@ -1544,8 +1548,8 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
         if (ver.empty()) ver = "1.0.0";
         std::string mj = "{\"id\":\"" + json_escape(id) + "\",\"name\":\"" + json_escape(name) +
                          "\",\"version\":\"" + json_escape(ver) + "\",\"description\":\"" +
-                         json_escape(desc) + "\",\"entry\":\"app.elf\",\"sha256\":\"" +
-                         json_escape(sha) + "\"}";
+                         json_escape(desc) + "\",\"icon\":\"" + json_escape(icon) +
+                         "\",\"entry\":\"app.elf\",\"sha256\":\"" + json_escape(sha) + "\"}";
         std::string err;
         if (!PluginManager::install_files(paths_.apps_dir(), id, mj, body, &err)) {
             out_code = 400;

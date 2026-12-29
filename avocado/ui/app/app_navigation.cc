@@ -530,7 +530,7 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     gdrive_dl_pill_lbl_ = nullptr;
     gdrive_dl_sub_lbl_ = nullptr;
     gdrive_dl_row_bar_ = nullptr;
-    if (screen_ == ScreenId::Calculator && id != ScreenId::Calculator) {
+    if (screen_ == ScreenId::Calculator) {
         hal_.close_plugin();
     }
     lv_obj_clean(root_);

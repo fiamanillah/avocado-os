@@ -27,10 +27,6 @@ bool is_valid_riscv32_elf_header(const std::string& elf_bytes) {
     return true;
 }
 
-bool write_temp_file(const std::string& path, const std::string& data) {
-    return write_file_str(path, data);
-}
-
 std::string clean_plugin_id(const std::string& raw) {
     if (raw.find("..") != std::string::npos || raw.find('/') != std::string::npos ||
         raw.find('\\') != std::string::npos) {
@@ -55,11 +51,29 @@ std::string clean_entry_name(const std::string& raw) {
     return raw;
 }
 
-bool read_file_str_local(const std::string& path, std::string& out) {
-    return read_file_str(path, out);
-}
-
 }  // namespace
+
+int PluginManager::compare_semver(const std::string& a, const std::string& b) {
+    auto next_part = [](const std::string& s, size_t& pos) -> int {
+        while (pos < s.size() && (s[pos] == 'v' || s[pos] == 'V' || s[pos] == '.')) ++pos;
+        if (pos >= s.size()) return 0;
+        int val = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            if (val < 100000) val = val * 10 + (s[pos] - '0');
+            ++pos;
+        }
+        while (pos < s.size() && s[pos] != '.') ++pos;
+        return val;
+    };
+    size_t pa = 0, pb = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int va = next_part(a, pa);
+        const int vb = next_part(b, pb);
+        if (va != vb) return (va < vb) ? -1 : 1;
+        if (pa >= a.size() && pb >= b.size()) break;
+    }
+    return 0;
+}
 
 std::vector<PluginInfo> PluginManager::list_installed(const std::string& apps_dir) {
     std::vector<PluginInfo> res;
@@ -74,7 +88,7 @@ std::vector<PluginInfo> PluginManager::list_installed(const std::string& apps_di
         if (id.empty()) continue;
 
         std::string mj;
-        if (!read_file_str_local(dir + "/manifest.json", mj)) continue;
+        if (!read_file_str(dir + "/manifest.json", mj)) continue;
 
         PluginInfo info;
         info.id = id;
@@ -82,6 +96,7 @@ std::vector<PluginInfo> PluginManager::list_installed(const std::string& apps_di
         json_extract_str(mj, "name", info.name);
         json_extract_str(mj, "version", info.version);
         json_extract_str(mj, "description", info.description);
+        json_extract_str(mj, "icon", info.icon);
         json_extract_str(mj, "sha256", info.sha256);
         std::string entry = "app.elf";
         json_extract_str(mj, "entry", entry);
@@ -153,12 +168,12 @@ bool PluginManager::install_files(const std::string& apps_dir, const std::string
     const std::string tmp_mf = pdir + "/manifest.json.tmp";
     const std::string dst_mf = pdir + "/manifest.json";
 
-    if (!write_temp_file(tmp_elf, elf_bytes) || !atomic_replace_file(tmp_elf, dst_elf)) {
+    if (!write_file_str(tmp_elf, elf_bytes) || !atomic_replace_file(tmp_elf, dst_elf)) {
         fs::remove(tmp_elf, ec);
         if (err_out) *err_out = "Failed writing ELF binary";
         return false;
     }
-    if (!write_temp_file(tmp_mf, manifest_json) || !atomic_replace_file(tmp_mf, dst_mf)) {
+    if (!write_file_str(tmp_mf, manifest_json) || !atomic_replace_file(tmp_mf, dst_mf)) {
         fs::remove(tmp_mf, ec);
         if (err_out) *err_out = "Failed writing manifest.json";
         return false;
@@ -188,6 +203,7 @@ std::vector<RemotePluginEntry> PluginManager::parse_catalog_json(const std::stri
         json_extract_str(obj, "name", e.name);
         json_extract_str(obj, "version", e.version);
         json_extract_str(obj, "description", e.description);
+        json_extract_str(obj, "icon", e.icon);
         json_extract_str(obj, "elf_url", e.elf_url);
         json_extract_str(obj, "manifest_url", e.manifest_url);
         json_extract_str(obj, "sha256", e.sha256);
@@ -195,7 +211,7 @@ std::vector<RemotePluginEntry> PluginManager::parse_catalog_json(const std::stri
         if (!e.manifest_url.empty() && !is_https_url(e.manifest_url)) {
             e.manifest_url.clear();
         }
-        if (!e.id.empty() && is_https_url(e.elf_url)) {
+        if (!e.id.empty() && is_https_url(e.elf_url) && is_valid_sha256_hex(e.sha256)) {
             if (e.name.empty()) e.name = e.id;
             out.push_back(std::move(e));
         }

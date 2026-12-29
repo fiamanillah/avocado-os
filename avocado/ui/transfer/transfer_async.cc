@@ -323,33 +323,34 @@ void AvocadoApp::start_plugin_install_async(const RemotePluginEntry& plugin) {
             plugin_job_.done.store(true, std::memory_order_release);
             return;
         }
+        if (!is_valid_sha256_hex(plugin.sha256)) {
+            finish_wifi();
+            plugin_job_.status = "Catalog entry missing valid SHA-256 digest.";
+            plugin_job_.done.store(true, std::memory_order_release);
+            return;
+        }
         std::string mj = "{\"id\":\"" + json_escape(plugin.id) + "\",\"name\":\"" +
                          json_escape(plugin.name) + "\",\"version\":\"" + json_escape(plugin.version) +
-                         "\",\"description\":\"" + json_escape(plugin.description) +
-                         "\",\"entry\":\"app.elf\"";
-        if (is_valid_sha256_hex(plugin.sha256)) mj += ",\"sha256\":\"" + json_escape(plugin.sha256) + "\"";
-        mj += "}";
+                         "\",\"description\":\"" + json_escape(plugin.description) + "\"";
+        if (!plugin.icon.empty()) mj += ",\"icon\":\"" + json_escape(plugin.icon) + "\"";
+        mj += ",\"entry\":\"app.elf\",\"sha256\":\"" + json_escape(plugin.sha256) + "\"}";
         if (!plugin.manifest_url.empty()) {
             auto mr = hal_.http_request("GET", plugin.manifest_url, {{"User-Agent: AvocadoOS"}}, "");
             if (mr.status_code >= 200 && mr.status_code < 300 && !mr.body.empty()) {
                 std::string m_sha;
                 const bool has_m_sha = json_extract_str(mr.body, "sha256", m_sha) && is_valid_sha256_hex(m_sha);
-                if (is_valid_sha256_hex(plugin.sha256)) {
-                    if (has_m_sha && !ct_equal_hex(m_sha, plugin.sha256)) {
-                        finish_wifi();
-                        plugin_job_.status = "Manifest SHA-256 mismatch with catalog.";
-                        plugin_job_.done.store(true, std::memory_order_release);
-                        return;
+                if (has_m_sha && !ct_equal_hex(m_sha, plugin.sha256)) {
+                    finish_wifi();
+                    plugin_job_.status = "Manifest SHA-256 mismatch with catalog.";
+                    plugin_job_.done.store(true, std::memory_order_release);
+                    return;
+                }
+                mj = mr.body;
+                if (!has_m_sha) {
+                    const size_t rb = mj.rfind('}');
+                    if (rb != std::string::npos) {
+                        mj.insert(rb, ",\"sha256\":\"" + json_escape(plugin.sha256) + "\"");
                     }
-                    mj = mr.body;
-                    if (!has_m_sha) {
-                        const size_t rb = mj.rfind('}');
-                        if (rb != std::string::npos) {
-                            mj.insert(rb, ",\"sha256\":\"" + json_escape(plugin.sha256) + "\"");
-                        }
-                    }
-                } else {
-                    mj = mr.body;
                 }
             }
         }

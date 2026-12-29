@@ -126,10 +126,12 @@ public:
         show_screen(ScreenId::Stats);
     }
     void open_plugin_app(const std::string& id) {
+        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
         active_plugin_id_ = id;
         show_screen(ScreenId::Calculator);
     }
     void open_plugin_store() {
+        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
         active_plugin_id_.clear();
         show_screen(ScreenId::Calculator);
     }
