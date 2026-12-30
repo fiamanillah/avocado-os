@@ -151,6 +151,9 @@ void AvocadoApp::detach_all_ui_for_font_swap() {
     }
     if (status_left_badges_) lv_obj_clean(status_left_badges_);
     if (status_right_) lv_obj_clean(status_right_);
+    status_fl_lbl_ = nullptr;
+    status_bat_lbl_ = nullptr;
+    last_status_layout_sig_ = 0xFFFFFFFFu;
     if (clock_label_) lv_obj_set_style_text_font(clock_label_, fallback_sm(), 0);
 }
 
@@ -274,7 +277,10 @@ void AvocadoApp::reload_ui_fonts() {
     if (is_usb_msc_active()) {
         detach_all_ui_for_font_swap();
         free_ui_fonts();
-        refresh_status_bar();
+        status_fl_lbl_ = nullptr;
+    status_bat_lbl_ = nullptr;
+    last_status_layout_sig_ = 0xFFFFFFFFu;
+    refresh_status_bar();
         return;
     }
     auto load_ttf_path = [&](const std::string& full_path, uint32_t size) -> lv_font_t* {
@@ -487,13 +493,6 @@ void AvocadoApp::init_global_chrome() {
     lv_obj_add_event_cb(status_bar_, [](lv_event_t* e) {
         static_cast<AvocadoApp*>(lv_event_get_user_data(e))->toggle_quickbar();
     }, LV_EVENT_CLICKED, this);
-    lv_obj_add_event_cb(status_bar_, [](lv_event_t* e) {
-        auto* app = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-        lv_indev_t* indev = lv_indev_active();
-        if (indev && lv_indev_get_gesture_dir(indev) == LV_DIR_BOTTOM && !app->quickbar_open()) {
-            app->open_quickbar();
-        }
-    }, LV_EVENT_GESTURE, this);
 
     status_left_ = lv_obj_create(status_bar_);
     lv_obj_set_size(status_left_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -537,14 +536,13 @@ void AvocadoApp::init_global_chrome() {
     lv_obj_set_flex_align(status_right_, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(status_right_, 10, 0);
 
-    // Global LVGL pointer tuning: wider scroll/gesture thresholds prevent finger micro-slips
-    // from cancelling quick taps on E-Ink capacitive touch panels.
+    // Global LVGL pointer tuning: low min-velocity avoids resetting slow E-Ink swipes.
     // Fire Tap haptic immediately on finger PRESS (zero delay before EPD refresh!).
     for (lv_indev_t* ind = lv_indev_get_next(nullptr); ind != nullptr; ind = lv_indev_get_next(ind)) {
         if (lv_indev_get_type(ind) == LV_INDEV_TYPE_POINTER) {
             lv_indev_set_scroll_limit(ind, 24);
-            lv_indev_set_gesture_min_distance(ind, 80);
-            lv_indev_set_gesture_min_velocity(ind, 8);
+            lv_indev_set_gesture_min_distance(ind, 72);
+            lv_indev_set_gesture_min_velocity(ind, 2);
             lv_indev_set_long_press_time(ind, 450);
             lv_indev_add_event_cb(ind, [](lv_event_t* e) {
                 auto* app = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
@@ -569,6 +567,14 @@ void AvocadoApp::init_global_chrome() {
                         app->pending_haptic_ = static_cast<int8_t>(HapticEvent::LongPress);
                         app->pending_haptic_source_ = HapticSource::Touch;
                     }
+                } else if (code == LV_EVENT_GESTURE) {
+                    lv_indev_t* indev = static_cast<lv_indev_t*>(lv_event_get_target(e));
+                    if (!indev) return;
+                    const lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+                    if (dir == LV_DIR_TOP || dir == LV_DIR_BOTTOM) {
+                        app->handle_vertical_swipe(dir == LV_DIR_TOP);
+                        lv_indev_wait_release(indev);
+                    }
                 }
             }, LV_EVENT_ALL, this);
         }
@@ -580,16 +586,29 @@ void AvocadoApp::init_global_chrome() {
         lv_indev_t* indev = lv_indev_active();
         if (!indev) return;
         lv_dir_t dir = lv_indev_get_gesture_dir(indev);
-        if (dir == LV_DIR_TOP && app->quickbar_open()) {
-            app->close_quickbar();
-        } else if (app->cfg_.swipe_gestures && !app->quickbar_open() && !app->keyboard_.is_open() &&
-                   !app->library_sheet_open() && app->screen_ != ScreenId::Reader &&
-                   (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT)) {
+        if (app->cfg_.swipe_gestures && !app->quickbar_open() && !app->apps_drawer_open() &&
+            !app->keyboard_.is_open() && !app->library_sheet_open() && app->screen_ != ScreenId::Reader &&
+            (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT)) {
             app->execute_key_action(dir == LV_DIR_LEFT ? KeyAction::NextPage : KeyAction::PrevPage);
         }
     }, LV_EVENT_GESTURE, this);
 
+    status_fl_lbl_ = nullptr;
+    status_bat_lbl_ = nullptr;
+    last_status_layout_sig_ = 0xFFFFFFFFu;
     refresh_status_bar();
+}
+
+void AvocadoApp::handle_vertical_swipe(bool swipe_up) {
+    if (screen_ == ScreenId::Boot || screen_ == ScreenId::Sleep) return;
+    if (keyboard_.is_open() || library_sheet_open() || reader_modal_ != ReaderModal::None) return;
+    if (swipe_up) {
+        if (quickbar_open()) close_quickbar();
+        else if (!apps_drawer_open()) open_apps_menu();
+    } else {
+        if (apps_drawer_open()) close_apps_menu();
+        else if (!quickbar_open()) open_quickbar();
+    }
 }
 
 void AvocadoApp::refresh_status_bar() {
@@ -601,26 +620,67 @@ void AvocadoApp::refresh_status_bar() {
     if (!visible) return;
 
     last_clock_str_ = format_clock();
-    lv_label_set_text(clock_label_, last_clock_str_.c_str());
-    lv_obj_clean(status_left_badges_);
-    lv_obj_clean(status_right_);
+    const char* cur_clk = lv_label_get_text(clock_label_);
+    if (!cur_clk || last_clock_str_ != cur_clk) {
+        lv_label_set_text(clock_label_, last_clock_str_.c_str());
+    }
 
     auto bat = hal_.get_battery();
     auto fl = hal_.get_frontlight();
+    const bool fl_on = (fl.enabled && fl.brightness > 0);
+    const bool audio_open = (audio_player_.is_open() && font_icon_xs_ != nullptr);
+    const bool audio_playing = audio_player_.state().playing;
+    const bool ap_on = hal_.wifi_hotspot_active();
+    const bool wifi_on = hal_.wifi_enabled();
+    const bool wifi_conn = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
+    const uint32_t wifi_code = ap_on ? 3u : (wifi_conn ? 2u : (wifi_on ? 1u : 0u));
+    const bool bt_tx = (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
+    const bool ble_on = hal_.ble_pager_enabled();
+    const bool tlock = hal_.touch_locked();
+    const uint32_t layout_sig =
+        (fl_on ? 1u : 0u) | ((audio_open ? 1u : 0u) << 1) | ((audio_playing ? 1u : 0u) << 2) |
+        (wifi_code << 3) | ((bt_tx ? 1u : 0u) << 5) | ((ble_on ? 1u : 0u) << 6) |
+        ((tlock ? 1u : 0u) << 7) | ((bat.charging ? 1u : 0u) << 8) |
+        ((font_icon_sm_ ? 1u : 0u) << 9) | ((font_icon_xs_ ? 1u : 0u) << 10);
+
+    if (layout_sig == last_status_layout_sig_) {
+        auto set_pct_lbl = [](lv_obj_t* lbl, uint8_t pct) {
+            if (!lbl) return;
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "%u%%", pct);
+            const char* cur = lv_label_get_text(lbl);
+            if (!cur || std::strcmp(cur, buf) != 0) lv_label_set_text(lbl, buf);
+        };
+        set_pct_lbl(status_fl_lbl_, fl.brightness);
+        set_pct_lbl(status_bat_lbl_, bat.percent);
+        return;
+    }
+    last_status_layout_sig_ = layout_sig;
+    status_fl_lbl_ = nullptr;
+    status_bat_lbl_ = nullptr;
+    lv_obj_clean(status_left_badges_);
+    lv_obj_clean(status_right_);
 
     // Balanced LEFT side: Clock + Frontlight% (if on) + Audio mini-pill (if open)
-    if (fl.enabled && fl.brightness > 0) {
+    if (fl_on) {
         if (font_icon_sm_) ui::icon(status_left_badges_, icons::ICON_SUN, font_icon_sm_, ui::ink());
-        lv_obj_t* l = ui::label(status_left_badges_, "", f_sm(), ui::ink());
-        lv_label_set_text_fmt(l, "%u%%", fl.brightness);
+        status_fl_lbl_ = ui::label(status_left_badges_, "", f_sm(), ui::ink());
+        lv_obj_add_event_cb(status_fl_lbl_, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            if (a->status_fl_lbl_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+                a->status_fl_lbl_ = nullptr;
+                a->last_status_layout_sig_ = 0xFFFFFFFFu;
+            }
+        }, LV_EVENT_DELETE, this);
+        lv_label_set_text_fmt(status_fl_lbl_, "%u%%", fl.brightness);
     }
-    if (audio_player_.is_open() && font_icon_xs_) {
+    if (audio_open) {
         lv_obj_t* apill = lv_obj_create(status_left_badges_);
         lv_obj_set_size(apill, LV_SIZE_CONTENT, 34);
         lv_obj_clear_flag(apill, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(apill, LV_OBJ_FLAG_EVENT_BUBBLE);
         lv_obj_add_flag(apill, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-        lv_obj_set_style_bg_color(apill, audio_player_.state().playing ? ui::ink() : ui::paper(), 0);
+        lv_obj_set_style_bg_color(apill, audio_playing ? ui::ink() : ui::paper(), 0);
         lv_obj_set_style_bg_opa(apill, LV_OPA_COVER, 0);
         lv_obj_set_style_border_color(apill, ui::ink(), 0);
         lv_obj_set_style_border_width(apill, 2, 0);
@@ -631,7 +691,7 @@ void AvocadoApp::refresh_status_bar() {
         lv_obj_set_flex_align(apill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(apill, 2, 0);
 
-        lv_color_t fg = audio_player_.state().playing ? ui::paper() : ui::ink();
+        lv_color_t fg = audio_playing ? ui::paper() : ui::ink();
 
         lv_obj_t* open_b = lv_button_create(apill);
         lv_obj_set_size(open_b, 32, 30);
@@ -642,7 +702,7 @@ void AvocadoApp::refresh_status_bar() {
         lv_obj_set_style_border_width(open_b, 0, 0);
         lv_obj_set_style_shadow_width(open_b, 0, 0);
         lv_obj_set_style_pad_all(open_b, 0, 0);
-        lv_obj_center(ui::icon(open_b, audio_player_.state().playing ? icons::ICON_AUDIO_LINES : icons::ICON_HEADPHONES,
+        lv_obj_center(ui::icon(open_b, audio_playing ? icons::ICON_AUDIO_LINES : icons::ICON_HEADPHONES,
                                 font_icon_xs_, fg));
         lv_obj_add_event_cb(open_b, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
@@ -666,11 +726,9 @@ void AvocadoApp::refresh_status_bar() {
     }
 
     // Balanced RIGHT side: Radios (Wi-Fi/AP, BT Audio, BLE) + Battery / Charging indicator
-    if (hal_.wifi_hotspot_active() && font_icon_sm_) {
+    if (ap_on && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_RADIO, font_icon_sm_, ui::ink());
     } else if (font_icon_sm_) {
-        const bool wifi_on = hal_.wifi_enabled();
-        const bool wifi_conn = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
         if (wifi_conn) {
             ui::icon(status_right_, icons::ICON_WIFI, font_icon_sm_, ui::ink());
         } else if (wifi_on) {
@@ -679,13 +737,13 @@ void AvocadoApp::refresh_status_bar() {
             ui::icon(status_right_, icons::ICON_WIFI_OFF, font_icon_sm_, ui::muted());
         }
     }
-    if (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx && font_icon_sm_) {
+    if (bt_tx && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_HEADPHONES, font_icon_sm_, ui::ink());
     }
-    if (hal_.ble_pager_enabled() && font_icon_sm_) {
+    if (ble_on && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_BLUETOOTH, font_icon_sm_, ui::ink());
     }
-    if (hal_.touch_locked() && font_icon_sm_) {
+    if (tlock && font_icon_sm_) {
         ui::icon(status_right_, icons::ICON_LOCK, font_icon_sm_, ui::ink());
     }
     if (bat.charging) {
@@ -703,12 +761,26 @@ void AvocadoApp::refresh_status_bar() {
         lv_obj_set_flex_align(cpill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(cpill, 4, 0);
         if (font_icon_sm_) ui::icon(cpill, icons::ICON_BATTERY_CHARGING, font_icon_sm_, ui::paper());
-        lv_obj_t* bl = ui::label(cpill, "", f_sm(), ui::paper());
-        lv_label_set_text_fmt(bl, "%u%%", bat.percent);
+        status_bat_lbl_ = ui::label(cpill, "", f_sm(), ui::paper());
+        lv_obj_add_event_cb(status_bat_lbl_, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            if (a->status_bat_lbl_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+                a->status_bat_lbl_ = nullptr;
+                a->last_status_layout_sig_ = 0xFFFFFFFFu;
+            }
+        }, LV_EVENT_DELETE, this);
+        lv_label_set_text_fmt(status_bat_lbl_, "%u%%", bat.percent);
     } else {
         if (font_icon_sm_) ui::icon(status_right_, icons::ICON_BATTERY, font_icon_sm_, ui::ink());
-        lv_obj_t* bl = ui::label(status_right_, "", f_sm(), ui::ink());
-        lv_label_set_text_fmt(bl, "%u%%", bat.percent);
+        status_bat_lbl_ = ui::label(status_right_, "", f_sm(), ui::ink());
+        lv_obj_add_event_cb(status_bat_lbl_, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            if (a->status_bat_lbl_ == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+                a->status_bat_lbl_ = nullptr;
+                a->last_status_layout_sig_ = 0xFFFFFFFFu;
+            }
+        }, LV_EVENT_DELETE, this);
+        lv_label_set_text_fmt(status_bat_lbl_, "%u%%", bat.percent);
     }
 }
 

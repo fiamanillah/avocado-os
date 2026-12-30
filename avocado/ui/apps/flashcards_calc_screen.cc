@@ -412,7 +412,7 @@ bool AvocadoApp::uninstall_plugin(const std::string& id, std::string* removed_na
         hal_.close_plugin();
     }
     const bool ok = PluginManager::remove_plugin(paths_.apps_dir(), id);
-    installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+    ensure_installed_plugins(true);
     if (ok && removed_name) *removed_name = label;
     return ok;
 }

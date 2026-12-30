@@ -2,6 +2,191 @@
 
 namespace avocado {
 
+namespace {
+
+struct DrawerItemSpec {
+    std::string key;
+    std::string icon;
+    std::string title;
+    int id = 0;
+    bool hidden = false;
+};
+
+bool is_drawer_key_hidden(const DeviceConfig& cfg, const std::string& key) {
+    return std::find(cfg.drawer_hidden.begin(), cfg.drawer_hidden.end(), key) != cfg.drawer_hidden.end();
+}
+
+std::vector<DrawerItemSpec> build_drawer_items(const DeviceConfig& cfg,
+                                               const std::vector<PluginInfo>& plugins,
+                                               bool include_hidden) {
+    std::vector<DrawerItemSpec> raw = {
+        {"library", icons::ICON_LIBRARY, "Library", 0, false},
+        {"dict", icons::ICON_BOOK_A, "Dictionary", 1, false},
+        {"highlights", icons::ICON_HIGHLIGHTER, "Highlights", 3, false},
+        {"flashcards", icons::ICON_ZAP, "Flashcards", 9, false},
+        {"stats", icons::ICON_FLAME, "Stats", 8, false},
+        {"transfer", icons::ICON_SHARE, "Transfer", 4, false},
+        {"audio", icons::ICON_HEADPHONES, "Audiobooks", 2, false},
+        {"sync", icons::ICON_REFRESH, "Sync", 5, false},
+        {"recorder", icons::ICON_AUDIO_LINES, "Recorder", 6, false},
+        {"plugins", icons::ICON_DOWNLOAD, "Plugins", 10, false},
+        {"settings", icons::ICON_SETTINGS, "Settings", 7, false},
+    };
+    for (size_t pi = 0; pi < plugins.size(); ++pi) {
+        const auto& p = plugins[pi];
+        raw.push_back({"p:" + p.id, plugin_icon_glyph(p.id, p.icon), p.name, 1000 + static_cast<int>(pi), false});
+    }
+    std::vector<bool> used(raw.size(), false);
+    std::vector<DrawerItemSpec> ordered;
+    ordered.reserve(raw.size());
+    for (const auto& k : cfg.drawer_order) {
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (!used[i] && raw[i].key == k) {
+                used[i] = true;
+                ordered.push_back(std::move(raw[i]));
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (!used[i]) ordered.push_back(std::move(raw[i]));
+    }
+    std::vector<DrawerItemSpec> out;
+    out.reserve(ordered.size());
+    for (auto& it : ordered) {
+        it.hidden = is_drawer_key_hidden(cfg, it.key);
+        if (include_hidden || !it.hidden) out.push_back(std::move(it));
+    }
+    return out;
+}
+
+}  // namespace
+
+void AvocadoApp::ensure_installed_plugins(bool force_reload) {
+    std::error_code ec;
+    const auto ft = fs::last_write_time(paths_.apps_dir(), ec);
+    const int64_t cur_mtime = ec ? -2 : static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count());
+    if (force_reload || !plugins_cache_valid_ || cur_mtime != plugins_dir_mtime_) {
+        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+        plugins_cache_valid_ = true;
+        plugins_dir_mtime_ = cur_mtime;
+    }
+}
+
+void AvocadoApp::toggle_drawer_item_hidden(const std::string& key) {
+    auto it = std::find(cfg_.drawer_hidden.begin(), cfg_.drawer_hidden.end(), key);
+    if (it != cfg_.drawer_hidden.end()) cfg_.drawer_hidden.erase(it);
+    else cfg_.drawer_hidden.push_back(key);
+    mark_config_dirty();
+    if (apps_drawer_body_) {
+        lv_obj_clean(apps_drawer_body_);
+        render_apps_drawer_body();
+    } else {
+        refresh_drawer_header();
+    }
+}
+
+void AvocadoApp::move_drawer_item_to(const std::string& src_key, const std::string& dst_key) {
+    if (src_key.empty() || dst_key.empty() || src_key == dst_key) return;
+    const auto full = build_drawer_items(cfg_, installed_plugins_, true);
+    cfg_.drawer_order.clear();
+    cfg_.drawer_order.reserve(full.size());
+    for (const auto& it : full) cfg_.drawer_order.push_back(it.key);
+
+    auto src_it = std::find(cfg_.drawer_order.begin(), cfg_.drawer_order.end(), src_key);
+    auto dst_it = std::find(cfg_.drawer_order.begin(), cfg_.drawer_order.end(), dst_key);
+    if (src_it != cfg_.drawer_order.end() && dst_it != cfg_.drawer_order.end() && src_it != dst_it) {
+        if (src_it < dst_it) std::rotate(src_it, src_it + 1, dst_it + 1);
+        else std::rotate(dst_it, src_it, src_it + 1);
+        mark_config_dirty();
+    }
+    apps_drawer_selected_key_.clear();
+    if (apps_drawer_body_) {
+        lv_obj_clean(apps_drawer_body_);
+        render_apps_drawer_body();
+    } else {
+        refresh_drawer_header();
+    }
+}
+
+std::vector<std::string> AvocadoApp::drawer_visible_keys() const {
+    const auto items = build_drawer_items(cfg_, installed_plugins_, false);
+    std::vector<std::string> keys;
+    keys.reserve(items.size());
+    for (const auto& it : items) keys.push_back(it.key);
+    return keys;
+}
+
+void AvocadoApp::refresh_drawer_header(int visible_count) {
+    const int8_t edit_state = apps_drawer_editing_ ? 1 : 0;
+    if (apps_drawer_edit_btn_ && apps_drawer_edit_rendered_ != edit_state) {
+        apps_drawer_edit_rendered_ = edit_state;
+        lv_obj_remove_style(apps_drawer_edit_btn_, &st_btn_, 0);
+        lv_obj_remove_style(apps_drawer_edit_btn_, &st_btn_solid_, 0);
+        lv_obj_add_style(apps_drawer_edit_btn_, apps_drawer_editing_ ? &st_btn_solid_ : &st_btn_, 0);
+        lv_obj_set_style_border_width(apps_drawer_edit_btn_, 2, 0);
+        lv_obj_set_style_border_color(apps_drawer_edit_btn_, ac_ink(), 0);
+        lv_obj_set_style_radius(apps_drawer_edit_btn_, 16, 0);
+        if (!apps_drawer_edit_icon_ && font_icon_md_) {
+            apps_drawer_edit_icon_ = a_icon(apps_drawer_edit_btn_, icons::ICON_SLIDERS, font_icon_md_, ac_ink());
+            lv_obj_center(apps_drawer_edit_icon_);
+        }
+        if (apps_drawer_edit_icon_) {
+            lv_label_set_text(apps_drawer_edit_icon_,
+                              apps_drawer_editing_ ? icons::ICON_CHECK : icons::ICON_SLIDERS);
+            lv_obj_set_style_text_color(apps_drawer_edit_icon_,
+                                        apps_drawer_editing_ ? ac_paper() : ac_ink(), 0);
+        }
+    }
+    if (apps_drawer_sub_lbl_) {
+        const char* want_sub = nullptr;
+        char cnt_buf[32];
+        if (apps_drawer_editing_) {
+            want_sub = apps_drawer_selected_key_.empty()
+                           ? "Tap tile to move · Tap badge to hide"
+                           : "Tap destination tile to place here";
+        } else {
+            const size_t vis = (visible_count >= 0)
+                                   ? static_cast<size_t>(visible_count)
+                                   : build_drawer_items(cfg_, installed_plugins_, false).size();
+            std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu tools", vis);
+            want_sub = cnt_buf;
+        }
+        const char* cur = lv_label_get_text(apps_drawer_sub_lbl_);
+        if (!cur || std::strcmp(cur, want_sub) != 0) {
+            lv_label_set_text(apps_drawer_sub_lbl_, want_sub);
+        }
+    }
+}
+
+void AvocadoApp::toggle_drawer_edit_mode() {
+    apps_drawer_editing_ = !apps_drawer_editing_;
+    apps_drawer_selected_key_.clear();
+    apps_drawer_confirm_plugin_ = -1;
+    apps_page_ = 0;
+    if (apps_drawer_body_) {
+        lv_obj_clean(apps_drawer_body_);
+        render_apps_drawer_body();
+    } else {
+        refresh_drawer_header();
+    }
+}
+
+void AvocadoApp::reset_drawer_customization() {
+    cfg_.drawer_order.clear();
+    cfg_.drawer_hidden.clear();
+    apps_drawer_selected_key_.clear();
+    apps_page_ = 0;
+    mark_config_dirty();
+    if (apps_drawer_body_) {
+        lv_obj_clean(apps_drawer_body_);
+        render_apps_drawer_body();
+    } else {
+        refresh_drawer_header();
+    }
+}
+
 void AvocadoApp::apps_turn_page(int delta) {
     if (!turn_list_page(apps_page_, apps_total_pages_, delta)) return;
     if (apps_drawer_body_) {
@@ -14,11 +199,19 @@ void AvocadoApp::apps_turn_page(int delta) {
 
 void AvocadoApp::close_apps_menu(bool full_refresh) {
     apps_drawer_confirm_plugin_ = -1;
+    apps_drawer_editing_ = false;
+    apps_drawer_selected_key_.clear();
+    std::vector<std::string>().swap(apps_drawer_keys_);
+    apps_drawer_edit_btn_ = nullptr;
+    apps_drawer_edit_icon_ = nullptr;
+    apps_drawer_edit_rendered_ = -1;
+    apps_drawer_sub_lbl_ = nullptr;
     apps_drawer_body_ = nullptr;
     apps_drawer_sheet_ = nullptr;
     if (apps_drawer_backdrop_) {
         lv_obj_delete(apps_drawer_backdrop_);
         apps_drawer_backdrop_ = nullptr;
+        if (config_dirty_) flush_pending_saves(true);
         if (full_refresh) hal_.request_full_refresh();
     }
 }
@@ -35,9 +228,15 @@ void AvocadoApp::open_apps_menu(int page) {
     }
     apps_drawer_sheet_ = nullptr;
     apps_drawer_body_ = nullptr;
+    apps_drawer_edit_btn_ = nullptr;
+    apps_drawer_edit_icon_ = nullptr;
+    apps_drawer_edit_rendered_ = -1;
+    apps_drawer_sub_lbl_ = nullptr;
+    apps_drawer_editing_ = false;
+    apps_drawer_selected_key_.clear();
     apps_page_ = std::max(0, page);
     apps_drawer_confirm_plugin_ = -1;
-    installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+    ensure_installed_plugins(false);
 
     apps_drawer_backdrop_ = lv_obj_create(lv_layer_top());
     lv_obj_set_size(apps_drawer_backdrop_, kDisplayWidth, kDisplayHeight - kStatusH);
@@ -59,6 +258,10 @@ void AvocadoApp::open_apps_menu(int page) {
             a->apps_drawer_backdrop_ = nullptr;
             a->apps_drawer_sheet_ = nullptr;
             a->apps_drawer_body_ = nullptr;
+            a->apps_drawer_edit_btn_ = nullptr;
+            a->apps_drawer_edit_icon_ = nullptr;
+            a->apps_drawer_edit_rendered_ = -1;
+            a->apps_drawer_sub_lbl_ = nullptr;
         }
     }, LV_EVENT_DELETE, this);
 
@@ -88,7 +291,7 @@ void AvocadoApp::open_apps_menu(int page) {
     lv_obj_set_style_radius(handle, 3, 0);
     lv_obj_set_style_margin_left(handle, (kDisplayWidth - 48 - 68) / 2, 0);
 
-    // Header: Title + readable tool count on left + spacious 56x56 circular Close (X) on right
+    // Header: Title + subtitle on left; Customize (left) + Close [X] (right) buttons
     lv_obj_t* hdr = lv_obj_create(apps_drawer_sheet_);
     lv_obj_set_size(hdr, LV_PCT(100), 66);
     lv_obj_add_style(hdr, &st_flat_, 0);
@@ -97,7 +300,7 @@ void AvocadoApp::open_apps_menu(int page) {
     lv_obj_add_flag(hdr, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
     lv_obj_t* title_col = lv_obj_create(hdr);
-    lv_obj_set_size(title_col, kDisplayWidth - 132, LV_SIZE_CONTENT);
+    lv_obj_set_size(title_col, kDisplayWidth - 200, LV_SIZE_CONTENT);
     lv_obj_align(title_col, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_add_style(title_col, &st_flat_, 0);
     lv_obj_clear_flag(title_col, LV_OBJ_FLAG_SCROLLABLE);
@@ -106,10 +309,16 @@ void AvocadoApp::open_apps_menu(int page) {
     lv_obj_set_style_pad_row(title_col, 2, 0);
     a_label(title_col, "App Drawer", f_lg(), ac_ink());
 
-    char cnt_buf[32];
-    const size_t total_tools = 11 + installed_plugins_.size();
-    std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu tools", total_tools);
-    a_label(title_col, cnt_buf, f_sm(), ac_ink());
+    apps_drawer_sub_lbl_ = a_label(title_col, "", f_sm(), ac_ink());
+
+    apps_drawer_edit_btn_ = lv_button_create(hdr);
+    lv_obj_set_size(apps_drawer_edit_btn_, 56, 56);
+    lv_obj_align(apps_drawer_edit_btn_, LV_ALIGN_RIGHT_MID, -68, 0);
+    lv_obj_set_style_pad_all(apps_drawer_edit_btn_, 0, 0);
+    lv_obj_set_ext_click_area(apps_drawer_edit_btn_, 10);
+    lv_obj_add_event_cb(apps_drawer_edit_btn_, [](lv_event_t* e) {
+        static_cast<AvocadoApp*>(lv_event_get_user_data(e))->toggle_drawer_edit_mode();
+    }, LV_EVENT_CLICKED, this);
 
     lv_obj_t* xbtn = lv_button_create(hdr);
     lv_obj_set_size(xbtn, 56, 56);
@@ -244,23 +453,29 @@ void AvocadoApp::render_apps_drawer_body() {
     lv_obj_t* host = apps_drawer_body_;
     const int content_w = (apps_drawer_backdrop_ != nullptr) ? (kDisplayWidth - 48) : kContentW;
 
-    struct AppTile { std::string icon; std::string title; int id; };
-    std::vector<AppTile> items = {
-        {icons::ICON_LIBRARY, "Library", 0},
-        {icons::ICON_BOOK_A, "Dictionary", 1},
-        {icons::ICON_HIGHLIGHTER, "Highlights", 3},
-        {icons::ICON_ZAP, "Flashcards", 9},
-        {icons::ICON_FLAME, "Stats", 8},
-        {icons::ICON_SHARE, "Transfer", 4},
-        {icons::ICON_HEADPHONES, "Audiobooks", 2},
-        {icons::ICON_REFRESH, "Sync", 5},
-        {icons::ICON_AUDIO_LINES, "Recorder", 6},
-        {icons::ICON_DOWNLOAD, "Plugins", 10},
-        {icons::ICON_SETTINGS, "Settings", 7},
-    };
-    for (size_t pi = 0; pi < installed_plugins_.size(); ++pi) {
-        const auto& p = installed_plugins_[pi];
-        items.push_back({plugin_icon_glyph(p.id, p.icon), p.name, 1000 + static_cast<int>(pi)});
+    const auto items = build_drawer_items(cfg_, installed_plugins_, apps_drawer_editing_);
+    int vis_count = 0;
+    apps_drawer_keys_.clear();
+    apps_drawer_keys_.reserve(items.size());
+    for (const auto& it : items) {
+        apps_drawer_keys_.push_back(it.key);
+        if (!it.hidden) ++vis_count;
+    }
+    refresh_drawer_header(vis_count);
+
+    if (items.empty()) {
+        apps_total_pages_ = 1;
+        apps_page_ = 0;
+        lv_obj_t* empty = lv_obj_create(host);
+        lv_obj_set_size(empty, content_w, 130);
+        lv_obj_add_style(empty, &st_card_, 0);
+        lv_obj_clear_flag(empty, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(empty, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(empty, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(empty, 8, 0);
+        a_label(empty, "All drawer icons hidden", f_md(), ac_ink());
+        a_label(empty, "Tap the customize button above to restore icons.", f_xs(), ac_muted());
+        return;
     }
 
     // 3x4 grid = 12 crisp icon+name tiles per drawer page; overflows cleanly into additional pages.
@@ -270,7 +485,7 @@ void AvocadoApp::render_apps_drawer_body() {
 
     const int gap = 12;
     const int tile_w = (content_w - 2 * gap) / 3;
-    const int tile_h = (apps_total_pages_ > 1) ? 104 : 112;
+    const int tile_h = (apps_total_pages_ > 1 || apps_drawer_editing_) ? 112 : 118;
     const int start_i = apps_page_ * kAppsPerPage;
     const int end_i = std::min(static_cast<int>(items.size()), start_i + kAppsPerPage);
 
@@ -285,28 +500,43 @@ void AvocadoApp::render_apps_drawer_body() {
     for (int i = start_i; i < end_i; ++i) {
         const auto& app = items[static_cast<size_t>(i)];
         const bool is_plugin = (app.id >= 1000);
+        const bool is_moving = apps_drawer_editing_ && (apps_drawer_selected_key_ == app.key);
         const bool selected_plugin =
-            is_plugin && (apps_drawer_confirm_plugin_ == (app.id - 1000));
+            !apps_drawer_editing_ && is_plugin && (apps_drawer_confirm_plugin_ == (app.id - 1000));
+        const bool solid_card = is_moving || selected_plugin;
+
         lv_obj_t* card = lv_button_create(grid);
         lv_obj_set_size(card, tile_w, tile_h);
-        lv_obj_add_style(card, selected_plugin ? &st_btn_solid_ : &st_card_, 0);
-        lv_obj_set_style_border_width(card, 2, 0);
-        lv_obj_set_style_border_color(card, ac_ink(), 0);
+        lv_obj_add_style(card, solid_card ? &st_btn_solid_ : &st_card_, 0);
+        if (apps_drawer_editing_ && app.hidden && !solid_card) {
+            lv_obj_set_style_bg_color(card, lv_color_hex(0xEEEEEE), 0);
+            lv_obj_set_style_border_width(card, 1, 0);
+            lv_obj_set_style_border_color(card, lv_color_hex(0x9A9A9A), 0);
+        } else {
+            lv_obj_set_style_border_width(card, is_moving ? 3 : 2, 0);
+            lv_obj_set_style_border_color(card, ac_ink(), 0);
+        }
         lv_obj_set_style_radius(card, 14, 0);
-        lv_obj_set_style_pad_ver(card, 14, 0);
-        lv_obj_set_style_pad_hor(card, 10, 0);
+        lv_obj_set_style_pad_ver(card, 10, 0);
+        lv_obj_set_style_pad_hor(card, 8, 0);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(card, 10, 0);
+        lv_obj_set_style_pad_row(card, 6, 0);
 
-        const lv_color_t fg = selected_plugin ? ac_paper() : ac_ink();
+        const lv_color_t fg = solid_card ? ac_paper()
+                              : (apps_drawer_editing_ && app.hidden) ? lv_color_hex(0x707070)
+                                                                     : ac_ink();
 
         lv_obj_t* badge = lv_obj_create(card);
-        lv_obj_set_size(badge, 50, 50);
+        lv_obj_set_size(badge, 46, 46);
         lv_obj_add_style(badge, &st_row_, 0);
-        lv_obj_set_style_bg_color(badge, selected_plugin ? ac_ink() : lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_border_color(badge, selected_plugin ? ac_paper() : ac_ink(), 0);
+        lv_obj_set_style_bg_color(badge, solid_card ? ac_ink() : lv_color_hex(0xF3F3F3), 0);
+        lv_obj_set_style_border_width(badge, solid_card ? 2 : 1, 0);
+        lv_obj_set_style_border_color(
+            badge,
+            solid_card ? ac_paper() : (app.hidden && apps_drawer_editing_ ? lv_color_hex(0xA8A8A8) : lv_color_hex(0xCCCCCC)),
+            0);
         lv_obj_set_style_radius(badge, 12, 0);
         lv_obj_set_style_pad_all(badge, 0, 0);
         lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
@@ -318,46 +548,99 @@ void AvocadoApp::render_apps_drawer_body() {
         lv_obj_set_width(t_l, tile_w - 16);
         lv_obj_set_style_text_align(t_l, LV_TEXT_ALIGN_CENTER, 0);
 
-        lv_obj_set_user_data(card, reinterpret_cast<void*>(static_cast<intptr_t>(app.id)));
-        lv_obj_add_event_cb(card, [](lv_event_t* e) {
-            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-            int aid = static_cast<int>(reinterpret_cast<intptr_t>(
-                lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-            a->close_apps_menu(false);
-            if (aid >= 1000) {
-                const size_t pi = static_cast<size_t>(aid - 1000);
-                if (pi < a->installed_plugins_.size()) {
-                    a->open_plugin_app(a->installed_plugins_[pi].id);
+        if (apps_drawer_editing_) {
+            lv_obj_t* vis_b = lv_button_create(card);
+            lv_obj_add_flag(vis_b, LV_OBJ_FLAG_FLOATING);
+            lv_obj_set_size(vis_b, 32, 28);
+            lv_obj_align(vis_b, LV_ALIGN_TOP_RIGHT, 2, -2);
+            lv_obj_add_style(vis_b, !app.hidden ? &st_btn_solid_ : &st_row_, 0);
+            lv_obj_set_style_border_color(vis_b, ac_ink(), 0);
+            lv_obj_set_style_border_width(vis_b, 2, 0);
+            lv_obj_set_style_radius(vis_b, 8, 0);
+            lv_obj_set_style_pad_all(vis_b, 0, 0);
+            lv_obj_set_ext_click_area(vis_b, 8);
+            lv_obj_clear_flag(vis_b, LV_OBJ_FLAG_EVENT_BUBBLE);
+            if (font_icon_xs_) {
+                lv_obj_center(a_icon(vis_b, !app.hidden ? icons::ICON_CHECK : icons::ICON_MINUS,
+                                     font_icon_xs_, !app.hidden ? ac_paper() : ac_ink()));
+            }
+            lv_obj_set_user_data(vis_b, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+            lv_obj_add_event_cb(vis_b, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                const size_t idx = reinterpret_cast<size_t>(
+                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                if (idx < a->apps_drawer_keys_.size()) {
+                    const std::string k = a->apps_drawer_keys_[idx];
+                    a->toggle_drawer_item_hidden(k);
                 }
-                return;
-            }
-            switch (aid) {
-                case 0: a->request_open_library(); break;
-                case 1: a->open_dictionary_app(); break;
-                case 2: a->show_screen(ScreenId::Audiobooks); break;
-                case 3: a->open_highlights_app(0); break;
-                case 4: a->open_transfer_mode(0); break;
-                case 5: a->open_reading_sync(); break;
-                case 6: a->open_recorder_app(); break;
-                case 7: a->show_screen(ScreenId::Settings); break;
-                case 8: a->open_stats_app(0); break;
-                case 9: a->open_flashcards_app(false); break;
-                case 10: a->open_plugin_store(); break;
-                default: break;
-            }
-        }, LV_EVENT_SHORT_CLICKED, this);
+            }, LV_EVENT_CLICKED, this);
 
-        if (is_plugin) {
+            lv_obj_set_user_data(card, reinterpret_cast<void*>(static_cast<uintptr_t>(i)));
+            lv_obj_add_event_cb(card, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                const size_t idx = reinterpret_cast<size_t>(
+                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                if (idx >= a->apps_drawer_keys_.size()) return;
+                const std::string key = a->apps_drawer_keys_[idx];
+                if (a->apps_drawer_selected_key_.empty()) {
+                    a->apps_drawer_selected_key_ = key;
+                    if (a->apps_drawer_body_) {
+                        lv_obj_clean(a->apps_drawer_body_);
+                        a->render_apps_drawer_body();
+                    }
+                } else if (a->apps_drawer_selected_key_ == key) {
+                    a->apps_drawer_selected_key_.clear();
+                    if (a->apps_drawer_body_) {
+                        lv_obj_clean(a->apps_drawer_body_);
+                        a->render_apps_drawer_body();
+                    }
+                } else {
+                    const std::string src = a->apps_drawer_selected_key_;
+                    a->move_drawer_item_to(src, key);
+                }
+            }, LV_EVENT_CLICKED, this);
+        } else {
+            lv_obj_set_user_data(card, reinterpret_cast<void*>(static_cast<intptr_t>(app.id)));
             lv_obj_add_event_cb(card, [](lv_event_t* e) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 int aid = static_cast<int>(reinterpret_cast<intptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->apps_drawer_confirm_plugin_ = (aid >= 1000) ? (aid - 1000) : -1;
-                if (a->apps_drawer_body_) {
-                    lv_obj_clean(a->apps_drawer_body_);
-                    a->render_apps_drawer_body();
+                a->close_apps_menu(false);
+                if (aid >= 1000) {
+                    const size_t pi = static_cast<size_t>(aid - 1000);
+                    if (pi < a->installed_plugins_.size()) {
+                        a->open_plugin_app(a->installed_plugins_[pi].id);
+                    }
+                    return;
                 }
-            }, LV_EVENT_LONG_PRESSED, this);
+                switch (aid) {
+                    case 0: a->request_open_library(); break;
+                    case 1: a->open_dictionary_app(); break;
+                    case 2: a->show_screen(ScreenId::Audiobooks); break;
+                    case 3: a->open_highlights_app(0); break;
+                    case 4: a->open_transfer_mode(0); break;
+                    case 5: a->open_reading_sync(); break;
+                    case 6: a->open_recorder_app(); break;
+                    case 7: a->show_screen(ScreenId::Settings); break;
+                    case 8: a->open_stats_app(0); break;
+                    case 9: a->open_flashcards_app(false); break;
+                    case 10: a->open_plugin_store(); break;
+                    default: break;
+                }
+            }, LV_EVENT_SHORT_CLICKED, this);
+
+            if (is_plugin) {
+                lv_obj_add_event_cb(card, [](lv_event_t* e) {
+                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                    int aid = static_cast<int>(reinterpret_cast<intptr_t>(
+                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+                    a->apps_drawer_confirm_plugin_ = (aid >= 1000) ? (aid - 1000) : -1;
+                    if (a->apps_drawer_body_) {
+                        lv_obj_clean(a->apps_drawer_body_);
+                        a->render_apps_drawer_body();
+                    }
+                }, LV_EVENT_LONG_PRESSED, this);
+            }
         }
     }
 
@@ -413,8 +696,8 @@ void AvocadoApp::render_apps_drawer_body() {
         }, LV_EVENT_CLICKED, this);
     }
 
-    // Show compact page controls ONLY when >3 SD plugins overflow page 1
-    if (apps_total_pages_ > 1) {
+    // Show compact page controls or Reset Default pill in customize mode
+    if (apps_total_pages_ > 1 || apps_drawer_editing_) {
         lv_obj_t* pfoot = lv_obj_create(host);
         lv_obj_set_size(pfoot, content_w, 48);
         lv_obj_add_style(pfoot, &st_flat_, 0);
@@ -422,7 +705,7 @@ void AvocadoApp::render_apps_drawer_body() {
 
         auto mk_ap = [&](const char* txt, bool en, lv_align_t al, int delta) {
             lv_obj_t* b = lv_button_create(pfoot);
-            lv_obj_set_size(b, 128, 40);
+            lv_obj_set_size(b, 120, 40);
             lv_obj_align(b, al, 0, 0);
             lv_obj_add_style(b, en ? &st_btn_ : &st_row_, 0);
             lv_obj_set_style_border_color(b, en ? ac_ink() : lv_color_hex(0xC2C2C2), 0);
@@ -441,16 +724,32 @@ void AvocadoApp::render_apps_drawer_body() {
                 lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
             }
         };
-        mk_ap("< Prev", apps_page_ > 0, LV_ALIGN_LEFT_MID, -1);
-        char pbuf[32];
-        std::snprintf(pbuf, sizeof(pbuf), "Page %d / %d", apps_page_ + 1, apps_total_pages_);
-        lv_obj_align(a_label(pfoot, pbuf, f_sm(), ac_ink()), LV_ALIGN_CENTER, 0, 0);
-        mk_ap("Next >", apps_page_ + 1 < apps_total_pages_, LV_ALIGN_RIGHT_MID, +1);
+        if (apps_total_pages_ > 1) {
+            mk_ap("< Prev", apps_page_ > 0, LV_ALIGN_LEFT_MID, -1);
+            mk_ap("Next >", apps_page_ + 1 < apps_total_pages_, LV_ALIGN_RIGHT_MID, +1);
+        }
+        if (apps_drawer_editing_) {
+            lv_obj_t* rst = lv_button_create(pfoot);
+            lv_obj_set_size(rst, 140, 40);
+            lv_obj_align(rst, LV_ALIGN_CENTER, 0, 0);
+            lv_obj_add_style(rst, &st_btn_, 0);
+            lv_obj_set_style_radius(rst, 20, 0);
+            lv_obj_set_style_pad_all(rst, 0, 0);
+            lv_obj_center(a_label(rst, "Reset Default", f_xs(), ac_ink()));
+            lv_obj_add_event_cb(rst, [](lv_event_t* e) {
+                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                a->reset_drawer_customization();
+            }, LV_EVENT_CLICKED, this);
+        } else {
+            char pbuf[32];
+            std::snprintf(pbuf, sizeof(pbuf), "Page %d / %d", apps_page_ + 1, apps_total_pages_);
+            lv_obj_align(a_label(pfoot, pbuf, f_sm(), ac_ink()), LV_ALIGN_CENTER, 0, 0);
+        }
     }
 }
 
 void AvocadoApp::render_apps_menu() {
-    installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+    ensure_installed_plugins(false);
     char ameta[32];
     std::snprintf(ameta, sizeof(ameta), "%zu tools", 11 + installed_plugins_.size());
     build_title_bar(root_, "App Drawer", ameta);

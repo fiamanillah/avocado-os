@@ -470,14 +470,14 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
                 plugins_page_ = 0;
             }
             if (plugin_job_.kind == 1 && plugin_job_.ok) {
-                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+                ensure_installed_plugins(true);
                 haptic(HapticEvent::Confirm, HapticSource::Any);
             }
             if (!plugin_job_.status.empty()) plugin_status_ = plugin_job_.status;
             if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
                 show_screen(ScreenId::Calculator, -1, false);
             } else if (apps_drawer_open() && apps_drawer_body_) {
-                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+                ensure_installed_plugins(false);
                 lv_obj_clean(apps_drawer_body_);
                 render_apps_drawer_body();
             }

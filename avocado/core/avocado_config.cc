@@ -47,6 +47,28 @@ void parse_paired_devices(const std::string& paired_ser, DeviceConfig& c) {
     }
 }
 
+std::string join_csv(const std::vector<std::string>& items) {
+    std::string out;
+    for (const auto& s : items) {
+        if (s.empty()) continue;
+        if (!out.empty()) out.push_back(',');
+        out += s;
+    }
+    return out;
+}
+
+void split_csv(const std::string& raw, std::vector<std::string>& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+        if (!tok.empty()) out.push_back(std::move(tok));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+}
+
 }  // namespace
 
 #ifdef AVOCADO_TARGET_ESP32S31
@@ -184,6 +206,8 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
       .fmt("  \"charge_limit_ma\": %u,\n", static_cast<unsigned>(c.charge_limit_ma))
       .fmt("  \"daily_goal_min\": %u,\n", static_cast<unsigned>(c.daily_goal_min))
       .fmt("  \"yearly_book_goal\": %u,\n", static_cast<unsigned>(c.yearly_book_goal))
+      .add("  \"drawer_order\": \"").add(json_escape(join_csv(c.drawer_order))).add("\",\n")
+      .add("  \"drawer_hidden\": \"").add(json_escape(join_csv(c.drawer_hidden))).add("\",\n")
       .add("  \"current_book_path\": \"").add(json_escape(c.current_book_path)).add("\"\n}\n");
     const std::string& payload = f.str();
     FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -400,6 +424,9 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     if (extract_int(j, "charge_limit_ma", v)) c.charge_limit_ma = (v <= 500) ? 500 : 1000;
     if (extract_int(j, "daily_goal_min", v)) c.daily_goal_min = static_cast<uint16_t>(std::clamp(v, 5, 240));
     if (extract_int(j, "yearly_book_goal", v)) c.yearly_book_goal = static_cast<uint16_t>(std::clamp(v, 1, 365));
+    std::string csv_tmp;
+    if (extract_str(j, "drawer_order", csv_tmp)) split_csv(csv_tmp, c.drawer_order);
+    if (extract_str(j, "drawer_hidden", csv_tmp)) split_csv(csv_tmp, c.drawer_hidden);
     extract_str(j, "current_book_path", c.current_book_path);
     if (cfg_ver < 4 || migrated_secrets) {
         save_device_config(settings_dir, c);

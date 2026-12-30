@@ -17,6 +17,25 @@
 
 ---
 
+## [v0.8.56] — 2026-12-30
+- **Agent / Author**: Antigravity
+- **Summary**: Updated Power Off pill badge (removed top header), refined Reading Stats & Minimal Avocado styling, added App Drawer customize mode (reorder & show/hide persisted in config), reordered Quick Controls 4×3 grid, enabled global vertical swipes, added 2-column System & About layout, and hardened cross-app RAM cleanup.
+- **Changes**:
+  - Updated `sleep_screen.cc` & `home_screen.cc`: removed `top_pill` / `"POWERED OFF"` header on Power Off in favor of a single high-contrast bottom pill badge (`POWERED OFF · Hold Power to turn on`); refined Lock Screen Styles 2 (`Reading Stats`) & 3 (`Minimal Avocado`) plus Home Reading Stats progress bar contrast & daily percentage header.
+  - Added `drawer_order` / `drawer_hidden` persistence in `avocado_config.h`/`.cc` and a Customize button (`ICON_SLIDERS`/`ICON_CHECK`) left of Close `[X]` in `apps_menu_screen.cc` with tap-to-move (`std::rotate`) and badge visibility toggles.
+  - Rearranged `quickbar_overlay.cc` 4×3 buttons into logical groups (Radios/Power -> Display/Touch -> Apps/Sleep); converted `render_about_settings()` in `settings_system.cc` to a 2-column spec grid + 2-column OTA button row.
+  - Added global `LV_DIR_BOTTOM` / `LV_DIR_TOP` vertical swipe handling (`min_velocity=2`, `min_distance=72`) in `app_fonts_chrome.cc` (`handle_vertical_swipe`) and released screen vectors, StarDict handle, and unpinned `CoverCache` RAM across app transitions in `app_navigation.cc` & `esp_hal_plugin.cc` (preserving background audiobook playback).
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `avocado/core/avocado_config.h`, `avocado/core/avocado_config.cc`, `avocado/ui/avocado_app.h`, `avocado/ui/apps/apps_menu_screen.cc`, `avocado/ui/home/sleep_screen.cc`, `avocado/ui/home/home_screen.cc`, `avocado/ui/quickbar/quickbar_overlay.cc`, `avocado/ui/settings/settings_system.cc`, `avocado/ui/app/app_fonts_chrome.cc`, `avocado/ui/app/app_navigation.cc`, `firmware/overlay/main/hal/esp_hal_plugin.cc`, `tests/ui/test_app_refresh.cc`
+- **Verification**: `python3 tests/firmware/test_apply_overlay.py`, `make test`, `make test-asan`, `./firmware/tools/build_firmware.sh`.
+- **Audit Polish (All 12 Findings)**:
+  - Fixed cropped App Drawer icon badges (`apps_menu_screen.cc`) by removing the undersized `inner` wrapper, tuning 3x4 card height (`112–118 px`) + clean `46x46` icon chips + `LV_OBJ_FLAG_FLOATING` visibility badges, syncing header count in `render_apps_drawer_body()`, shrinking `apps_drawer_keys_` on close, and adding `"Reset Default"` in customize mode.
+  - Unified vertical swipe handling (`on_top_swipe_down()` -> `handle_vertical_swipe(false)`, removed duplicate `top_tracking` in `lv_adapter_epdiy_touch.cc`).
+  - Reorganized `display_settings_screen.cc` into compact `Light & Screen` / `Quality & Panel` tabs with accurate Lock Screen names (`Reading Stats`, `Avocado`), removed no-op `"Auto-off (hw)"` row, and extracted `sync_pill_group` / `sync_stepper_box`.
+  - Fixed SC7A20H sensor power & orientation (`Accelerometer_SetReadingTracking(false, false)` on `enter_sleep()`, `sync_accel_tracking()` on `exit_sleep()`, 1500 ms face-down poll, orientation-aware tilt axis in `poll_accel_gesture()`, and 5 s battery gauge I2C failure backoff in `esp_hal_system.cc`).
+  - Reclaimed Reader chapter/hitbox/font RAM when switching to plugins, eliminated double chapter parse on cross-chapter EPUB links (`handle_reader_link_tap()`), and extracted shared `chapter_page_has_highlight()`.
+  - Redesigned `Date & Time` (`settings_system.cc`) into 3 compact cards (Hero clock + `24h`/`12h` toggle, Timezone + `Wi-Fi NTP Sync`, and 2×3 Manual Clock RTC grid) with `DateTimeUiRefs` in-place updates; kept Reader footnote `Back` pill persistent across page turns (`reader_engine.cc`); replaced `"[LOCK]"` text in the Reader top bar with `icons::ICON_LOCK` (`reader_screen.cc`).
+  - Fixed post-audit reliability & lean findings: auto-reopened active book on `Back` to `Reader` after plugin RAM cleanup (`app_navigation.cc`), preserved `book_prog_` during footnote `Back`-stack reading (`reader_engine.cc`), kept Quickbar navigation to Apps/Settings unlocked with synced top-bar lock icon (`quickbar_overlay.cc`), cached `/apps/` plugin scans with directory-mtime guard (`apps_menu_screen.cc`), replaced Home full sort with `std::partial_sort` top-4 (`home_screen.cc`), diffed global status bar & Date/Time/Display updates in place (`app_fonts_chrome.cc`, `display_settings_screen.cc`, `settings_system.cc`), and extracted shared `ui::progress_bar`, `evict_page_cache_except`, and `find_page_cache_victim`.
+
 ## [v0.8.55] — 2026-12-30
 - **Agent / Author**: Antigravity
 - **Summary**: Completed plugin ecosystem audit fixes (v1.1.0 `Tasks` incremental toggle & O(1) append, HAL prompt/session isolation, atomic rollback install, Store/Drawer cleanup, Android `icon` propagation, shared `plugin.mk`, and expanded tests).

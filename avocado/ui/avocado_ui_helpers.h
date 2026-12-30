@@ -37,6 +37,9 @@ lv_obj_t* toggle_pill(lv_obj_t* parent, bool on, const lv_font_t* font,
 
 lv_obj_t* section_header(lv_obj_t* parent, const char* title, const lv_font_t* font, int w);
 
+lv_obj_t* progress_bar(lv_obj_t* parent, int w, int h, int value, int radius,
+                       lv_color_t track_bg, lv_color_t border_col);
+
 std::string format_mmss(int sec);
 std::string format_bytes_short(uint64_t bytes, bool include_gb = false);
 

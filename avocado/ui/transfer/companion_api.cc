@@ -510,7 +510,7 @@ void AvocadoApp::process_incoming_transfers_tick() {
                 audio_cache_valid_ = false;
                 wallpapers_cache_valid_ = false;
                 sync_rev_.fetch_add(1, std::memory_order_relaxed);
-                installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+                ensure_installed_plugins(true);
                 if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
                     show_screen(ScreenId::Calculator, -1, false);
                 }

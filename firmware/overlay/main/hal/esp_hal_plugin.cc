@@ -74,7 +74,8 @@ std::mutex s_plugin_mu;
 void close_plugin_locked() {
     s_plugin.loaded.store(false, std::memory_order_release);
     s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
-    s_plugin.data_path.clear();
+    std::string().swap(s_plugin.data_path);
+    s_plugin.api = {};
     if (s_plugin.container) {
         lv_obj_t* c = s_plugin.container;
         s_plugin.container = nullptr;

@@ -109,12 +109,14 @@ namespace {
 struct FormattedStatusSlot {
     const char* ic = nullptr;
     const char* ic2 = nullptr;
+    bool force_ic2 = false;
     std::string txt;
     bool is_long_title = false;
 };
 
 FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& title,
                                                const std::string& chapter, const std::string& clock_str,
+                                               bool touch_locked,
                                                int cur_page, size_t total_pages, uint8_t progress_pct,
                                                int mins_left, const BatteryState& bat,
                                                const FrontlightState& fl, bool wifi_on, bool wifi_connected,
@@ -131,6 +133,8 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
             break;
         case StatusSlot::Clock:
             out.ic = icons::ICON_CLOCK;
+            out.ic2 = touch_locked ? icons::ICON_LOCK : nullptr;
+            out.force_ic2 = touch_locked;
             out.txt = clock_str;
             break;
         case StatusSlot::Page:
@@ -174,6 +178,39 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
         default: break;
     }
     return out;
+}
+
+template <typename IconFn, typename LabelFn, typename ComplexFn>
+void populate_status_zone(lv_obj_t* item, StatusSlot s, const FormattedStatusSlot& fmt,
+                          bool show_icons, bool show_text, const lv_font_t* ic_f,
+                          const lv_font_t* txt_f, lv_color_t fg, int mw, lv_text_align_t align,
+                          ReaderStatusZoneWidgets* zw, IconFn&& mk_icon, LabelFn&& mk_lbl,
+                          ComplexFn&& mk_complex) {
+    lv_obj_t* w_ic1 = nullptr;
+    lv_obj_t* w_ic2 = nullptr;
+    lv_obj_t* w_lbl = nullptr;
+    if (show_icons && fmt.ic && ic_f) w_ic1 = mk_icon(item, fmt.ic, ic_f, fg);
+    if ((show_icons || fmt.force_ic2) && fmt.ic2 && ic_f) w_ic2 = mk_icon(item, fmt.ic2, ic_f, fg);
+    const bool render_txt = (s == StatusSlot::WifiAndBat) ? (show_text || !show_icons)
+                                                          : (show_text || fmt.ic == nullptr);
+    if (render_txt && !fmt.txt.empty()) {
+        if (fmt.is_long_title || needs_complex_shaping(fmt.txt)) {
+            lv_obj_t* tw = mk_complex(item, fmt.txt.c_str(), txt_f, fg, mw, 1, align);
+            if (!needs_complex_shaping(fmt.txt)) w_lbl = tw;
+        } else {
+            w_lbl = mk_lbl(item, fmt.txt.c_str(), txt_f, fg);
+        }
+    }
+    if (zw) {
+        zw->ic1 = w_ic1;
+        zw->ic2 = w_ic2;
+        zw->lbl = w_lbl;
+        zw->max_w = mw;
+        zw->align = align;
+        zw->last_ic1 = fmt.ic;
+        zw->last_ic2 = fmt.ic2;
+        zw->last_txt = fmt.txt;
+    }
 }
 
 }  // namespace
@@ -229,7 +266,8 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
     const int mins_left = estimate_minutes_left(rem_pages);
     const std::string title_str = book_.is_open() ? book_.meta().title : cfg_.current_book_title;
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
-    const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
+    const std::string clk_str = format_clock();
+    const bool touch_locked = hal_.touch_locked();
     const bool wifi_on = hal_.wifi_enabled();
     const bool wifi_connected = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
@@ -255,7 +293,8 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
         StatusSlot s = zones[static_cast<size_t>(zi)];
         if (s == StatusSlot::None) continue;
 
-        auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, cur_page_, cur_pages_.size(),
+        auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, touch_locked,
+                                              cur_page_, cur_pages_.size(),
                                               cfg_.current_book_progress, mins_left, bat, fl, wifi_on,
                                               wifi_connected, bt_on);
 
@@ -271,38 +310,16 @@ lv_obj_t* AvocadoApp::render_reader_status_line(lv_obj_t* parent, const std::arr
         lv_obj_set_flex_align(item, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(item, 5, 0);
 
-        lv_obj_t* w_ic1 = nullptr;
-        lv_obj_t* w_ic2 = nullptr;
-        lv_obj_t* w_lbl = nullptr;
         const int mw = (zi == 1) ? center_max_w : side_max_w;
-
-        if (s == StatusSlot::WifiAndBat) {
-            if (show_icons && fmt.ic && ic_f) w_ic1 = r_icon(item, fmt.ic, ic_f, fg);
-            if (show_icons && fmt.ic2 && ic_f) w_ic2 = r_icon(item, fmt.ic2, ic_f, fg);
-            if (show_text || !show_icons) w_lbl = r_label(item, fmt.txt.c_str(), txt_f, fg);
-        } else {
-            if (show_icons && fmt.ic && ic_f) w_ic1 = r_icon(item, fmt.ic, ic_f, fg);
-            const bool render_txt = show_text || (fmt.ic == nullptr);
-            if (render_txt && !fmt.txt.empty()) {
-                if (fmt.is_long_title || needs_complex_shaping(fmt.txt)) {
-                    lv_obj_t* tw = make_ui_text(item, fmt.txt.c_str(), txt_f, fg, mw, 1, taligns[zi]);
-                    if (!needs_complex_shaping(fmt.txt)) w_lbl = tw;
-                } else {
-                    w_lbl = r_label(item, fmt.txt.c_str(), txt_f, fg);
-                }
-            }
-        }
-        if (out_zones) {
-            out_zones[zi].box = item;
-            out_zones[zi].ic1 = w_ic1;
-            out_zones[zi].ic2 = w_ic2;
-            out_zones[zi].lbl = w_lbl;
-            out_zones[zi].max_w = mw;
-            out_zones[zi].align = taligns[zi];
-            out_zones[zi].last_ic1 = fmt.ic;
-            out_zones[zi].last_ic2 = fmt.ic2;
-            out_zones[zi].last_txt = std::move(fmt.txt);
-        }
+        ReaderStatusZoneWidgets* zw_out = out_zones ? &out_zones[zi] : nullptr;
+        if (zw_out) zw_out->box = item;
+        populate_status_zone(
+            item, s, fmt, show_icons, show_text, ic_f, txt_f, fg, mw, taligns[zi], zw_out,
+            [&](lv_obj_t* p, const char* g, const lv_font_t* f, lv_color_t c) { return r_icon(p, g, f, c); },
+            [&](lv_obj_t* p, const char* t, const lv_font_t* f, lv_color_t c) { return r_label(p, t, f, c); },
+            [&](lv_obj_t* p, const char* t, const lv_font_t* f, lv_color_t c, int w, int lines, lv_text_align_t a) {
+                return make_ui_text(p, t, f, c, w, lines, a);
+            });
     }
     sync_glyph_aa_mode();
     return bar;
@@ -327,7 +344,8 @@ void AvocadoApp::refresh_reader_status_line(const std::array<StatusSlot, 3>& zon
     const int mins_left = estimate_minutes_left(rem_pages);
     const std::string title_str = book_.is_open() ? book_.meta().title : cfg_.current_book_title;
     const std::string ch_str = book_.is_open() ? reader_current_chapter_title() : "Chapter 1";
-    const std::string clk_str = hal_.touch_locked() ? (format_clock() + " [LOCK]") : format_clock();
+    const std::string clk_str = format_clock();
+    const bool touch_locked = hal_.touch_locked();
     const bool wifi_on = hal_.wifi_enabled();
     const bool wifi_connected = wifi_on && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
     const bool bt_on = (hal_.ble_pager_enabled() || hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
@@ -335,9 +353,27 @@ void AvocadoApp::refresh_reader_status_line(const std::array<StatusSlot, 3>& zon
     for (int zi = 0; zi < 3; ++zi) {
         const StatusSlot s = zones[static_cast<size_t>(zi)];
         if (s == StatusSlot::None || !zw[zi].box) continue;
-        auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, cur_page_, cur_pages_.size(),
+        auto fmt = format_status_slot_content(s, title_str, ch_str, clk_str, touch_locked,
+                                              cur_page_, cur_pages_.size(),
                                               cfg_.current_book_progress, mins_left, bat, fl, wifi_on,
                                               wifi_connected, bt_on);
+        const bool ic1_vis_changed = ((show_icons && fmt.ic != nullptr && ic_f != nullptr) != (zw[zi].ic1 != nullptr));
+        const bool ic2_vis_changed = (((show_icons || fmt.force_ic2) && fmt.ic2 != nullptr && ic_f != nullptr) != (zw[zi].ic2 != nullptr));
+        const bool txt_changed = (fmt.txt != zw[zi].last_txt);
+        const bool complex_now = needs_complex_shaping(fmt.txt);
+        if (ic1_vis_changed || ic2_vis_changed || (txt_changed && (!zw[zi].lbl || complex_now))) {
+            ui_shaper_.set_monochrome(interactive ? !reader_aa_enabled() : !ui_aa_enabled());
+            lv_obj_clean(zw[zi].box);
+            populate_status_zone(
+                zw[zi].box, s, fmt, show_icons, show_text, ic_f, txt_f, fg, zw[zi].max_w, zw[zi].align, &zw[zi],
+                [&](lv_obj_t* p, const char* g, const lv_font_t* f, lv_color_t c) { return r_icon(p, g, f, c); },
+                [&](lv_obj_t* p, const char* t, const lv_font_t* f, lv_color_t c) { return r_label(p, t, f, c); },
+                [&](lv_obj_t* p, const char* t, const lv_font_t* f, lv_color_t c, int w, int lines, lv_text_align_t a) {
+                    return make_ui_text(p, t, f, c, w, lines, a);
+                });
+            sync_glyph_aa_mode();
+            continue;
+        }
         if (zw[zi].ic1 && fmt.ic && fmt.ic != zw[zi].last_ic1) {
             lv_label_set_text(zw[zi].ic1, fmt.ic);
             zw[zi].last_ic1 = fmt.ic;
@@ -346,32 +382,8 @@ void AvocadoApp::refresh_reader_status_line(const std::array<StatusSlot, 3>& zon
             lv_label_set_text(zw[zi].ic2, fmt.ic2);
             zw[zi].last_ic2 = fmt.ic2;
         }
-        if (fmt.txt != zw[zi].last_txt) {
-            const bool complex_now = needs_complex_shaping(fmt.txt);
-            if (zw[zi].lbl && !complex_now) {
-                lv_label_set_text(zw[zi].lbl, fmt.txt.c_str());
-            } else {
-                // Shaped complex-script title/chapter changed: rebuild only this zone's children in place.
-                ui_shaper_.set_monochrome(interactive ? !reader_aa_enabled() : !ui_aa_enabled());
-                lv_obj_clean(zw[zi].box);
-                zw[zi].ic1 = zw[zi].ic2 = zw[zi].lbl = nullptr;
-                if (show_icons && fmt.ic && ic_f) zw[zi].ic1 = r_icon(zw[zi].box, fmt.ic, ic_f, fg);
-                if (s == StatusSlot::WifiAndBat && show_icons && fmt.ic2 && ic_f) {
-                    zw[zi].ic2 = r_icon(zw[zi].box, fmt.ic2, ic_f, fg);
-                }
-                const bool render_txt = (s == StatusSlot::WifiAndBat) ? (show_text || !show_icons)
-                                                                      : (show_text || fmt.ic == nullptr);
-                if (render_txt && !fmt.txt.empty()) {
-                    if (fmt.is_long_title || complex_now) {
-                        lv_obj_t* tw = make_ui_text(zw[zi].box, fmt.txt.c_str(), txt_f, fg,
-                                                    zw[zi].max_w, 1, zw[zi].align);
-                        if (!complex_now) zw[zi].lbl = tw;
-                    } else {
-                        zw[zi].lbl = r_label(zw[zi].box, fmt.txt.c_str(), txt_f, fg);
-                    }
-                }
-                sync_glyph_aa_mode();
-            }
+        if (txt_changed && zw[zi].lbl) {
+            lv_label_set_text(zw[zi].lbl, fmt.txt.c_str());
             zw[zi].last_txt = std::move(fmt.txt);
         }
     }
@@ -711,21 +723,13 @@ void AvocadoApp::render_reader() {
         int line_bottom = cfg_.reader_status.has_footer()
                               ? (cfg_.reader_status.font_size == 1 ? 46 : 38)
                               : 2;
-        lv_obj_t* pl = lv_bar_create(root_);
+        lv_obj_t* pl = ui::progress_bar(
+            root_, reader_view_w() - 48, 5, cfg_.current_book_progress, aa_on ? 2 : 0,
+            aa_on ? (dark ? lv_color_hex(0x3E3E3E) : lv_color_hex(0xDCDCDC)) : paper_col,
+            aa_on ? (dark ? lv_color_hex(0x777777) : lv_color_hex(0x888888)) : rc_ink(dark));
         reader_prog_bar_ = pl;
-        lv_obj_set_size(pl, reader_view_w() - 48, 5);
-        lv_bar_set_range(pl, 0, 100);
-        lv_bar_set_value(pl, cfg_.current_book_progress, LV_ANIM_OFF);
         lv_obj_align(pl, LV_ALIGN_BOTTOM_MID, 0, -line_bottom - 2);
-        lv_obj_set_style_bg_color(pl, aa_on ? (dark ? lv_color_hex(0x3E3E3E) : lv_color_hex(0xDCDCDC)) : paper_col, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(pl, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_width(pl, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(pl, aa_on ? (dark ? lv_color_hex(0x777777) : lv_color_hex(0x888888)) : rc_ink(dark), LV_PART_MAIN);
-        lv_obj_set_style_border_opa(pl, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_radius(pl, aa_on ? 2 : 0, LV_PART_MAIN);
         lv_obj_set_style_bg_color(pl, rc_ink(dark), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(pl, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(pl, aa_on ? 2 : 0, LV_PART_INDICATOR);
     }
 
     if (cfg_.reader_status.has_footer()) {

@@ -441,19 +441,8 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_flex_align(pbot, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_row(pbot, 2, 0);
         if (cfg_.reader_status.show_all && cfg_.reader_status.progress_line) {
-            lv_obj_t* pl = lv_bar_create(pbot);
-            lv_obj_set_size(pl, kDisplayWidth - 84, 5);
-            lv_bar_set_range(pl, 0, 100);
-            lv_bar_set_value(pl, cfg_.current_book_progress, LV_ANIM_OFF);
-            lv_obj_set_style_bg_color(pl, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(pl, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_border_width(pl, 1, LV_PART_MAIN);
-            lv_obj_set_style_border_color(pl, lv_color_hex(0x888888), LV_PART_MAIN);
-            lv_obj_set_style_border_opa(pl, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_radius(pl, 2, LV_PART_MAIN);
-            lv_obj_set_style_bg_color(pl, rc_ink(), LV_PART_INDICATOR);
-            lv_obj_set_style_bg_opa(pl, LV_OPA_COVER, LV_PART_INDICATOR);
-            lv_obj_set_style_radius(pl, 2, LV_PART_INDICATOR);
+            ui::progress_bar(pbot, kDisplayWidth - 84, 5, cfg_.current_book_progress, 2,
+                             lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
         }
         if (cfg_.reader_status.has_footer()) {
             render_reader_status_line(pbot, cfg_.reader_status.footer, false,

@@ -778,7 +778,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
          (guard_cur_ms - sleep_toggle_guard_ms_) >= 2500u);
     if (cfg_.face_down_sleep && screen_ != ScreenId::Boot && screen_ != ScreenId::Sleep &&
         !is_usb_msc_active() && !hal_.epd_busy() && face_down_grace_ok &&
-        (now_ms - last_face_down_poll_ms_) >= 750u) {
+        (now_ms - last_face_down_poll_ms_) >= 1500u) {
         last_face_down_poll_ms_ = now_ms;
         if (hal_.poll_face_down()) {
             if (face_down_since_ms_ == 0) {
@@ -932,19 +932,13 @@ void AvocadoApp::tick(uint32_t now_ms) {
             renderer_.paginate_step(cur_pages_, 1, should_yield);
             finish_chapter_pagination_check();
         } else {
-            auto page_has_hl = [&](int ch, int pg) {
-                for (const auto& h : book_prog_.highlights) {
-                    if (h.chapter_idx == ch && h.page_idx == pg) return true;
-                }
-                return false;
-            };
             const int n_pages = static_cast<int>(cur_pages_.size());
             static constexpr int kOffsets[4] = {+1, -1, +2, -2};
             int target_pg = -1;
             for (int off : kOffsets) {
                 const int tp = cur_page_ + off;
                 if (tp < 0 || tp >= n_pages) continue;
-                if (page_has_hl(cur_chapter_, tp)) continue;
+                if (chapter_page_has_highlight(cur_chapter_, tp)) continue;
                 if (find_page_cache_slot(cur_chapter_, tp) < 0) {
                     target_pg = tp;
                     break;
@@ -953,23 +947,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             if (target_pg >= 0) {
                 // Pick an empty slot or evict the slot farthest from cur_page_ (keep preloaded next-chapter p0 if near end).
                 const bool keep_next_ch_p0 = (cur_page_ + 3 >= n_pages || n_pages <= 4);
-                int victim = -1;
-                int best_dist = -1;
-                for (int i = 0; i < kPageCacheSlots; ++i) {
-                    if (keep_next_ch_p0 && page_cache_[i].chapter == cur_chapter_ + 1 && page_cache_[i].page == 0 &&
-                        !page_cache_[i].pixels.empty()) {
-                        continue;
-                    }
-                    if (page_cache_[i].chapter != cur_chapter_ || page_cache_[i].page < 0) {
-                        victim = i;
-                        break;
-                    }
-                    const int d = std::abs(page_cache_[i].page - cur_page_);
-                    if (d > best_dist) {
-                        best_dist = d;
-                        victim = i;
-                    }
-                }
+                const int victim = find_page_cache_victim(cur_chapter_, keep_next_ch_p0);
                 if (victim >= 0 &&
                     renderer_.render_page_to_buffer(cur_pages_[static_cast<size_t>(target_pg)],
                                                     page_cache_[victim].pixels, page_cache_[victim].words)) {
@@ -996,20 +974,8 @@ void AvocadoApp::tick(uint32_t now_ms) {
                         preloaded_chapter_page0_ready_ = true;
                     }
                 } else if (!preloaded_chapter_pages_.empty() &&
-                           find_page_cache_slot(next_ch, 0) < 0 && !page_has_hl(next_ch, 0)) {
-                    int victim = -1;
-                    int best_dist = -1;
-                    for (int i = 0; i < kPageCacheSlots; ++i) {
-                        if (page_cache_[i].chapter != cur_chapter_ || page_cache_[i].page < 0) {
-                            victim = i;
-                            break;
-                        }
-                        const int d = std::abs(page_cache_[i].page - cur_page_);
-                        if (d > best_dist) {
-                            best_dist = d;
-                            victim = i;
-                        }
-                    }
+                           find_page_cache_slot(next_ch, 0) < 0 && !chapter_page_has_highlight(next_ch, 0)) {
+                    const int victim = find_page_cache_victim(cur_chapter_, false);
                     if (victim >= 0 &&
                         renderer_.render_page_to_buffer(preloaded_chapter_pages_[0],
                                                         page_cache_[victim].pixels, page_cache_[victim].words)) {
@@ -1055,7 +1021,7 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         }
         return sleep_sd_parked_ ? 200u : 5000u;
     }
-    if (reader_has_pending_cache_work()) return 15u;
+    if (!hal_.epd_busy() && !hal_.input_pending() && reader_has_pending_cache_work()) return 15u;
     const bool cover_ready = cover_ready_flag_.load(std::memory_order_relaxed);
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::BookLoading || screen_ == ScreenId::Loading ||
         recorder_.state() != RecorderState::Idle ||

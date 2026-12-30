@@ -229,21 +229,13 @@ void LvAdapterEpdiy_TouchBind(void) {
 }
 
 void LvAdapterEpdiy_TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
-    static bool top_tracking = false;
-    static bool top_consumed = false;
-    static int start_x = 0, start_y = 0;
-
     if (s_touch_cancelled.exchange(false, std::memory_order_acq_rel)) {
         lv_indev_reset(indev, nullptr);
-        top_tracking = false;
-        top_consumed = false;
     }
 
     touch_input_point_t p = {};
     const bool pressed = touch_input_read(&p);
     if (StandbyPresentation::IsActive() || s_touch_locked.load(std::memory_order_acquire)) {
-        top_tracking = false;
-        top_consumed = false;
         data->state = LV_INDEV_STATE_RELEASED;
         data->continue_reading = touch_input_has_pending_edges();
         return;
@@ -251,50 +243,15 @@ void LvAdapterEpdiy_TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {
 
     int ux = 0, uy = 0;
     const bool in_bounds = MapLogicalToUi(p.x, p.y, &ux, &uy);
-
-    if (pressed && in_bounds && !top_tracking) {
-        int sx = ux, sy = uy;
-        MapLogicalToUi(p.start_x, p.start_y, &sx, &sy);
-        if (sy <= 64) {
-            top_tracking = true;
-            top_consumed = false;
-            start_x = sx;
-            start_y = sy;
-        }
-    }
-
-    if (pressed && top_tracking && !top_consumed && in_bounds) {
-        const int dy = uy - start_y;
-        const int dx = std::abs(ux - start_x);
-        if (dy >= 64 && dy > 2 * dx) {
-            top_consumed = true;
-            lv_indev_wait_release(indev);
-        }
-    }
-
     if (in_bounds) {
         data->point.x = static_cast<lv_coord_t>(ux);
         data->point.y = static_cast<lv_coord_t>(uy);
     }
-
     if (!pressed) {
-        const bool fire_quickbar = top_consumed;
-        top_tracking = false;
-        top_consumed = false;
-        data->state = LV_INDEV_STATE_RELEASED;
-        data->continue_reading = touch_input_has_pending_edges();
-        if (fire_quickbar) {
-            AvocadoOnTopSwipeDown();
-        }
-        return;
-    }
-
-    if (top_consumed) {
         data->state = LV_INDEV_STATE_RELEASED;
         data->continue_reading = touch_input_has_pending_edges();
         return;
     }
-
     data->state = in_bounds ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     data->continue_reading = touch_input_has_pending_edges();
 }

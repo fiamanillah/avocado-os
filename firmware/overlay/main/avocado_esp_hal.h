@@ -248,6 +248,7 @@ private:
     int64_t last_accel_gesture_us_ = 0;
     bool accel_armed_ = false;
     mutable int64_t last_bat_poll_us_ = 0;
+    mutable int64_t last_bat_fail_us_ = 0;
     mutable BatteryState cached_bat_{};
     mutable std::mutex battery_mu_;
 

@@ -75,32 +75,44 @@ void AvocadoApp::render_home() {
         recents.push_back(std::move(cur));
     }
 
-    std::vector<HomeBook> others;
+    using EntryPtr = decltype(&library_index_.entries().begin()->second);
+    struct Cand {
+        const std::string* path = nullptr;
+        EntryPtr entry = nullptr;
+        uint8_t progress = 0;
+        uint64_t last_ts = 0;
+    };
+    std::vector<Cand> cands;
+    cands.reserve(library_index_.entries().size());
     for (const auto& kv : library_index_.entries()) {
         if (kv.first == cfg_.current_book_path) continue;
-        HomeBook hb;
-        hb.path = kv.first;
-        hb.title = kv.second.title.empty() ? fs::path(kv.first).stem().string() : kv.second.title;
-        hb.author = kv.second.author.empty() ? "Unknown Author" : kv.second.author;
+        Cand c{&kv.first, &kv.second, 0, kv.second.mtime_sec};
         uint8_t sum_pct = 0;
         uint64_t sum_ts = 0;
-        if (progress_store_.get_summary(hb.path, sum_pct, sum_ts)) {
-            hb.progress = sum_pct;
-            hb.last_ts = sum_ts;
+        if (progress_store_.get_summary(kv.first, sum_pct, sum_ts)) {
+            c.progress = sum_pct;
+            if (sum_ts > 0) c.last_ts = sum_ts;
         }
-        if (hb.last_ts == 0) hb.last_ts = kv.second.mtime_sec;
-        others.push_back(std::move(hb));
+        cands.push_back(c);
     }
-    std::sort(others.begin(), others.end(), [](const HomeBook& a, const HomeBook& b) {
-        bool a_inprog = (a.progress > 0 && a.progress < 98);
-        bool b_inprog = (b.progress > 0 && b.progress < 98);
+    const size_t keep = std::min<size_t>(4, cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
+                      [](const Cand& a, const Cand& b) {
+        const bool a_inprog = (a.progress > 0 && a.progress < 98);
+        const bool b_inprog = (b.progress > 0 && b.progress < 98);
         if (a_inprog != b_inprog) return a_inprog > b_inprog;
         if (a.last_ts != b.last_ts) return a.last_ts > b.last_ts;
         if (a.progress != b.progress) return a.progress > b.progress;
-        return a.title < b.title;
+        return *a.path < *b.path;
     });
-    for (auto& hb : others) {
-        if (recents.size() >= 5) break;
+    for (size_t i = 0; i < keep; ++i) {
+        const auto& c = cands[i];
+        HomeBook hb;
+        hb.path = *c.path;
+        hb.title = c.entry->title.empty() ? fs::path(hb.path).stem().string() : c.entry->title;
+        hb.author = c.entry->author.empty() ? "Unknown Author" : c.entry->author;
+        hb.progress = c.progress;
+        hb.last_ts = c.last_ts;
         recents.push_back(std::move(hb));
     }
     if (recents.empty()) {
@@ -260,20 +272,7 @@ void AvocadoApp::render_home() {
         lv_obj_clear_flag(dv, LV_OBJ_FLAG_CLICKABLE);
     };
     auto mk_bar_hc = [&](lv_obj_t* parent, int w, int h, int val, int r) {
-        lv_obj_t* b = lv_bar_create(parent);
-        lv_obj_set_size(b, w, h);
-        lv_bar_set_range(b, 0, 100);
-        lv_bar_set_value(b, val, LV_ANIM_OFF);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(b, lv_color_hex(0x888888), LV_PART_MAIN);
-        lv_obj_set_style_border_opa(b, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_radius(b, r, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(b, ui::ink(), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(b, r, LV_PART_INDICATOR);
-        return b;
+        return ui::progress_bar(parent, w, h, val, r, lv_color_hex(0xE8E8E8), ui::ink());
     };
 
     // Stats Header
@@ -310,7 +309,16 @@ void AvocadoApp::render_home() {
     lv_obj_set_flex_flow(blk_today, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(blk_today, 6, 0);
 
-    ui::label(blk_today, "TODAY", f_xs(), ui::muted());
+    lv_obj_t* td_hdr = lv_obj_create(blk_today);
+    lv_obj_set_size(td_hdr, 240, 20);
+    lv_obj_add_style(td_hdr, &st_flat_, 0);
+    lv_obj_set_style_bg_opa(td_hdr, LV_OPA_TRANSP, 0);
+    lv_obj_clear_flag(td_hdr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(td_hdr, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(ui::label(td_hdr, "TODAY", f_xs(), ui::muted()), LV_ALIGN_LEFT_MID, 0, 0);
+    char dpct_s[16];
+    std::snprintf(dpct_s, sizeof(dpct_s), "%u%%", static_cast<unsigned>(daily_pct));
+    lv_obj_align(ui::label(td_hdr, dpct_s, f_xs(), ui::ink()), LV_ALIGN_RIGHT_MID, 0, 0);
 
     lv_obj_t* tnum_row = lv_obj_create(blk_today);
     lv_obj_set_size(tnum_row, 240, 56);

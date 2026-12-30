@@ -307,10 +307,10 @@ AccelGesture EspHal::poll_accel_gesture() {
         return AccelGesture::ShakeRefresh;
     }
 
-    // On Metalio E-Ink 4 Plus SC7A20H: X is portrait vertical gravity (~±1000 mg upright);
-    // Y is left/right lateral tilt (y > 0 left, y < 0 right). Require return-to-neutral arming!
+    // Map lateral tilt to the active display orientation (portrait Y, landscape +/-X).
+    const int lat = (display_orient_ == 1) ? x : (display_orient_ == 2 ? -x : y);
     if (!accel_armed_) {
-        if (std::abs(y) < 280) {
+        if (std::abs(lat) < 280) {
             accel_armed_ = true;
         }
         return AccelGesture::None;
@@ -318,12 +318,12 @@ AccelGesture EspHal::poll_accel_gesture() {
 
     if (now_us - last_accel_gesture_us_ < 900000LL) return AccelGesture::None;
 
-    if (y < -620) {
+    if (lat < -620) {
         accel_armed_ = false;
         last_accel_gesture_us_ = now_us;
         return AccelGesture::TiltNext;
     }
-    if (y > 620) {
+    if (lat > 620) {
         accel_armed_ = false;
         last_accel_gesture_us_ = now_us;
         return AccelGesture::TiltPrev;

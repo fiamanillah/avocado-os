@@ -533,11 +533,39 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     if (screen_ == ScreenId::Calculator) {
         keyboard_.close();
         hal_.close_plugin();
+        if (id != ScreenId::Calculator) active_plugin_id_.clear();
     }
     lv_obj_clean(root_);
     cover_cache_.clear_pins();
+    if (id != ScreenId::Home && id != ScreenId::Library && id != ScreenId::BookDetail &&
+        id != ScreenId::Sleep && id != ScreenId::WallpaperPicker &&
+        id != ScreenId::Audiobooks && id != ScreenId::AudiobookPlayer) {
+        cover_cache_.clear_memory_cache();
+        precache_jobs_.clear();
+    }
     if (id != ScreenId::DictionaryApp && id != ScreenId::Reader) {
         dict_renderer_.release_buffer();
+        if (screen_ == ScreenId::DictionaryApp || screen_ == ScreenId::Reader) {
+            dict_.close();
+            dict_attempted_ = false;
+            dict_result_ = DictEntry{};
+        }
+    }
+    if (id != ScreenId::HighlightsApp && screen_ == ScreenId::HighlightsApp) {
+        all_highlights_.clear();
+        all_highlights_.shrink_to_fit();
+    }
+    if (id != ScreenId::Audiobooks && id != ScreenId::AudiobookPlayer &&
+        (screen_ == ScreenId::Audiobooks || screen_ == ScreenId::AudiobookPlayer)) {
+        audio_cached_items_.clear();
+        audio_cached_items_.shrink_to_fit();
+        audio_cache_valid_ = false;
+    }
+    if (id != ScreenId::Sleep && id != ScreenId::WallpaperPicker &&
+        (screen_ == ScreenId::Sleep || screen_ == ScreenId::WallpaperPicker)) {
+        cached_wallpapers_.clear();
+        cached_wallpapers_.shrink_to_fit();
+        wallpapers_cache_valid_ = false;
     }
     if (id == ScreenId::Library && (screen_ == ScreenId::Reader || screen_ == ScreenId::BookDetail)) {
         invalidate_library_sorted_cache();
@@ -551,14 +579,11 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         stats_store_.save();
         clear_page_cache(true);
         preloaded_chapter_idx_ = -1;
-        preloaded_chapter_paras_.clear();
-        preloaded_chapter_page0_ready_ = false;
         prev_chapter_idx_ = -1;
-        prev_chapter_paras_.clear();
-        prev_chapter_pages_.clear();
-        prev_chapter_complete_ = false;
         clipping_peek_active_ = false;
         reader_resume_pill_ = nullptr;
+        std::vector<WordBox>().swap(cur_word_boxes_);
+        std::vector<std::pair<int, int>>().swap(reader_link_back_stack_);
         renderer_.release_buffer();
         // Always return to Portrait and power down auto-rotate sensor outside Reader
         hal_.set_orientation_auto(false);
@@ -566,6 +591,22 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
             reader_orient_ = 0;
             hal_.set_display_orient(0);
         }
+    }
+    // Reclaim active book & FreeType faces when entering SD-card plugins so ELF relocation has maximum RAM.
+    if (id == ScreenId::Calculator && book_.is_open()) {
+        clear_page_cache(true);
+        std::vector<Paragraph>().swap(cur_paragraphs_);
+        std::vector<RenderedPage>().swap(cur_pages_);
+        std::vector<WordBox>().swap(cur_word_boxes_);
+        chapter_page_counts_.clear();
+        renderer_.release_buffer();
+        renderer_.release_fonts();
+        book_.close();
+    }
+    if (id == ScreenId::Reader && !book_.is_open() && !cfg_.current_book_path.empty()) {
+        // Re-open the book seamlessly when returning (e.g. Back from a plugin) without polluting nav_stack_.
+        screen_ = ScreenId::Loading;
+        if (open_book_path(cfg_.current_book_path)) return;
     }
     if (id == ScreenId::Reader && screen_ != ScreenId::Reader) {
         reader_last_turn_ms_ = last_tick_ms_;
@@ -611,6 +652,10 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     }
     if (id != ScreenId::Recorder && screen_ == ScreenId::Recorder) {
         recorder_.stop_all();
+        recordings_list_.clear();
+        recordings_list_.shrink_to_fit();
+        recordings_dur_sec_.clear();
+        recordings_dur_sec_.shrink_to_fit();
     }
     if (id != ScreenId::SettingsDetail || target_detail != 1) {
         font_preview_renderer_.release_buffer();

@@ -195,6 +195,10 @@ struct DeviceConfig {
     }
     std::string selected_wallpaper;
 
+    // App Drawer customization (comma-separated item keys in sys_config.json)
+    std::vector<std::string> drawer_order;
+    std::vector<std::string> drawer_hidden;
+
     // Power
     uint16_t standby_timeout_sec = 300;   // 5 min
     uint16_t poweroff_timeout_min = 60;   // 0=Stay in light-sleep standby; 5..480 min auto power-off (default 60m)

@@ -10,6 +10,7 @@
 #include "avocado/core/avocado_config.h"
 #include "avocado/core/avocado_util.h"
 #include "avocado/ui/avocado_app.h"
+#include "avocado/ui/theme/avocado_icons.h"
 #include "tests/test_common.h"
 
 namespace {
@@ -1343,6 +1344,242 @@ static void test_plugin_prompt_and_error_recovery() {
     TEST_CHECK(avocado::PluginManager::list_installed(apps_dir).empty());
 }
 
+static void test_drawer_customize_swipes_and_cleanup() {
+    avocado::test::TempDir tmp("avocado_test_drawer_swipe");
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    hal.sim_launch_ok = true;
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);  // Boot -> Home
+
+    auto find_lbl = [](lv_obj_t* obj, const char* exact) -> lv_obj_t* {
+        std::function<lv_obj_t*(lv_obj_t*)> walk = [&](lv_obj_t* n) -> lv_obj_t* {
+            if (!n) return nullptr;
+            if (lv_obj_check_type(n, &lv_label_class)) {
+                const char* t = lv_label_get_text(n);
+                if (t && std::string(t) == exact) return n;
+            }
+            const uint32_t cnt = lv_obj_get_child_count(n);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (lv_obj_t* hit = walk(lv_obj_get_child(n, i))) return hit;
+            }
+            return nullptr;
+        };
+        return walk(obj);
+    };
+
+    // 1. Vertical swipe toggles Quick Controls (down) & App Drawer (up) cleanly
+    app.handle_vertical_swipe(false);
+    TEST_CHECK(app.quickbar_open());
+    app.handle_vertical_swipe(true);  // Swipe up closes Quickbar first
+    TEST_CHECK(!app.quickbar_open() && !app.apps_drawer_open());
+    app.handle_vertical_swipe(true);  // Swipe up again opens App Drawer
+    TEST_CHECK(app.apps_drawer_open());
+    app.handle_vertical_swipe(false);  // Swipe down closes App Drawer
+    TEST_CHECK(!app.apps_drawer_open());
+
+    // 1b. on_top_swipe_down closes App Drawer rather than stacking Quickbar on top
+    app.open_apps_menu(0);
+    TEST_CHECK(app.apps_drawer_open());
+    app.on_top_swipe_down();
+    TEST_CHECK(!app.apps_drawer_open() && !app.quickbar_open());
+
+    // 2. App Drawer reorder, visibility toggle & reset persists across DeviceConfig roundtrip
+    app.open_apps_menu(0);
+    app.toggle_drawer_edit_mode();
+    app.move_drawer_item_to("settings", "library");
+    app.toggle_drawer_item_hidden("dict");
+    const auto vis = app.drawer_visible_keys();
+    TEST_CHECK(!vis.empty() && vis[0] == "settings");
+    TEST_CHECK(std::find(vis.begin(), vis.end(), "dict") == vis.end());
+    app.close_apps_menu(false);
+
+    avocado::DeviceConfig reloaded;
+    TEST_CHECK(avocado::load_device_config(tmp.str() + "/metalio/e-ink/settings", reloaded));
+    TEST_CHECK(!reloaded.drawer_order.empty() && reloaded.drawer_order[0] == "settings");
+    TEST_CHECK(std::find(reloaded.drawer_hidden.begin(), reloaded.drawer_hidden.end(), "dict") !=
+               reloaded.drawer_hidden.end());
+
+    app.open_apps_menu(0);
+    app.toggle_drawer_edit_mode();
+    app.reset_drawer_customization();
+    const auto vis_reset = app.drawer_visible_keys();
+    TEST_CHECK(!vis_reset.empty() && vis_reset[0] == "library");
+    TEST_CHECK(std::find(vis_reset.begin(), vis_reset.end(), "dict") != vis_reset.end());
+    app.close_apps_menu(false);
+
+    // 2b. Display Settings reorg shows clean Light & Screen / Quality & Panel without stale labels
+    app.open_settings_category(0);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Light & Screen") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Frontlight") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Refresh mode") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Calendar") == nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Clock") == nullptr);
+    lv_obj_t* qtab = find_lbl(lv_screen_active(), "Quality & Panel");
+    TEST_CHECK(qtab != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(qtab), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Anti-aliasing") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "White Level (VCOM)") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Auto-off (hw)") == nullptr);
+
+    // 3. Plugin-to-plugin & screen switching cleans previous plugin ELF allocation
+    const std::string apps_dir = tmp.str() + "/apps";
+    std::string fake_elf(128, '\0');
+    fake_elf[0] = 0x7F; fake_elf[1] = 'E'; fake_elf[2] = 'L'; fake_elf[3] = 'F';
+    fake_elf[4] = 1; fake_elf[5] = 1; fake_elf[16] = 3; fake_elf[18] = static_cast<char>(243);
+    const std::string sha = avocado::sha256_bytes(fake_elf.data(), fake_elf.size());
+    TEST_CHECK(avocado::PluginManager::install_files(
+        apps_dir, "calculator",
+        R"({"id":"calculator","name":"Calculator","version":"1.0.0","entry":"app.elf","sha256":")" + sha + "\"}",
+        fake_elf));
+    TEST_CHECK(avocado::PluginManager::install_files(
+        apps_dir, "tasks",
+        R"({"id":"tasks","name":"Tasks","version":"1.1.0","entry":"app.elf","sha256":")" + sha + "\"}",
+        fake_elf));
+
+    const int c0 = hal.plugin_close_calls;
+    app.open_plugin_app("calculator");
+    app.handle_vertical_swipe(true);  // Swipe up to open App Drawer inside Calculator
+    TEST_CHECK(app.apps_drawer_open());
+    app.close_apps_menu(false);
+    app.open_plugin_app("tasks");
+    TEST_CHECK(hal.plugin_close_calls == c0 + 1);
+    app.open_settings_category(9);
+    TEST_CHECK(hal.plugin_close_calls == c0 + 2);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Web App Update") != nullptr ||
+               find_lbl(lv_screen_active(), "Web OTA (Full Mode)") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "GitHub Wi-Fi Update") != nullptr);
+
+    // 4. Power-off overlay renders pill badge without top POWERED OFF header
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Long);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
+    TEST_CHECK(find_lbl(lv_screen_active(), "POWERED OFF  ·  Hold Power to turn on") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "AVOCADO · POWERED OFF") == nullptr);
+}
+
+static void test_datetime_footnote_back_and_lock_icon() {
+    avocado::test::TempDir tmp("avocado_test_dt_fn_lock");
+    const std::string book_path = make_sample_txt_book(tmp, "books/MultiPage.txt");
+
+    auto find_lbl = [](lv_obj_t* root, const char* txt) -> lv_obj_t* {
+        if (!root || !txt) return nullptr;
+        std::vector<lv_obj_t*> st{root};
+        while (!st.empty()) {
+            lv_obj_t* o = st.back();
+            st.pop_back();
+            if (lv_obj_check_type(o, &lv_label_class)) {
+                const char* cur = lv_label_get_text(o);
+                if (cur && std::string(cur) == txt) return o;
+            }
+            for (uint32_t i = 0; i < lv_obj_get_child_count(o); ++i) st.push_back(lv_obj_get_child(o, i));
+        }
+        return nullptr;
+    };
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    hal.sim_wifi_on = false;
+    avocado::AvocadoApp app(hal);
+    app.init();
+
+    // 1. Redesigned Date & Time page keeps all controls organized cleanly without overflow
+    app.open_settings_category(7);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Date & Time") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "24h") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "12h") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Timezone") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Wi-Fi NTP Sync") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Hour (24h)") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Minute") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Day") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Month") != nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Year") != nullptr);
+
+    lv_obj_t* btn_12h = find_lbl(lv_screen_active(), "12h");
+    TEST_CHECK(btn_12h != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(btn_12h), LV_EVENT_CLICKED, nullptr);
+    lv_obj_t* sync_lbl = find_lbl(lv_screen_active(), "Wi-Fi Off");
+    TEST_CHECK(sync_lbl != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(sync_lbl), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Connect Wi-Fi") != nullptr);
+
+    // 2. Reader footnote "Back" pill persists across multiple page turns & returns cleanly,
+    //    and Touch Lock renders ICON_LOCK instead of literal "[LOCK]" text in top bar.
+    TEST_CHECK(app.open_book_path(book_path, false));
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Long);
+    TEST_CHECK(hal.touch_locked());
+    TEST_CHECK(find_lbl(lv_screen_active(), avocado::icons::ICON_LOCK) != nullptr);
+    auto has_lock_text = [&](lv_obj_t* node) {
+        std::vector<lv_obj_t*> st{node};
+        while (!st.empty()) {
+            lv_obj_t* o = st.back();
+            st.pop_back();
+            if (lv_obj_check_type(o, &lv_label_class)) {
+                const char* t = lv_label_get_text(o);
+                if (t && std::string(t).find("[LOCK]") != std::string::npos) return true;
+            }
+            for (uint32_t i = 0; i < lv_obj_get_child_count(o); ++i) st.push_back(lv_obj_get_child(o, i));
+        }
+        return false;
+    };
+    TEST_CHECK(!has_lock_text(lv_screen_active()));
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Long);
+    TEST_CHECK(!hal.touch_locked());
+    TEST_CHECK(find_lbl(lv_screen_active(), avocado::icons::ICON_LOCK) == nullptr);
+
+    // Jump from page 0 to paragraph further on, turn 4 pages, Back button MUST remain visible,
+    // and reading progress must stay preserved at page 0 across debounced ticks!
+    app.jump_to_anchor(0, 60, true);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Back") != nullptr);
+    for (int t = 0; t < 4; ++t) {
+        app.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+        lv_obj_t* back_lbl = find_lbl(lv_screen_active(), "Back");
+        TEST_CHECK(back_lbl != nullptr && !lv_obj_has_flag(lv_obj_get_parent(back_lbl), LV_OBJ_FLAG_HIDDEN));
+    }
+    app.tick(2500);
+    avocado::BookProgress mid_prog;
+    avocado::BookProgressStore bp_store(tmp.str() + "/metalio/e-ink/reading_state");
+    if (bp_store.load(book_path, mid_prog)) {
+        TEST_CHECK(mid_prog.page_idx == 0 && !mid_prog.finished);
+    }
+    app.reader_link_go_back();
+    lv_obj_t* back_after = find_lbl(lv_screen_active(), "Back");
+    TEST_CHECK(back_after == nullptr || lv_obj_has_flag(lv_obj_get_parent(back_after), LV_OBJ_FLAG_HIDDEN));
+
+    // 3. Switching to Settings from Quickbar while Touch Lock was active leaves Settings unlocked,
+    //    and opening Calculator -> Back restores Reader with open book instead of empty prompt.
+    app.on_key(avocado::HardwareKey::Boot, avocado::KeyPressType::Long);
+    TEST_CHECK(hal.touch_locked());
+    app.handle_vertical_swipe(false);
+    lv_obj_t* qb_set = find_lbl(lv_layer_top(), "Settings");
+    TEST_CHECK(qb_set != nullptr);
+    lv_obj_send_event(lv_obj_get_parent(qb_set), LV_EVENT_CLICKED, nullptr);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Settings);
+    TEST_CHECK(!hal.touch_locked());
+
+    app.go_back();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    app.handle_vertical_swipe(true);
+    std::string calc_elf(128, '\0');
+    calc_elf[0] = 0x7F; calc_elf[1] = 'E'; calc_elf[2] = 'L'; calc_elf[3] = 'F';
+    calc_elf[4] = 1; calc_elf[5] = 1; calc_elf[16] = 3; calc_elf[18] = static_cast<char>(243);
+    const std::string csha = avocado::sha256_bytes(calc_elf.data(), calc_elf.size());
+    TEST_CHECK(avocado::PluginManager::install_files(
+        tmp.str() + "/apps", "calculator",
+        R"({"id":"calculator","name":"Calculator","version":"1.0.0","entry":"app.elf","sha256":")" + csha + "\"}",
+        calc_elf));
+    app.close_apps_menu(false);
+    app.open_plugin_app("calculator");
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Calculator);
+    app.go_back();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    TEST_CHECK(find_lbl(lv_screen_active(), "Open a book from Library.") == nullptr);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1368,6 +1605,8 @@ int main() {
     TEST_CASE("power_settings_layout_and_sync_fixes", test_power_settings_layout_and_sync_fixes);
     TEST_CASE("library_caching_and_app_drawer", test_library_caching_and_app_drawer);
     TEST_CASE("plugin_prompt_and_error_recovery", test_plugin_prompt_and_error_recovery);
+    TEST_CASE("drawer_customize_swipes_and_cleanup", test_drawer_customize_swipes_and_cleanup);
+    TEST_CASE("datetime_footnote_back_and_lock_icon", test_datetime_footnote_back_and_lock_icon);
 
     reset_lvgl_layers();
     lv_deinit();

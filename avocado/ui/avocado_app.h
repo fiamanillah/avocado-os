@@ -47,6 +47,7 @@ public:
     void go_back();
     void toggle_quickbar();
     void on_top_swipe_down();
+    void handle_vertical_swipe(bool swipe_up);
     bool quickbar_open() const { return quickbar_backdrop_ != nullptr; }
     bool key_has_long_binding(int physical_idx) const {
         if (physical_idx < 0 || physical_idx >= static_cast<int>(KeyBindings::kPhysicalCount)) return false;
@@ -119,6 +120,14 @@ public:
     void close_apps_menu(bool full_refresh = true);
     bool apps_drawer_open() const { return apps_drawer_backdrop_ != nullptr; }
     void apps_turn_page(int delta);
+    void toggle_drawer_item_hidden(const std::string& key);
+    void move_drawer_item_to(const std::string& src_key, const std::string& dst_key);
+    void toggle_drawer_edit_mode();
+    void reset_drawer_customization();
+    void ensure_installed_plugins(bool force_reload = false);
+    void invalidate_plugins_cache() { plugins_cache_valid_ = false; }
+    std::vector<std::string> drawer_visible_keys() const;
+    friend struct DateTimeUiRefs;
     void home_cycle_recent(int delta);
     int home_recent_index() const { return home_recent_idx_; }
     void open_stats_app(int tab = 0) {
@@ -126,12 +135,12 @@ public:
         show_screen(ScreenId::Stats);
     }
     void open_plugin_app(std::string id) {
-        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+        ensure_installed_plugins(false);
         active_plugin_id_ = std::move(id);
         show_screen(ScreenId::Calculator);
     }
     void open_plugin_store() {
-        installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
+        ensure_installed_plugins(true);
         active_plugin_id_.clear();
         show_screen(ScreenId::Calculator);
     }
@@ -452,6 +461,7 @@ private:
     void update_library_footer_ui(const LibraryPageResult& page_res);
     bool refresh_library_page_in_place(int delta);
     void render_apps_drawer_body();
+    void refresh_drawer_header(int visible_count = -1);
 
     static const lv_font_t* fallback_xs() {
 #if LV_FONT_MONTSERRAT_16
@@ -530,8 +540,11 @@ private:
     void update_reader_footer_only();
     void show_volume_toast();
     void clear_page_cache(bool free_mem = false);
+    void evict_page_cache_except(int keep_ch_a, int keep_ch_b = -1);
+    int find_page_cache_victim(int target_ch, bool protect_next_ch_p0) const;
     int find_page_cache_slot(int chapter, int page) const;
     bool reader_has_pending_cache_work() const;
+    bool chapter_page_has_highlight(int ch, int pg) const;
     void begin_power_off();
     void execute_key_action(KeyAction action);
     void stop_transfer_services();
@@ -673,7 +686,6 @@ private:
 
     // Reader in-page link back stack & clipping-peek resume state
     std::vector<std::pair<int, int>> reader_link_back_stack_;
-    int reader_link_back_turns_ = 0;
     bool clipping_peek_active_ = false;
     int clipping_resume_ch_ = 0;
     int clipping_resume_pg_ = 0;
@@ -986,6 +998,8 @@ private:
     int plugins_page_ = 0;
     int plugins_total_pages_ = 1;
     bool quickbar_paused_touch_lock_ = false;
+    bool plugins_cache_valid_ = false;
+    int64_t plugins_dir_mtime_ = -1;
     std::vector<PluginInfo> installed_plugins_;
     std::vector<RemotePluginEntry> remote_plugins_;
 
@@ -1003,6 +1017,9 @@ private:
     lv_obj_t* status_left_badges_ = nullptr;
     lv_obj_t* clock_label_ = nullptr;
     lv_obj_t* status_right_ = nullptr;
+    lv_obj_t* status_fl_lbl_ = nullptr;
+    lv_obj_t* status_bat_lbl_ = nullptr;
+    uint32_t last_status_layout_sig_ = 0xFFFFFFFFu;
     lv_obj_t* quickbar_backdrop_ = nullptr;
     lv_obj_t* qb_stepper_boxes_[3][10] = {};
     lv_obj_t* qb_stepper_val_[3] = {};
@@ -1022,6 +1039,13 @@ private:
     lv_obj_t* apps_drawer_backdrop_ = nullptr;
     lv_obj_t* apps_drawer_sheet_ = nullptr;
     lv_obj_t* apps_drawer_body_ = nullptr;
+    lv_obj_t* apps_drawer_edit_btn_ = nullptr;
+    lv_obj_t* apps_drawer_edit_icon_ = nullptr;
+    int8_t apps_drawer_edit_rendered_ = -1;
+    lv_obj_t* apps_drawer_sub_lbl_ = nullptr;
+    bool apps_drawer_editing_ = false;
+    std::string apps_drawer_selected_key_;
+    std::vector<std::string> apps_drawer_keys_;
     int apps_drawer_confirm_plugin_ = -1;
     lv_obj_t* reader_modal_backdrop_ = nullptr;
     ReaderModal reader_modal_ = ReaderModal::None;

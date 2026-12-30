@@ -237,7 +237,9 @@ void EspHal::invalidate_battery_cache() {
 BatteryState EspHal::get_battery() const {
     std::lock_guard<std::mutex> lk(battery_mu_);
     const int64_t now_us = esp_timer_get_time();
-    if (last_bat_poll_us_ == 0 || (now_us - last_bat_poll_us_) >= 30000000LL) {
+    const bool cache_fresh = (last_bat_poll_us_ != 0 && (now_us - last_bat_poll_us_) < 30000000LL);
+    const bool fail_backoff = (last_bat_fail_us_ != 0 && (now_us - last_bat_fail_us_) < 5000000LL);
+    if (!cache_fresh && !fail_backoff) {
         BatteryState b = cached_bat_;
         int lvl = b.percent;
         bool chg = false, dis = false;
@@ -285,9 +287,12 @@ BatteryState EspHal::get_battery() const {
         b.charging = chg;
         b.charge_limit_ma = static_cast<uint16_t>(ChargerControl_GetChargeCurrentMa());
         cached_bat_ = b;
-        // Avoid pinning 0% for 30s at early boot while async bq_init is still initializing the gauge.
+        // Avoid pinning 0% for 30s at early boot while backing off transient gauge I2C failures by 5s.
         if (gauge_ok && (gauge.IsReady() || b.millivolts > 2500)) {
             last_bat_poll_us_ = now_us;
+            last_bat_fail_us_ = 0;
+        } else {
+            last_bat_fail_us_ = now_us;
         }
     }
     return cached_bat_;
@@ -314,6 +319,7 @@ void EspHal::enter_sleep() {
     if (!audio_running_.load(std::memory_order_relaxed)) {
         BluetoothAudio_SetPa(false);
     }
+    Accelerometer_SetReadingTracking(false, false);
     Accelerometer_ReleaseIntLine();
     if (AvocadoIsBlePagerActive()) BlePageTurnerSetStandby(true);
     if (wifi_on_ || wifi_ap_on_) {
@@ -336,6 +342,7 @@ void EspHal::exit_sleep() {
     touch_locked_ = false;
     ::TouchLockSet(false);
     touch_input_set_hibernate(false);
+    sync_accel_tracking();
     BatteryGauge::GetInstance().ResumeFromStandby();
     invalidate_battery_cache();
     if (wifi_on_.load(std::memory_order_acquire) && !wifi_ap_on_.load(std::memory_order_acquire) &&

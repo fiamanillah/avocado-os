@@ -52,6 +52,24 @@ lv_obj_t* section_header(lv_obj_t* parent, const char* title, const lv_font_t* f
     return hdr;
 }
 
+lv_obj_t* progress_bar(lv_obj_t* parent, int w, int h, int value, int radius,
+                       lv_color_t track_bg, lv_color_t border_col) {
+    lv_obj_t* b = lv_bar_create(parent);
+    lv_obj_set_size(b, w, h);
+    lv_bar_set_range(b, 0, 100);
+    lv_bar_set_value(b, value, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(b, track_bg, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(b, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(b, border_col, LV_PART_MAIN);
+    lv_obj_set_style_border_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(b, radius, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, ink(), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(b, radius, LV_PART_INDICATOR);
+    return b;
+}
+
 std::string format_mmss(int sec) {
     if (sec < 0) sec = 0;
     char buf[24];

@@ -133,9 +133,7 @@ void AvocadoApp::toggle_quickbar() {
 }
 
 void AvocadoApp::on_top_swipe_down() {
-    if (screen_ == ScreenId::Boot || screen_ == ScreenId::Sleep) return;
-    if (keyboard_.is_open() || quickbar_open()) return;
-    open_quickbar();
+    handle_vertical_swipe(false);
 }
 
 void AvocadoApp::close_quickbar(bool full_refresh) {
@@ -149,6 +147,7 @@ void AvocadoApp::close_quickbar(bool full_refresh) {
     if (quickbar_paused_touch_lock_) {
         quickbar_paused_touch_lock_ = false;
         hal_.set_touch_locked(true);
+        if (screen_ == ScreenId::Reader) update_reader_footer_only();
     }
     sync_glyph_aa_mode();
     if (full_refresh) hal_.request_full_refresh();
@@ -164,6 +163,7 @@ void AvocadoApp::open_quickbar() {
     if (was_paused_tlock || hal_.touch_locked()) {
         quickbar_paused_touch_lock_ = true;
         hal_.set_touch_locked(false);
+        if (screen_ == ScreenId::Reader) update_reader_footer_only();
     }
 
     const int vw = reader_view_w();
@@ -184,12 +184,6 @@ void AvocadoApp::open_quickbar() {
             static_cast<AvocadoApp*>(lv_event_get_user_data(e))->close_quickbar();
         }
     }, LV_EVENT_CLICKED, this);
-    lv_obj_add_event_cb(quickbar_backdrop_, [](lv_event_t* e) {
-        lv_indev_t* indev = lv_indev_active();
-        if (indev && lv_indev_get_gesture_dir(indev) == LV_DIR_TOP) {
-            static_cast<AvocadoApp*>(lv_event_get_user_data(e))->close_quickbar();
-        }
-    }, LV_EVENT_GESTURE, this);
 
     // Top-docked panel (centered in Landscape, full-width in Portrait)
     const int panel_w = std::min(vw, kDisplayWidth);
@@ -460,19 +454,22 @@ void AvocadoApp::open_quickbar() {
     const bool tlock_on = hal_.touch_locked() || quickbar_paused_touch_lock_;
     struct QuickAct { const char* icon; const char* label; bool active; bool disabled; int id; };
     const QuickAct acts[12] = {
+        // Row 1: Radios & Power/Frontlight
         {!wifi_active ? icons::ICON_WIFI_OFF : (wifi_conn ? icons::ICON_WIFI : icons::ICON_WIFI_LOW),
          "Wi-Fi", wifi_active, light_mode, 0},
         {icons::ICON_BLUETOOTH, "Bluetooth", bt_active, light_mode, 1},
-        {icons::ICON_REFRESH, "Refresh", false, false, 2},
-        {icons::ICON_MOON, "Sleep", false, false, 3},
         {light_mode ? icons::ICON_LEAF : icons::ICON_ZAP, light_mode ? "Light Mode" : "Full Mode", light_mode, false, 4},
         {icons::ICON_SUN, fl_on ? "Light On" : "Light Off", fl_on, false, 5},
-        {icons::ICON_HEADPHONES, "Audio", audio_player_.state().playing, false, 6},
+        // Row 2: Display Orientation, Touch & Refresh
         {icons::ICON_FORWARD, land_on ? "Landscape" : "Portrait", land_on, false, 7},
-        {icons::ICON_LOCK, tlock_on ? "Touch Off" : "Touch Lock", tlock_on, false, 8},
         {icons::ICON_REWIND, cfg_.orientation_auto ? "Auto-Rot On" : "Auto-Rotate", cfg_.orientation_auto, false, 9},
+        {icons::ICON_LOCK, tlock_on ? "Touch Off" : "Touch Lock", tlock_on, false, 8},
+        {icons::ICON_REFRESH, "Refresh", false, false, 2},
+        // Row 3: Media, Navigation & Sleep
+        {icons::ICON_HEADPHONES, "Audio", audio_player_.state().playing, false, 6},
         {icons::ICON_GRID, "Apps", false, false, 10},
         {icons::ICON_SETTINGS, "Settings", false, false, 11},
+        {icons::ICON_MOON, "Sleep", false, false, 3},
     };
 
     for (const auto& ac : acts) {
@@ -556,6 +553,8 @@ void AvocadoApp::open_quickbar() {
                     break;
                 }
                 case 6:
+                    a->quickbar_paused_touch_lock_ = false;
+                    a->close_quickbar(false);
                     if (a->audio_player_.is_open()) a->show_screen(ScreenId::AudiobookPlayer);
                     else a->show_screen(ScreenId::Audiobooks);
                     break;
@@ -581,10 +580,12 @@ void AvocadoApp::open_quickbar() {
                     a->open_quickbar();
                     break;
                 case 10:
+                    a->quickbar_paused_touch_lock_ = false;
                     a->close_quickbar(false);
                     a->open_apps_menu();
                     break;
                 case 11:
+                    a->quickbar_paused_touch_lock_ = false;
                     a->close_quickbar(false);
                     a->show_screen(ScreenId::Settings);
                     break;
