@@ -318,30 +318,69 @@ object EpubOptimizer {
         )
     }
 
+    /**
+     * Scales, center-crops, and grayscales a wallpaper file to 684×1216 using bounded subsampling
+     * so high-megapixel camera photos do not blow Java heap.
+     */
+    suspend fun optimizeWallpaperFileForEink(sourceFile: File, isPng: Boolean = false): ByteArray =
+        withContext(Dispatchers.IO) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            sourceFile.inputStream().use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@withContext sourceFile.readBytes()
+            }
+            var sample = 1
+            while ((bounds.outWidth / sample) > 684 * 2 && (bounds.outHeight / sample) > 1216 * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val src = sourceFile.inputStream().use { BitmapFactory.decodeStream(it, null, opts) }
+                ?: return@withContext sourceFile.readBytes()
+            finalizeWallpaperBitmap(src, isPng)
+        }
+
     suspend fun optimizeWallpaperForEink(inputBytes: ByteArray, isPng: Boolean = false): ByteArray =
         withContext(Dispatchers.IO) {
-            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(inputBytes, 0, inputBytes.size, bounds)
+            var sample = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                while ((bounds.outWidth / sample) > 684 * 2 && (bounds.outHeight / sample) > 1216 * 2) {
+                    sample *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
             val src = BitmapFactory.decodeByteArray(inputBytes, 0, inputBytes.size, opts)
                 ?: return@withContext inputBytes
-            val targetW = 684
-            val targetH = 1216
-            val scale = maxOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height)
-            val scaledW = (src.width * scale).toInt().coerceAtLeast(targetW)
-            val scaledH = (src.height * scale).toInt().coerceAtLeast(targetH)
-            val scaled = Bitmap.createScaledBitmap(src, scaledW, scaledH, true)
-            val xOff = ((scaledW - targetW) / 2).coerceAtLeast(0)
-            val yOff = ((scaledH - targetH) / 2).coerceAtLeast(0)
-            val cropped = Bitmap.createBitmap(scaled, xOff, yOff, targetW, targetH)
-            val gray = toGrayscaleBitmap(cropped)
-            if (scaled != src) scaled.recycle()
-            if (cropped != scaled) cropped.recycle()
-            src.recycle()
-            ByteArrayOutputStream().use { bos ->
-                gray.compress(if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 86, bos)
-                gray.recycle()
-                bos.toByteArray()
-            }
+            finalizeWallpaperBitmap(src, isPng)
         }
+
+    private fun finalizeWallpaperBitmap(src: Bitmap, isPng: Boolean): ByteArray {
+        val targetW = 684
+        val targetH = 1216
+        val scale = maxOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height)
+        val scaledW = (src.width * scale).toInt().coerceAtLeast(targetW)
+        val scaledH = (src.height * scale).toInt().coerceAtLeast(targetH)
+        val scaled = Bitmap.createScaledBitmap(src, scaledW, scaledH, true)
+        val xOff = ((scaledW - targetW) / 2).coerceAtLeast(0)
+        val yOff = ((scaledH - targetH) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(scaled, xOff, yOff, targetW, targetH)
+        val gray = toGrayscaleBitmap(cropped)
+        if (scaled != src) scaled.recycle()
+        if (cropped != scaled) cropped.recycle()
+        src.recycle()
+        return ByteArrayOutputStream().use { bos ->
+            gray.compress(if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 86, bos)
+            gray.recycle()
+            bos.toByteArray()
+        }
+    }
 
     private fun optimizeImageBytes(
         raw: ByteArray,

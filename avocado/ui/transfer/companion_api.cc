@@ -311,10 +311,10 @@ void AvocadoApp::apply_incoming_cfg_batch(const std::vector<std::pair<std::strin
         else if (k == "yearly_book_goal") cfg_.yearly_book_goal = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 1, 365));
         else if (k == "standby_min") {
             const int sm = std::atoi(v.c_str());
-            if (sm >= 2) cfg_.standby_timeout_sec = static_cast<uint16_t>(std::clamp(sm, 2, 60) * 60);
+            cfg_.standby_timeout_sec = (sm <= 0) ? 0 : static_cast<uint16_t>(std::clamp(sm, 2, 60) * 60);
         } else if (k == "poweroff_min") {
             const int pm = std::atoi(v.c_str());
-            if (pm >= 5) cfg_.poweroff_timeout_min = static_cast<uint16_t>(std::clamp(pm, 5, 480));
+            cfg_.poweroff_timeout_min = (pm <= 0) ? 0 : static_cast<uint16_t>(std::clamp(pm, 5, 480));
         }
         else if (k == "face_down_sleep") {
             cfg_.face_down_sleep = (v == "1" || v == "true" || v == "on");

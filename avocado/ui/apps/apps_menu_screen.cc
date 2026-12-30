@@ -300,7 +300,7 @@ void AvocadoApp::open_apps_menu(int page) {
     lv_obj_add_flag(hdr, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
 
     lv_obj_t* title_col = lv_obj_create(hdr);
-    lv_obj_set_size(title_col, kDisplayWidth - 200, LV_SIZE_CONTENT);
+    lv_obj_set_size(title_col, kDisplayWidth - 216, LV_SIZE_CONTENT);
     lv_obj_align(title_col, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_add_style(title_col, &st_flat_, 0);
     lv_obj_clear_flag(title_col, LV_OBJ_FLAG_SCROLLABLE);
@@ -313,9 +313,9 @@ void AvocadoApp::open_apps_menu(int page) {
 
     apps_drawer_edit_btn_ = lv_button_create(hdr);
     lv_obj_set_size(apps_drawer_edit_btn_, 56, 56);
-    lv_obj_align(apps_drawer_edit_btn_, LV_ALIGN_RIGHT_MID, -68, 0);
+    lv_obj_align(apps_drawer_edit_btn_, LV_ALIGN_RIGHT_MID, -78, 0);
     lv_obj_set_style_pad_all(apps_drawer_edit_btn_, 0, 0);
-    lv_obj_set_ext_click_area(apps_drawer_edit_btn_, 10);
+    lv_obj_set_ext_click_area(apps_drawer_edit_btn_, 6);
     lv_obj_add_event_cb(apps_drawer_edit_btn_, [](lv_event_t* e) {
         static_cast<AvocadoApp*>(lv_event_get_user_data(e))->toggle_drawer_edit_mode();
     }, LV_EVENT_CLICKED, this);
@@ -328,7 +328,7 @@ void AvocadoApp::open_apps_menu(int page) {
     lv_obj_set_style_border_color(xbtn, ac_ink(), 0);
     lv_obj_set_style_radius(xbtn, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_pad_all(xbtn, 0, 0);
-    lv_obj_set_ext_click_area(xbtn, 16);
+    lv_obj_set_ext_click_area(xbtn, 6);
     if (font_icon_md_) lv_obj_center(a_icon(xbtn, icons::ICON_CLOSE, font_icon_md_, ac_ink()));
     lv_obj_add_event_cb(xbtn, [](lv_event_t* e) {
         static_cast<AvocadoApp*>(lv_event_get_user_data(e))->close_apps_menu();

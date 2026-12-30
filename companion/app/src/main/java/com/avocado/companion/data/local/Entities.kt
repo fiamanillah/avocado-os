@@ -1,9 +1,16 @@
 package com.avocado.companion.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "books")
+@Entity(
+    tableName = "books",
+    indices = [
+        Index(value = ["pendingProgressSync"]),
+        Index(value = ["pendingUploadToDevice"])
+    ]
+)
 data class BookEntity(
     @PrimaryKey val relPath: String,
     val fileName: String,
@@ -46,7 +53,13 @@ data class CategoryEntity(
     val isSeries: Boolean = false
 )
 
-@Entity(tableName = "clippings")
+@Entity(
+    tableName = "clippings",
+    indices = [
+        Index(value = ["bookRelPath"]),
+        Index(value = ["pendingSync"])
+    ]
+)
 data class ClippingEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val bookRelPath: String,

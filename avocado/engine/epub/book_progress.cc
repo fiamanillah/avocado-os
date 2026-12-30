@@ -137,10 +137,15 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
         else if (k == "fmt_font") out.fmt.reading_font = v;
         else if (k == "fmt_size") out.fmt.font_size = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 18, 44));
         else if (k == "fmt_line") out.fmt.line_spacing_pct = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 100, 180));
+        else if (k == "fmt_lsp") out.fmt.letter_spacing_px = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 4));
+        else if (k == "fmt_wsp") out.fmt.word_spacing = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 2));
         else if (k == "fmt_mx") out.fmt.margin_px = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 12, 68));
         else if (k == "fmt_my") out.fmt.margin_y_px = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 8, 48));
         else if (k == "fmt_weight") out.fmt.weight_boost = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 5));
         else if (k == "fmt_align") out.fmt.text_align = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 3));
+        else if (k == "fmt_indent") out.fmt.first_line_indent = (std::atoi(v.c_str()) != 0);
+        else if (k == "fmt_pgap") out.fmt.paragraph_spacing = (std::atoi(v.c_str()) != 0);
+        else if (k == "fmt_ppx") out.fmt.para_spacing_px = static_cast<uint8_t>(std::clamp(std::atoi(v.c_str()), 0, 36));
         else if (k == "seconds") out.reading_seconds = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
         else if (k == "updated_ts") out.updated_ts = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
         else if (k == "bookmark") {
@@ -410,10 +415,14 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
             if (!prog.fmt.reading_font.empty()) {
                 f.add("fmt_font=").add(sanitize_single_line(prog.fmt.reading_font)).ch('\n');
             }
-            f.fmt("fmt_size=%d\nfmt_line=%d\nfmt_mx=%d\nfmt_my=%d\nfmt_weight=%d\nfmt_align=%d\n",
+            f.fmt("fmt_size=%d\nfmt_line=%d\nfmt_lsp=%d\nfmt_wsp=%d\nfmt_mx=%d\nfmt_my=%d\nfmt_weight=%d\nfmt_align=%d\n"
+                  "fmt_indent=%d\nfmt_pgap=%d\nfmt_ppx=%d\n",
                   static_cast<int>(prog.fmt.font_size), static_cast<int>(prog.fmt.line_spacing_pct),
+                  static_cast<int>(prog.fmt.letter_spacing_px), static_cast<int>(prog.fmt.word_spacing),
                   static_cast<int>(prog.fmt.margin_px), static_cast<int>(prog.fmt.margin_y_px),
-                  static_cast<int>(prog.fmt.weight_boost), static_cast<int>(prog.fmt.text_align));
+                  static_cast<int>(prog.fmt.weight_boost), static_cast<int>(prog.fmt.text_align),
+                  prog.fmt.first_line_indent ? 1 : 0, prog.fmt.paragraph_spacing ? 1 : 0,
+                  static_cast<int>(prog.fmt.para_spacing_px));
         }
         const bool started = (prog.progress_pct > 0 || prog.chapter_idx > 0 || prog.page_idx > 0 || prog.finished);
         uint64_t ts = prog.updated_ts;

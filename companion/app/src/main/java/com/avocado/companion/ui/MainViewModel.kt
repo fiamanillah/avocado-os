@@ -336,7 +336,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     found.usbReady -> {
                         if (_transportMode.value != TransportMode.USB_OTG) clearSyncDigests()
                         _transportMode.value = TransportMode.USB_OTG
-                        connectAndSync()
+                        connectAndSync(found.usbStatus)
                     }
                     !silentIfNotFound -> {
                         _toastMessage.value = found.statusNote
@@ -493,15 +493,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun connectAndSync() {
-        cancelBackgroundSync(silent = true)
-        connectJob = viewModelScope.launch {
-            _busyMessage.value = "Connecting to Metalio E-Ink 4 Plus..."
-            val tr = activeTransport()
-            val pingRes = try {
-                tr.pingResult()
+    private fun runBusy(label: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            _busyMessage.value = label
+            try {
+                block()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _toastMessage.value = e.message ?: "Operation failed"
             } finally {
                 _busyMessage.value = null
+            }
+        }
+    }
+
+    fun connectAndSync(precheckedStatus: DeviceStatus? = null) {
+        cancelBackgroundSync(silent = true)
+        connectJob = viewModelScope.launch {
+            val tr = activeTransport()
+            val pingRes = if (precheckedStatus != null) {
+                Result.success(precheckedStatus)
+            } else {
+                _busyMessage.value = "Connecting to Metalio E-Ink 4 Plus..."
+                try {
+                    tr.pingResult()
+                } finally {
+                    _busyMessage.value = null
+                }
             }
 
             val st = pingRes.getOrElse { err ->
@@ -808,10 +827,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteCategoryWithAction(name: String, moveToCategory: String?, removeSyncRecords: Boolean) {
-        viewModelScope.launch {
-            _busyMessage.value = "Updating category '$name'..."
+        runBusy("Updating category '$name'...") {
             repo.deleteCategoryWithAction(name, moveToCategory, removeSyncRecords, activeTransport())
-            _busyMessage.value = null
             _toastMessage.value = "Removed '$name' & reorganized books"
         }
     }
@@ -850,23 +867,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun batchAssignCategory(relPaths: List<String>, category: String) {
         if (relPaths.isEmpty()) return
-        viewModelScope.launch {
-            _busyMessage.value = "Assigning ${relPaths.size} books to '$category'..."
+        runBusy("Assigning ${relPaths.size} books to '$category'...") {
             repo.batchAssignCategory(
                 relPaths = relPaths,
                 category = category,
                 transport = if (_deviceStatus.value.connected) activeTransport() else null
             )
-            _busyMessage.value = null
             _toastMessage.value = "Moved ${relPaths.size} books to '$category'"
         }
     }
 
     fun setCategoryBooks(categoryName: String, memberRelPaths: Set<String>) {
-        viewModelScope.launch {
-            _busyMessage.value = "Updating books in '$categoryName'..."
+        runBusy("Updating books in '$categoryName'...") {
             repo.setCategoryBooks(categoryName, memberRelPaths, activeTransport())
-            _busyMessage.value = null
             _toastMessage.value = "Updated '$categoryName' (${memberRelPaths.size} books) & synced"
         }
     }
@@ -886,8 +899,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         genresCsv: String,
         description: String
     ) {
-        viewModelScope.launch {
-            _busyMessage.value = "Saving metadata to app & e-reader..."
+        runBusy("Saving metadata to app & e-reader...") {
             val updated = repo.saveManualBookMetadata(
                 relPath = relPath,
                 title = title,
@@ -904,7 +916,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 description = description,
                 transport = activeTransport()
             )
-            _busyMessage.value = null
             _toastMessage.value = if (updated != null) {
                 "Metadata saved & synced for ${updated.title}"
             } else "Failed to save metadata"
@@ -916,24 +927,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun syncCategoriesNow() {
-        viewModelScope.launch {
-            _busyMessage.value = "Pushing categories to device..."
+        runBusy("Pushing categories to device...") {
             val ok = repo.pushAllCategories(activeTransport())
-            _busyMessage.value = null
             _toastMessage.value = if (ok) "Categories synced to Metalio Library" else "Connect device to sync categories"
         }
     }
 
     fun enrichMetadata(relPath: String, preferReaderRefresh: Boolean = true) {
-        viewModelScope.launch {
-            _busyMessage.value = "Syncing E-Reader metadata & cover (online fallback for gaps)..."
+        runBusy("Syncing E-Reader metadata & cover (online fallback for gaps)...") {
             val updated = repo.enrichMetadata(
                 relPath = relPath,
                 transport = activeTransport(),
                 allowOnlineFallback = true,
                 preferReaderCoverRefresh = preferReaderRefresh
             )
-            _busyMessage.value = null
             _toastMessage.value = if (updated != null && (updated.localCoverPath.isNotBlank() || updated.description.isNotBlank() || updated.isbn.isNotBlank() || updated.pageCount > 0)) {
                 "Reader-first metadata & cover cached for ${updated.title}"
             } else {
@@ -971,11 +978,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteBookSync(book: BookEntity, koUrl: String = "", koUser: String = "", koPass: String = "") {
-        viewModelScope.launch {
-            _busyMessage.value = "Removing book sync..."
+        runBusy("Removing book sync...") {
             val cfg = _koSyncConfig.value
             val cachedHash = companionPrefs.getCachedKoHash(book.relPath)
-            val koDocHash = cachedHash.ifBlank { TsvSyncCodec.md5Hex(book.fileName) }
+            val koDocHash = cachedHash.ifBlank {
+                if (!cfg.matchByFilename && book.localFilePath.isNotBlank()) {
+                    File(book.localFilePath).takeIf { it.exists() }?.let { TsvSyncCodec.koreaderPartialMd5(it) }.orEmpty()
+                } else ""
+            }.ifBlank { TsvSyncCodec.md5Hex(book.fileName) }
             val ok = repo.deleteBookSync(
                 bookRelPath = book.relPath,
                 transport = activeTransport(),
@@ -984,7 +994,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 kosyncPass = koPass.ifBlank { cfg.pass },
                 docHash = koDocHash
             )
-            _busyMessage.value = null
             _toastMessage.value = if (ok) "Book sync removed from server & device" else "Cleared local sync"
         }
     }
@@ -1225,12 +1234,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val ctx = getApplication<Application>()
             val rawName = (queryDisplayName(ctx, uri) ?: "sleep_${System.currentTimeMillis()}.jpg")
                 .substringBeforeLast('.') + ".jpg"
+            val tmpSrc = File(ctx.cacheDir, "src_$rawName")
             val tmpFile = File(ctx.cacheDir, rawName)
-            runCatching {
-                val bytes = withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("Cannot read image")
+            try {
+                withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                        tmpSrc.outputStream().use { out -> inp.copyTo(out) }
+                    } ?: error("Cannot read image")
                 }
-                val optBytes = EpubOptimizer.optimizeWallpaperForEink(bytes, isPng = false)
+                val optBytes = EpubOptimizer.optimizeWallpaperFileForEink(tmpSrc, isPng = false)
                 withContext(Dispatchers.IO) { tmpFile.writeBytes(optBytes) }
                 val tr = activeTransport()
                 val (ok, msg) = tr.uploadFile("wallpapers", "", rawName, tmpFile)
@@ -1239,11 +1251,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 _settings.value = tr.fetchSettings()
                 _toastMessage.value = if (ok) "Sleep screen uploaded: $rawName" else "Upload failed: $msg"
-            }.onFailure {
-                _toastMessage.value = "Wallpaper error: ${it.message}"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _toastMessage.value = "Wallpaper error: ${t.message}"
+            } finally {
+                tmpSrc.delete()
+                tmpFile.delete()
+                _busyMessage.value = null
             }
-            tmpFile.delete()
-            _busyMessage.value = null
         }
     }
 

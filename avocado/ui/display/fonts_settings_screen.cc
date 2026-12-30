@@ -3,7 +3,8 @@
 namespace avocado {
 
 void AvocadoApp::render_fonts_settings() {
-    auto fonts = paths_.list_fonts();
+    invalidate_font_cache();
+    const auto& fonts = get_font_entries();
     fonts_cache_names_.clear();
     fonts_cache_names_.reserve(fonts.size());
     for (const auto& f : fonts) fonts_cache_names_.push_back(f.name);

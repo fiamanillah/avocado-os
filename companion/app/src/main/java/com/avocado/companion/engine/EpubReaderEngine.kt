@@ -140,8 +140,15 @@ object EpubReaderEngine {
             runCatching {
                 ZipFile(file).use { zip ->
                     val ent = findZipEntry(zip, imagePath) ?: return@use null
+                    val rawBytes = if (ent.size in 1..4_000_000) {
+                        zip.getInputStream(ent).use { it.readBytes() }
+                    } else null
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    zip.getInputStream(ent).use { BitmapFactory.decodeStream(it, null, bounds) }
+                    if (rawBytes != null) {
+                        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                    } else {
+                        zip.getInputStream(ent).use { BitmapFactory.decodeStream(it, null, bounds) }
+                    }
                     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use null
                     var sample = 1
                     val reqW = maxWidthPx.coerceIn(240, 2048)
@@ -150,7 +157,11 @@ object EpubReaderEngine {
                         inSampleSize = sample
                         inPreferredConfig = Bitmap.Config.ARGB_8888
                     }
-                    val bmp = zip.getInputStream(ent).use { BitmapFactory.decodeStream(it, null, opts) }
+                    val bmp = if (rawBytes != null) {
+                        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+                    } else {
+                        zip.getInputStream(ent).use { BitmapFactory.decodeStream(it, null, opts) }
+                    }
                     if (bmp != null) imageMemCache.put(key, bmp)
                     bmp
                 }

@@ -36,20 +36,21 @@ void AvocadoApp::reader_refresh_page_only() {
     }
 }
 
-void AvocadoApp::reader_repaginate_keep_pos() {
+void AvocadoApp::reader_repaginate_keep_pos(bool force_rebuild) {
     clear_page_cache(false);
     const double frac = (cur_pages_.size() > 1)
                             ? (static_cast<double>(cur_page_) / static_cast<double>(cur_pages_.size() - 1))
                             : 0.0;
-    const int old_sz = std::max<int>(12, reader_repaginate_old_size_ > 0 ? reader_repaginate_old_size_ : cfg_.reading_font_size);
-    const int new_sz = std::max<int>(12, cfg_.reading_font_size);
+    const uint8_t cur_fs = active_reading_font_size();
+    const int old_sz = std::max<int>(12, reader_repaginate_old_size_ > 0 ? reader_repaginate_old_size_ : cur_fs);
+    const int new_sz = std::max<int>(12, cur_fs);
     const double area_ratio = (old_sz != new_sz)
                                   ? (static_cast<double>(new_sz * new_sz) / static_cast<double>(old_sz * old_sz))
                                   : 1.0;
     const int est_pages = std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max<size_t>(1, cur_pages_.size())) * area_ratio)));
     const int est_target = std::clamp(static_cast<int>(std::lround(frac * static_cast<double>(est_pages - 1))),
                                       0, std::max(0, est_pages - 1));
-    reader_repaginate_old_size_ = cfg_.reading_font_size;
+    reader_repaginate_old_size_ = cur_fs;
     reader_repaginate_pending_ = false;
     reader_repaginate_at_ms_ = 0;
 
@@ -61,7 +62,7 @@ void AvocadoApp::reader_repaginate_keep_pos() {
     progress_dirty_ms_ = last_tick_ms_;
     mark_config_dirty();
 
-    if (!update_reader_in_place(/*allow_modal=*/true)) {
+    if (force_rebuild || !update_reader_in_place(/*allow_modal=*/true)) {
         lv_obj_clean(root_);
         render_reader();
     }

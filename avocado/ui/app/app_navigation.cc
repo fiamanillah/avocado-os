@@ -181,13 +181,20 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     reload_icon_fonts();
                     reload_ui_fonts();
                     dict_attempted_ = false;
-                    if (target == ScreenId::Reader && !resume_book.empty()) {
+                    if (target == ScreenId::Reader && book_.is_suspended_for_sleep() &&
+                        book_.resume_from_sleep() && book_.meta().path == resume_book) {
+                        configure_page_renderer();
+                        show_screen(ScreenId::Reader, -1, false);
+                        opened_book = true;
+                    } else if (target == ScreenId::Reader && !resume_book.empty()) {
                         opened_book = open_book_path(resume_book, /*precache_next=*/false);
                     }
                 }
                 if (!opened_book) {
                     show_screen(target, -1, false);
-                    hal_.request_full_refresh();
+                    if (target != ScreenId::Reader) {
+                        hal_.request_full_refresh();
+                    }
                 }
                 hal_.set_touch_locked(false);
                 cfg_.touch_locked = false;
@@ -570,7 +577,18 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     if (id == ScreenId::Library && (screen_ == ScreenId::Reader || screen_ == ScreenId::BookDetail)) {
         invalidate_library_sorted_cache();
     }
-    if (id != ScreenId::Reader && screen_ == ScreenId::Reader) {
+    if (id == ScreenId::Sleep && screen_ == ScreenId::Reader) {
+        reader_repaginate_pending_ = false;
+        reader_refresh_only_pending_ = false;
+        reader_repaginate_at_ms_ = 0;
+        flush_pending_saves(true);
+        stats_store_.save();
+        hal_.set_orientation_auto(false);
+        if (reader_orient_ != 0) {
+            reader_orient_ = 0;
+            hal_.set_display_orient(0);
+        }
+    } else if (id != ScreenId::Reader && screen_ == ScreenId::Reader) {
         reader_repaginate_pending_ = false;
         reader_refresh_only_pending_ = false;
         reader_repaginate_at_ms_ = 0;
@@ -612,13 +630,16 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         reader_last_turn_ms_ = last_tick_ms_;
         const int target_ori = cfg_.landscape_mode ? 1 : 0;
         if (reader_orient_ != target_ori) {
+            const bool waking_with_cached_pages = (screen_ == ScreenId::Sleep && book_.is_open() && !cur_pages_.empty());
             reader_orient_ = target_ori;
             hal_.set_display_orient(target_ori);
-            clear_page_cache(false);
-            configure_page_renderer();
-            if (book_.is_open() && !cur_paragraphs_.empty()) {
-                renderer_.paginate(cur_paragraphs_, cur_pages_);
-                cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
+            if (!waking_with_cached_pages) {
+                clear_page_cache(false);
+                configure_page_renderer();
+                if (book_.is_open() && !cur_paragraphs_.empty()) {
+                    renderer_.paginate(cur_paragraphs_, cur_pages_);
+                    cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
+                }
             }
         }
         hal_.set_orientation_auto(cfg_.orientation_auto);
@@ -822,17 +843,15 @@ void AvocadoApp::apply_reader_orientation(int orient, bool persist) {
     orient = (orient == 1 || orient == 2) ? orient : 0;
     const bool now_land = (orient != 0);
     if (reader_orient_ == orient && cfg_.landscape_mode == now_land) return;
+    if (screen_ == ScreenId::Reader && book_.is_open()) {
+        close_reader_modal(false);
+    }
     reader_orient_ = orient;
     cfg_.landscape_mode = now_land;
     if (persist) mark_config_dirty();
     hal_.set_display_orient(orient);
     if (screen_ == ScreenId::Reader && book_.is_open()) {
-        clear_page_cache(false);
-        configure_page_renderer();
-        reader_repaginate_keep_pos();
-        close_reader_modal();
-        lv_obj_clean(root_);
-        render_reader();
+        reader_repaginate_keep_pos(/*force_rebuild=*/true);
     }
 }
 

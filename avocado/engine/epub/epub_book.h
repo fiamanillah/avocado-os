@@ -61,7 +61,10 @@ class BookDocument {
 public:
     bool open(const std::string& path, const std::string& cache_dir = "");
     void close();
+    void suspend_for_sleep();
+    bool resume_from_sleep();
     bool is_open() const { return open_; }
+    bool is_suspended_for_sleep() const { return suspended_for_sleep_; }
 
     const BookMeta& meta() const { return meta_; }
     int chapter_count() const { return static_cast<int>(spine_hrefs_.size()); }
@@ -97,6 +100,7 @@ private:
                    const std::string& nav_href);
 
     bool open_ = false;
+    bool suspended_for_sleep_ = false;
     BookMeta meta_;
     ZipReader zip_;
     std::string opf_dir_;

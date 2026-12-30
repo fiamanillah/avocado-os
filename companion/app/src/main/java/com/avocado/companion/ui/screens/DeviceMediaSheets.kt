@@ -60,7 +60,8 @@ import com.avocado.companion.ui.theme.Folio
 internal fun MediaWorkspace(
     vm: MainViewModel,
     wallpapers: List<RemoteFsItem>,
-    screenshots: List<RemoteFsItem>
+    screenshots: List<RemoteFsItem>,
+    connected: Boolean
 ) {
     val ctx = LocalContext.current
     var inspecting by remember { mutableStateOf<Pair<String, RemoteFsItem>?>(null) }
@@ -103,12 +104,15 @@ internal fun MediaWorkspace(
                 Eyebrow("E-Ink Media Studio", color = Folio.Leaf)
                 Text("Wallpapers & Screenshots", style = MaterialTheme.typography.titleMedium, color = Folio.Ink)
             }
-            IconAction(Icons.Outlined.Sync, "Refresh media", { vm.loadMediaLists() })
+            if (connected) {
+                IconAction(Icons.Outlined.Sync, "Refresh media", { vm.loadMediaLists() })
+            }
         }
 
         FolioButton(
             text = "Upload & Dither Wallpaper",
             icon = Icons.Outlined.Wallpaper,
+            enabled = connected,
             onClick = { wallpaperPicker.launch(arrayOf("image/*")) },
             modifier = Modifier.fillMaxWidth()
         )

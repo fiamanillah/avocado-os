@@ -180,6 +180,12 @@ void DateTimeUiRefs::on_step(lv_event_t* e) {
     DateTimeUiRefs::sync(r);
 }
 
+void AvocadoApp::sync_datetime_ui_if_open() {
+    if (datetime_ui_refs_ && screen_ == ScreenId::SettingsDetail && settings_detail_ == 7) {
+        DateTimeUiRefs::sync(datetime_ui_refs_);
+    }
+}
+
 void AvocadoApp::render_datetime_settings() {
     build_title_bar(root_, "Date & Time", format_clock().c_str());
 
@@ -191,9 +197,15 @@ void AvocadoApp::render_datetime_settings() {
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(body, 14, 0);
 
-    auto* refs = new DateTimeUiRefs{this};
+    auto* refs = new DateTimeUiRefs();
+    refs->app = this;
+    datetime_ui_refs_ = refs;
     lv_obj_add_event_cb(body, [](lv_event_t* e) {
-        delete static_cast<DateTimeUiRefs*>(lv_event_get_user_data(e));
+        auto* r = static_cast<DateTimeUiRefs*>(lv_event_get_user_data(e));
+        if (r && r->app && r->app->datetime_ui_refs_ == r) {
+            r->app->datetime_ui_refs_ = nullptr;
+        }
+        delete r;
     }, LV_EVENT_DELETE, refs);
 
     auto make_step_btn = [&](lv_obj_t* parent, const char* lbl, int fid, int dir, int w, int h) {

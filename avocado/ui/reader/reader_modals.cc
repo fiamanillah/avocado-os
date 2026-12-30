@@ -120,14 +120,60 @@ void apply_pill_btn_active(lv_obj_t* btn, bool active) {
 }
 
 void AvocadoApp::update_reader_hub_stepper_in_place(uint8_t k, int filled_boxes, const std::string& val_txt) {
+    (void)filled_boxes;
     if (k >= 3 || !reader_modal_backdrop_) return;
-    for (int i = 0; i < 10; ++i) {
-        if (reader_hub_boxes_[k][i]) {
-            lv_obj_set_style_bg_color(reader_hub_boxes_[k][i], (i < filled_boxes) ? rc_ink() : rc_paper(), 0);
-        }
-    }
     if (reader_hub_vals_[k]) {
         lv_label_set_text(reader_hub_vals_[k], val_txt.c_str());
+    }
+    if (k == 0) {
+        const auto fl = hal_.get_frontlight();
+        const int br = fl.enabled ? fl.brightness : 0;
+        apply_stepper_btn_state(reader_hub_dec_[0], br > 0);
+        apply_stepper_btn_state(reader_hub_inc_[0], br < 100);
+    } else if (k == 1) {
+        const auto fl = hal_.get_frontlight();
+        apply_stepper_btn_state(reader_hub_dec_[1], fl.warmth > 0);
+        apply_stepper_btn_state(reader_hub_inc_[1], fl.warmth < 100);
+    } else {
+        const uint8_t cur_fs = active_reading_font_size();
+        apply_stepper_btn_state(reader_hub_dec_[2], cur_fs > 18);
+        apply_stepper_btn_state(reader_hub_inc_[2], cur_fs < 44);
+    }
+}
+
+void AvocadoApp::update_reader_hub_chapter_in_place() {
+    if (reader_modal_ != ReaderModal::Controls || !reader_modal_backdrop_) return;
+    if (reader_hub_ch_lbl_) {
+        char ch_buf[40];
+        std::snprintf(ch_buf, sizeof(ch_buf), "Chapter %d/%d", cur_chapter_ + 1, std::max(1, book_.chapter_count()));
+        lv_label_set_text(reader_hub_ch_lbl_, ch_buf);
+    }
+    if (reader_hub_pg_lbl_) {
+        char pg_buf[40];
+        std::snprintf(pg_buf, sizeof(pg_buf), "Page %d/%zu", cur_page_ + 1, std::max<size_t>(1, cur_pages_.size()));
+        lv_label_set_text(reader_hub_pg_lbl_, pg_buf);
+    }
+}
+
+void AvocadoApp::update_reader_hub_dark_btn_in_place() {
+    if (reader_modal_ != ReaderModal::Controls || !reader_hub_dark_btn_) return;
+    const bool dm = cfg_.dark_mode;
+    lv_color_t fg = dm ? rc_paper() : rc_ink();
+    lv_obj_set_style_bg_color(reader_hub_dark_btn_, dm ? rc_ink() : rc_paper(), 0);
+    if (lv_obj_t* ic = lv_obj_get_child(reader_hub_dark_btn_, 0)) {
+        if (font_icon_md_) {
+            lv_label_set_text(ic, dm ? icons::ICON_SUN : icons::ICON_MOON);
+            lv_obj_set_style_text_color(ic, fg, 0);
+        } else {
+            lv_label_set_text(ic, dm ? "Light Page" : "Dark Page");
+            lv_obj_set_style_text_color(ic, fg, 0);
+        }
+    }
+    if (lv_obj_get_child_count(reader_hub_dark_btn_) > 1) {
+        if (lv_obj_t* lb = lv_obj_get_child(reader_hub_dark_btn_, 1)) {
+            lv_label_set_text(lb, dm ? "Light Page" : "Dark Page");
+            lv_obj_set_style_text_color(lb, fg, 0);
+        }
     }
 }
 
@@ -273,8 +319,12 @@ void AvocadoApp::close_reader_modal(bool full_refresh) {
     flush_pending_reader_repaginate();
     for (int k = 0; k < 3; ++k) {
         reader_hub_vals_[k] = nullptr;
-        for (int i = 0; i < 10; ++i) reader_hub_boxes_[k][i] = nullptr;
+        reader_hub_dec_[k] = nullptr;
+        reader_hub_inc_[k] = nullptr;
     }
+    reader_hub_ch_lbl_ = nullptr;
+    reader_hub_pg_lbl_ = nullptr;
+    reader_hub_dark_btn_ = nullptr;
     for (int i = 0; i < 6; ++i) {
         reader_disp_val_[i] = nullptr;
         reader_disp_dec_[i] = nullptr;
@@ -322,7 +372,7 @@ void AvocadoApp::open_reader_display(int tab) {
             }
         }
         if (reader_display_sheet_) {
-            lv_obj_set_style_pad_row(reader_display_sheet_, (reader_display_tab_ == 1) ? 10 : 12, 0);
+            lv_obj_set_style_pad_row(reader_display_sheet_, 12, 0);
         }
         populate_reader_display_body();
         return;

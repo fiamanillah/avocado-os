@@ -8,14 +8,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FontDownload
-import androidx.compose.material.icons.outlined.InsertDriveFile
-import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.UploadFile
@@ -60,7 +60,11 @@ import com.avocado.companion.ui.components.ToggleRow
 import com.avocado.companion.ui.theme.Folio
 
 @Composable
-internal fun SendBookWorkspace(vm: MainViewModel, availableCategories: List<String>) {
+internal fun SendBookWorkspace(
+    vm: MainViewModel,
+    availableCategories: List<String>,
+    connected: Boolean
+) {
     var category by remember { mutableStateOf("Uncategorized") }
     var optimize by remember { mutableStateOf(true) }
     var stripFonts by remember { mutableStateOf(false) }
@@ -90,9 +94,13 @@ internal fun SendBookWorkspace(vm: MainViewModel, availableCategories: List<Stri
             ToggleRow("Grayscale covers & illustrations", grayscale, { grayscale = it })
             ToggleRow("Strip embedded fonts", stripFonts, { stripFonts = it })
         }
+        if (!connected) {
+            Notice("Connect your e-reader over Wi-Fi or USB OTG to upload optimized EPUBs.")
+        }
         FolioButton(
             text = "Choose & Upload Book",
             icon = Icons.Outlined.UploadFile,
+            enabled = connected,
             onClick = { picker.launch(arrayOf("application/epub+zip", "text/plain", "*/*")) },
             modifier = Modifier.fillMaxWidth()
         )
@@ -168,7 +176,8 @@ internal fun KoSyncWorkspace(
 internal fun FilesAndFontsWorkspace(
     vm: MainViewModel,
     fsItems: List<RemoteFsItem>,
-    settings: DeviceSettingsSnapshot?
+    settings: DeviceSettingsSnapshot?,
+    connected: Boolean
 ) {
     val roots = listOf("books", "fonts", "dict", "apps")
     var rootIdx by remember { mutableIntStateOf(0) }
@@ -184,7 +193,9 @@ internal fun FilesAndFontsWorkspace(
         if (uri != null) vm.uploadGenericAsset(uri, "dict")
     }
 
-    LaunchedEffect(root, currentDir) { vm.loadFs(root, currentDir) }
+    LaunchedEffect(root, currentDir, connected) {
+        if (connected) vm.loadFs(root, currentDir)
+    }
 
     if (showNewFolder) {
         FolioDialog(
@@ -217,18 +228,23 @@ internal fun FilesAndFontsWorkspace(
                 text = "Upload Font",
                 icon = Icons.Outlined.FontDownload,
                 style = ButtonStyle.Secondary,
+                enabled = connected,
                 onClick = { fontPicker.launch(arrayOf("*/*")) },
                 modifier = Modifier.weight(1f),
                 compact = true
             )
             FolioButton(
                 text = "Upload Dict",
-                icon = Icons.Outlined.MenuBook,
+                icon = Icons.AutoMirrored.Outlined.MenuBook,
                 style = ButtonStyle.Secondary,
+                enabled = connected,
                 onClick = { dictPicker.launch(arrayOf("*/*")) },
                 modifier = Modifier.weight(1f),
                 compact = true
             )
+        }
+        if (!connected) {
+            Notice("Connect via Wi-Fi or USB OTG to browse or modify e-reader folders.")
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Eyebrow("/$root/${currentDir}", color = Folio.InkSoft, modifier = Modifier.weight(1f))
@@ -241,7 +257,9 @@ internal fun FilesAndFontsWorkspace(
                         onClick = { currentDir = currentDir.substringBeforeLast('/', "") }
                     )
                 }
-                IconAction(Icons.Outlined.CreateNewFolder, "New folder", { showNewFolder = true })
+                if (connected) {
+                    IconAction(Icons.Outlined.CreateNewFolder, "New folder", { showNewFolder = true })
+                }
             }
         }
     }
@@ -251,13 +269,15 @@ internal fun FilesAndFontsWorkspace(
         ChipRow(
             items = settings.availableFonts,
             selected = settings.readingFont,
-            onSelect = { f -> vm.applyDeviceSettings(mapOf("reading_font" to f)) }
+            onSelect = { f -> if (connected) vm.applyDeviceSettings(mapOf("reading_font" to f)) }
         )
     }
 
     SectionLabel("Entries (${fsItems.size})")
     FolioCard(modifier = Modifier.fillMaxWidth()) {
-        if (fsItems.isEmpty()) {
+        if (!connected) {
+            Text("Device offline — connect to list /$root/ files.", style = MaterialTheme.typography.bodySmall, color = Folio.InkFaint)
+        } else if (fsItems.isEmpty()) {
             Text("Directory is empty.", style = MaterialTheme.typography.bodySmall, color = Folio.InkFaint)
         } else {
             fsItems.forEachIndexed { idx, item ->
@@ -265,7 +285,7 @@ internal fun FilesAndFontsWorkspace(
                 ListRow(
                     title = item.name,
                     subtitle = if (item.isDir) "Folder" else "${item.kb} KB",
-                    icon = if (item.isDir) Icons.Outlined.Folder else Icons.Outlined.InsertDriveFile,
+                    icon = if (item.isDir) Icons.Outlined.Folder else Icons.AutoMirrored.Outlined.InsertDriveFile,
                     onClick = if (item.isDir) {
                         { currentDir = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}" }
                     } else null,
@@ -287,7 +307,7 @@ internal fun FilesAndFontsWorkspace(
 }
 
 @Composable
-internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
+internal fun PluginsAndOtaWorkspace(vm: MainViewModel, connected: Boolean, isWifiMode: Boolean) {
     var catalog by remember { mutableStateOf<List<PluginInfoDto>>(emptyList()) }
     var installed by remember { mutableStateOf<Set<String>>(emptySet()) }
     var catalogNote by remember { mutableStateOf("Tap Refresh to load SD-card plugins from GitHub.") }
@@ -303,6 +323,7 @@ internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
                 text = "Refresh",
                 icon = Icons.Outlined.CloudDownload,
                 style = ButtonStyle.Secondary,
+                enabled = connected,
                 compact = true,
                 onClick = {
                     catalogNote = "Loading catalog…"
@@ -314,7 +335,11 @@ internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
                 }
             )
         }
-        Text(catalogNote, style = MaterialTheme.typography.bodySmall, color = Folio.InkFaint)
+        Text(
+            if (connected) catalogNote else "Connect over Wi-Fi or USB OTG to manage plugins.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Folio.InkFaint
+        )
         catalog.forEach { item ->
             val isInst = installed.contains(item.id)
             FolioCard(tone = CardTone.Sunken, modifier = Modifier.fillMaxWidth()) {
@@ -336,6 +361,7 @@ internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
                     FolioButton(
                         text = if (isInst) "Remove" else "Install",
                         style = if (isInst) ButtonStyle.Danger else ButtonStyle.Primary,
+                        enabled = connected,
                         compact = true,
                         onClick = {
                             if (isInst) {
@@ -363,9 +389,16 @@ internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
             style = MaterialTheme.typography.bodySmall,
             color = Folio.InkSoft
         )
+        if (!connected || !isWifiMode) {
+            Notice(
+                if (!connected) "Connect your e-reader in Wi-Fi mode to push firmware OTA updates."
+                else "Switch to Wi-Fi mode to push firmware OTA (unavailable in USB OTG mode)."
+            )
+        }
         FolioButton(
             text = "Push Latest Firmware to E-Reader",
             icon = Icons.Outlined.SystemUpdate,
+            enabled = connected && isWifiMode,
             onClick = {
                 otaMsg = "Checking GitHub…"
                 vm.pushFirmwareOta(onStep = { otaMsg = it }) { _, msg -> otaMsg = msg }
@@ -379,12 +412,25 @@ internal fun PluginsAndOtaWorkspace(vm: MainViewModel) {
 }
 
 @Composable
-internal fun GoalsAndPowerWorkspace(vm: MainViewModel, settings: DeviceSettingsSnapshot?) {
+internal fun GoalsAndPowerWorkspace(
+    vm: MainViewModel,
+    settings: DeviceSettingsSnapshot?,
+    connected: Boolean,
+    isUsbOtg: Boolean
+) {
     var dailyGoal by remember(settings?.dailyGoalMin) { mutableStateOf((settings?.dailyGoalMin ?: 30).toString()) }
     var yearlyGoal by remember(settings?.yearlyBookGoal) { mutableStateOf((settings?.yearlyBookGoal ?: 24).toString()) }
-    var standbyMin by remember(settings?.standbyMin) { mutableStateOf((settings?.standbyMin ?: 5).toString()) }
-    var poweroffMin by remember(settings?.poweroffMin) { mutableStateOf((settings?.poweroffMin ?: 0).toString()) }
+    var standbyMinVal by remember(settings?.standbyMin) { mutableIntStateOf(settings?.standbyMin ?: 5) }
+    var poweroffMinVal by remember(settings?.poweroffMin) { mutableIntStateOf(settings?.poweroffMin ?: 60) }
     var faceDownSleep by remember(settings?.faceDownSleep) { mutableStateOf(settings?.faceDownSleep ?: true) }
+
+    val standbyOptions = remember(standbyMinVal) { (listOf(0, 2, 5, 10, 15, 30) + standbyMinVal).distinct().sorted() }
+    val poweroffOptions = remember(poweroffMinVal) { (listOf(0, 30, 60, 120, 240) + poweroffMinVal).distinct().sorted() }
+    fun fmtMin(m: Int) = when {
+        m <= 0 -> "Off"
+        m % 60 == 0 -> "${m / 60}h"
+        else -> "${m}m"
+    }
 
     FolioCard(modifier = Modifier.fillMaxWidth()) {
         Eyebrow("Reading Goals & Power", color = Folio.Leaf)
@@ -392,25 +438,47 @@ internal fun GoalsAndPowerWorkspace(vm: MainViewModel, settings: DeviceSettingsS
             FolioTextField(dailyGoal, { dailyGoal = it }, label = "Daily (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
             FolioTextField(yearlyGoal, { yearlyGoal = it }, label = "Yearly (books)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
-            FolioTextField(standbyMin, { standbyMin = it }, label = "Sleep (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
-            FolioTextField(poweroffMin, { poweroffMin = it }, label = "Power-Off (min)", keyboardType = KeyboardType.Number, modifier = Modifier.weight(1f))
-        }
+        SectionLabel("Auto-Sleep Timeout")
+        ChipRow(
+            items = standbyOptions.map { fmtMin(it) },
+            selected = fmtMin(standbyMinVal),
+            onSelect = { lbl ->
+                standbyMinVal = standbyOptions.firstOrNull { fmtMin(it) == lbl } ?: standbyMinVal
+            },
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+        )
+        SectionLabel("Auto Power-Off Timeout")
+        ChipRow(
+            items = poweroffOptions.map { fmtMin(it) },
+            selected = fmtMin(poweroffMinVal),
+            onSelect = { lbl ->
+                poweroffMinVal = poweroffOptions.firstOrNull { fmtMin(it) == lbl } ?: poweroffMinVal
+            },
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+        )
         ToggleRow(
             title = "Face-Down Auto-Sleep",
             subtitle = "Sleep immediately when placed face-down to stop pocket taps",
             checked = faceDownSleep,
             onCheckedChange = { faceDownSleep = it }
         )
+        if (!connected) {
+            Notice("Connect via Wi-Fi or USB OTG to sync settings with your e-reader.")
+        } else if (isUsbOtg) {
+            Notice("USB OTG writes to sys_config.json on SD card (takes effect after exiting USB mode).")
+        }
         FolioButton(
             text = "Apply Settings to E-Reader",
+            enabled = connected,
             onClick = {
+                val cleanDaily = (dailyGoal.trim().toIntOrNull() ?: 30).coerceIn(5, 240)
+                val cleanYearly = (yearlyGoal.trim().toIntOrNull() ?: 24).coerceIn(1, 365)
                 vm.applyDeviceSettings(
                     mapOf(
-                        "daily_goal_min" to dailyGoal,
-                        "yearly_book_goal" to yearlyGoal,
-                        "standby_min" to standbyMin,
-                        "poweroff_min" to poweroffMin,
+                        "daily_goal_min" to cleanDaily.toString(),
+                        "yearly_book_goal" to cleanYearly.toString(),
+                        "standby_min" to standbyMinVal.toString(),
+                        "poweroff_min" to poweroffMinVal.toString(),
                         "face_down_sleep" to if (faceDownSleep) "1" else "0"
                     )
                 )

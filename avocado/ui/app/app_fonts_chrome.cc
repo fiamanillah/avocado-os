@@ -273,6 +273,14 @@ std::vector<std::string> AvocadoApp::build_script_fallback_fonts(const std::stri
     return out;
 }
 
+const std::vector<MediaEntry>& AvocadoApp::get_font_entries() {
+    if (!font_entries_valid_) {
+        cached_font_entries_ = paths_.list_fonts();
+        font_entries_valid_ = true;
+    }
+    return cached_font_entries_;
+}
+
 void AvocadoApp::reload_ui_fonts() {
     if (is_usb_msc_active()) {
         detach_all_ui_for_font_swap();
@@ -308,7 +316,7 @@ void AvocadoApp::reload_ui_fonts() {
         if (p.empty()) p = resolve_font_file("UnifiedReader-AllInOne.ttf");
         if (p.empty()) p = resolve_font_file("NotoSans-Regular.ttf");
         if (p.empty()) {
-            auto avail = paths_.list_fonts();
+            const auto& avail = get_font_entries();
             if (!avail.empty()) p = avail[0].full_path;
         }
         resolved_ui_primary_path_ = std::move(p);
@@ -351,7 +359,9 @@ void AvocadoApp::reload_ui_fonts() {
         // English-only fallback for LVGL UI chrome (cuts up to 15 extra open FreeType handles).
         // Shaped Bangla/Arabic/English book text & titles still resolve custom SD fonts via HarfBuzz.
         const std::string& own = is_bold ? bold_path : primary_path;
-        if (!resolved_noto_sans_font_.empty() && resolved_noto_sans_font_ != own) {
+        // Skip redundant NotoSans fallback when primary already is UnifiedReader-AllInOne.
+        if (!resolved_noto_sans_font_.empty() && resolved_noto_sans_font_ != own &&
+            own != resolved_unified_font_) {
             lv_font_t* fb = load_ttf_path(resolved_noto_sans_font_, sz);
             if (fb) {
                 base->get_glyph_dsc = ft_fallback_cb;
@@ -440,24 +450,24 @@ void AvocadoApp::set_reader_aa(bool on) {
 }
 
 void AvocadoApp::configure_page_renderer() {
-    const bool use_pb = book_.is_open() && book_prog_.fmt.enabled;
+    const bool use_pb = use_per_book_fmt();
     RenderStyle rs;
     rs.width = reader_view_w();
     rs.height = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
     rs.margin_x = use_pb ? book_prog_.fmt.margin_px : cfg_.margin_px;
     rs.margin_y = use_pb ? book_prog_.fmt.margin_y_px : cfg_.margin_y_px;
-    rs.font_size = use_pb ? book_prog_.fmt.font_size : cfg_.reading_font_size;
+    rs.font_size = active_reading_font_size();
     rs.line_spacing_pct = use_pb ? book_prog_.fmt.line_spacing_pct : cfg_.line_spacing_pct;
-    rs.letter_spacing_px = cfg_.letter_spacing_px;
-    rs.word_spacing = cfg_.word_spacing;
+    rs.letter_spacing_px = active_letter_spacing_px();
+    rs.word_spacing = active_word_spacing();
     rs.weight_level = use_pb ? book_prog_.fmt.weight_boost : cfg_.weight_boost;
     rs.anti_aliasing = reader_aa_enabled();
     rs.contrast = cfg_.contrast;
     rs.image_contrast = cfg_.image_contrast;
     rs.text_align = use_pb ? book_prog_.fmt.text_align : cfg_.text_align;
-    rs.first_line_indent = cfg_.first_line_indent;
-    rs.paragraph_spacing = cfg_.paragraph_spacing;
-    rs.para_spacing_px = cfg_.para_spacing_px;
+    rs.first_line_indent = active_first_line_indent();
+    rs.paragraph_spacing = active_paragraph_spacing();
+    rs.para_spacing_px = active_para_spacing_px();
     rs.dark_mode = cfg_.dark_mode;
     rs.ruled_lines = cfg_.ruled_lines;
     rs.page_frame = cfg_.page_frame;
@@ -546,12 +556,16 @@ void AvocadoApp::init_global_chrome() {
             lv_indev_set_long_press_time(ind, 450);
             lv_indev_add_event_cb(ind, [](lv_event_t* e) {
                 auto* app = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                app->notify_user_activity(app->last_tick_ms_);
+                const lv_event_code_t code = lv_event_get_code(e);
+                if (code == LV_EVENT_PRESSED || code == LV_EVENT_RELEASED ||
+                    code == LV_EVENT_LONG_PRESSED || code == LV_EVENT_GESTURE ||
+                    code == LV_EVENT_KEY) {
+                    app->notify_user_activity(app->last_tick_ms_);
+                }
                 if (app->screen_ == ScreenId::Boot ||
                     (app->screen_ == ScreenId::Sleep && !app->sleep_is_preview_)) {
                     return;
                 }
-                lv_event_code_t code = lv_event_get_code(e);
                 if (code == LV_EVENT_PRESSED) {
                     // LVGL passes indev_obj_act in lv_event_get_param(e) for indev events.
                     lv_obj_t* act = static_cast<lv_obj_t*>(lv_event_get_param(e));

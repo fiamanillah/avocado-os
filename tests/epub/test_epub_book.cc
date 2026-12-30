@@ -435,6 +435,10 @@ static void test_xhtml_css_xml_audit_fixes() {
     }
     avocado::ZipReader zr;
     TEST_CHECK(zr.open(bomb_zip));
+    TEST_CHECK(zr.has_entry("bomb") && zr.has_entry("store"));
+    zr.close_file_only();
+    TEST_CHECK(!zr.is_open() && zr.has_entry("bomb"));
+    TEST_CHECK(zr.reopen_file_only(bomb_zip) && zr.is_open());
     std::string sout;
     std::vector<uint8_t> vout;
     TEST_CHECK(!zr.read_entry("bomb", sout));

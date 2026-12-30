@@ -28,10 +28,7 @@ data class PublicBookMetadata(
 )
 
 class MetadataClient(
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build()
+    private val http: OkHttpClient = com.avocado.companion.data.sync.DeviceDiscovery.sharedInternetClient()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "lvgl.h"
@@ -34,6 +35,8 @@
 #include "avocado/ui/avocado_keyboard.h"
 
 namespace avocado {
+
+struct DateTimeUiRefs;
 
 class AvocadoApp {
 public:
@@ -301,7 +304,29 @@ private:
     void detach_all_ui_for_font_swap();
     void refresh_library_cache(bool sync_index = true);
     bool refresh_library_cache_unlocked(bool sync_index = true);
-    void release_all_sd_handles();
+    void release_all_sd_handles(bool suspend_book_only = false);
+    const std::vector<MediaEntry>& get_font_entries();
+    void invalidate_font_cache() { font_entries_valid_ = false; }
+    void sync_datetime_ui_if_open();
+    bool use_per_book_fmt() const { return book_.is_open() && book_prog_.fmt.enabled; }
+    uint8_t active_reading_font_size() const {
+        return use_per_book_fmt() ? book_prog_.fmt.font_size : cfg_.reading_font_size;
+    }
+    uint8_t active_letter_spacing_px() const {
+        return use_per_book_fmt() ? book_prog_.fmt.letter_spacing_px : cfg_.letter_spacing_px;
+    }
+    uint8_t active_word_spacing() const {
+        return use_per_book_fmt() ? book_prog_.fmt.word_spacing : cfg_.word_spacing;
+    }
+    bool active_first_line_indent() const {
+        return use_per_book_fmt() ? book_prog_.fmt.first_line_indent : cfg_.first_line_indent;
+    }
+    bool active_paragraph_spacing() const {
+        return use_per_book_fmt() ? book_prog_.fmt.paragraph_spacing : cfg_.paragraph_spacing;
+    }
+    uint8_t active_para_spacing_px() const {
+        return use_per_book_fmt() ? book_prog_.fmt.para_spacing_px : cfg_.para_spacing_px;
+    }
     void configure_page_renderer();
     void init_global_chrome();
     void refresh_status_bar();
@@ -391,8 +416,10 @@ private:
     bool update_reader_in_place(bool allow_modal = false);
     bool reader_selection_is_highlighted() const;
     void reader_refresh_page_only();
-    void reader_repaginate_keep_pos();
+    void reader_repaginate_keep_pos(bool force_rebuild = false);
     void update_reader_hub_stepper_in_place(uint8_t k, int filled_boxes, const std::string& val_txt);
+    void update_reader_hub_chapter_in_place();
+    void update_reader_hub_dark_btn_in_place();
     void reader_start_page_peek(bool is_prev);
     void reader_end_page_peek();
     void persist_pagination_cache();
@@ -844,8 +871,13 @@ private:
     lv_obj_t* reader_bmk_icon_ = nullptr;
     lv_obj_t* reader_back_pill_ = nullptr;
     lv_obj_t* reader_resume_pill_ = nullptr;
-    lv_obj_t* reader_hub_boxes_[3][10] = {};
     lv_obj_t* reader_hub_vals_[3] = {};
+    lv_obj_t* reader_hub_dec_[3] = {};
+    lv_obj_t* reader_hub_inc_[3] = {};
+    lv_obj_t* reader_hub_ch_lbl_ = nullptr;
+    lv_obj_t* reader_hub_pg_lbl_ = nullptr;
+    lv_obj_t* reader_hub_dark_btn_ = nullptr;
+    DateTimeUiRefs* datetime_ui_refs_ = nullptr;
     lv_obj_t* reader_display_font_val_ = nullptr;
     lv_obj_t* reader_display_sheet_ = nullptr;
     lv_obj_t* reader_display_body_ = nullptr;
@@ -918,6 +950,10 @@ private:
     int fonts_page_ = 0;
     int fonts_total_pages_ = 1;
     std::vector<std::string> fonts_cache_names_;
+    bool font_entries_valid_ = false;
+    std::vector<MediaEntry> cached_font_entries_;
+    bool cover_prune_pending_ = false;
+    std::unordered_set<std::string> cover_prune_seeds_;
     PageRenderer font_preview_renderer_;
     std::string font_preview_cache_key_;
     const lv_image_dsc_t* font_preview_dsc_ = nullptr;

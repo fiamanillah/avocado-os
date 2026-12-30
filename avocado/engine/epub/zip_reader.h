@@ -29,6 +29,8 @@ public:
     bool open_indexed(const std::string& path,
                       const std::vector<std::pair<std::string, ZipEntry>>& entries);
     void close();
+    void close_file_only();
+    bool reopen_file_only(const std::string& path);
     bool is_open() const { return fp_ != nullptr; }
 
     bool has_entry(const std::string& name) const;

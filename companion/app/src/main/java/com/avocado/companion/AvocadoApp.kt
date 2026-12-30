@@ -72,11 +72,8 @@ class AvocadoApp : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader {
-        val internetClient = OkHttpClient.Builder()
-            .dispatcher(Dispatcher().apply { maxRequests = 8; maxRequestsPerHost = 4 })
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
+        // Reuse shared internet client so public image URLs go through LAN/HTTPS security checks & shared pool.
+        val internetClient = DeviceDiscovery.sharedInternetClient()
 
         val smartFactory = Call.Factory { req: Request ->
             val client = if (isPrivateDeviceHost(req.url.host)) currentDeviceClient() else internetClient

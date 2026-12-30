@@ -30,10 +30,15 @@ struct BookFormatOverride {
     std::string reading_font;
     uint8_t font_size = 28;
     uint8_t line_spacing_pct = 138;
+    uint8_t letter_spacing_px = 0;
+    uint8_t word_spacing = 1;
     uint8_t margin_px = 38;
     uint8_t margin_y_px = 22;
     uint8_t weight_boost = 2;
     uint8_t text_align = 1;
+    bool first_line_indent = true;
+    bool paragraph_spacing = false;
+    uint8_t para_spacing_px = 12;
 };
 
 struct BookProgress {

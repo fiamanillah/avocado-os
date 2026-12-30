@@ -32,6 +32,20 @@ void ZipReader::close() {
     entries_.clear();
 }
 
+void ZipReader::close_file_only() {
+    if (fp_) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+    }
+}
+
+bool ZipReader::reopen_file_only(const std::string& path) {
+    if (fp_) return true;
+    if (entries_.empty()) return open(path);
+    fp_ = std::fopen(path.c_str(), "rb");
+    return fp_ != nullptr;
+}
+
 bool ZipReader::open(const std::string& path) {
     close();
     fp_ = std::fopen(path.c_str(), "rb");

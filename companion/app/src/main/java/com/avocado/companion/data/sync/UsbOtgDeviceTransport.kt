@@ -246,6 +246,14 @@ class UsbOtgDeviceTransport(
                 }
             }
         }
+        val metaMap = mutableMapOf<String, List<String>>()
+        readText(settingsDir?.findFile("book_meta.tsv"))?.lineSequence()?.forEach { raw ->
+            val line = raw.trimEnd('\r')
+            if (line.isBlank() || line.startsWith("#")) return@forEach
+            val cols = line.split('\t')
+            val key = cols.getOrNull(0)?.trim().orEmpty()
+            if (key.isNotEmpty()) metaMap[key] = cols
+        }
 
         val booksDir = r.findFile("books")
             ?: return@withContext Result.failure(java.io.IOException("USB OTG books directory unavailable"))
@@ -273,15 +281,27 @@ class UsbOtgDeviceTransport(
                 val posKey = posHashForRel(rel, posMap)
                 val pos = posMap[posKey]
                 val cr = catRows[rel]
+                val meta = metaMap[rel]
+                val fallbackTitle = nm.substringBeforeLast('.')
+                val resolvedTitle = meta?.getOrNull(1)?.trim()?.ifBlank { null }
+                    ?: pos?.bookTitle?.ifBlank { null }
+                    ?: fallbackTitle
+                val resolvedAuthor = meta?.getOrNull(2)?.trim()?.ifBlank { null } ?: "Unknown Author"
                 BookEntity(
                     relPath = rel,
                     fileName = nm,
-                    title = pos?.bookTitle?.ifBlank { nm.substringBeforeLast('.') } ?: nm.substringBeforeLast('.'),
-                    author = "Unknown Author",
+                    title = resolvedTitle,
+                    author = resolvedAuthor,
                     category = cr?.category ?: rel.substringBefore('/', "Uncategorized").let { if (it == rel) "Uncategorized" else it },
-                    series = cr?.series.orEmpty(),
-                    seriesIndex = cr?.seriesIndex ?: 0f,
-                    genresCsv = cr?.genres.orEmpty(),
+                    series = meta?.getOrNull(8)?.trim()?.ifBlank { cr?.series.orEmpty() } ?: cr?.series.orEmpty(),
+                    seriesIndex = meta?.getOrNull(9)?.trim()?.toFloatOrNull() ?: cr?.seriesIndex ?: 0f,
+                    genresCsv = meta?.getOrNull(7)?.trim()?.ifBlank { cr?.genres.orEmpty() } ?: cr?.genres.orEmpty(),
+                    language = meta?.getOrNull(3)?.trim().orEmpty(),
+                    publisher = meta?.getOrNull(4)?.trim().orEmpty(),
+                    publishYear = meta?.getOrNull(5)?.trim().orEmpty(),
+                    isbn = meta?.getOrNull(6)?.trim().orEmpty(),
+                    pageCount = meta?.getOrNull(10)?.trim()?.toIntOrNull() ?: 0,
+                    description = meta?.getOrNull(11)?.trim().orEmpty(),
                     progressPct = pos?.progressPct ?: 0,
                     chapterIdx = pos?.chapterIdx ?: 0,
                     pageIdx = pos?.pageIdx ?: 0,
@@ -536,10 +556,92 @@ class UsbOtgDeviceTransport(
         val fonts = r.findFile("fonts")?.listFiles()?.mapNotNull { it.name }.orEmpty()
         val walls = r.findFile("wallpapers")?.listFiles()?.mapNotNull { it.name }.orEmpty()
         val dicts = r.findFile("dict")?.listFiles()?.mapNotNull { it.name }?.filter { it.endsWith(".ifo") }.orEmpty()
-        DeviceSettingsSnapshot(availableFonts = fonts, availableWallpapers = walls, availableDicts = dicts)
+        val cfgText = readText(findPath(r, "metalio/e-ink/settings/sys_config.json"))
+        val obj = cfgText?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+        if (obj == null) {
+            return@withContext DeviceSettingsSnapshot(
+                availableFonts = fonts,
+                availableWallpapers = walls,
+                availableDicts = dicts
+            )
+        }
+        val standbySec = obj.optInt("standby_timeout_sec", 300)
+        DeviceSettingsSnapshot(
+            flEnabled = obj.optBoolean("fl_enabled", true),
+            flBrightness = obj.optInt("fl_brightness", 35),
+            flWarmth = obj.optInt("fl_warmth", 45),
+            refreshMode = obj.optInt("refresh_mode", 1),
+            fullRefreshInterval = obj.optInt("full_refresh_interval", 8),
+            sleepStyle = obj.optInt("sleep_style", 0),
+            selectedWallpaper = obj.optString("selected_wallpaper", ""),
+            lockShowClock = obj.optBoolean("lock_show_clock", true),
+            lockShowProgress = obj.optBoolean("lock_show_progress", true),
+            lockShowOwner = obj.optBoolean("lock_show_owner", false),
+            lockShowBattery = obj.optBoolean("lock_show_battery", true),
+            ownerName = obj.optString("owner_name", ""),
+            ownerContact = obj.optString("owner_contact", ""),
+            ownerMessage = obj.optString("owner_message", ""),
+            readingFont = obj.optString("reading_font", "UnifiedReader-AllInOne.ttf"),
+            uiFont = obj.optString("ui_font", "NotoSans-Regular.ttf"),
+            dailyGoalMin = obj.optInt("daily_goal_min", 30),
+            yearlyBookGoal = obj.optInt("yearly_book_goal", 24),
+            standbyMin = if (standbySec <= 0) 0 else (standbySec / 60).coerceAtLeast(2),
+            poweroffMin = obj.optInt("poweroff_timeout_min", 60),
+            faceDownSleep = obj.optBoolean("face_down_sleep", true),
+            cpuMode = obj.optInt("cpu_mode", 0),
+            kosyncEnabled = obj.optBoolean("kosync_enabled", false),
+            kosyncUrl = obj.optString("kosync_url", "https://sync.koreader.rocks"),
+            kosyncUser = obj.optString("kosync_user", ""),
+            kosyncMatchFilename = obj.optBoolean("kosync_match_filename", false),
+            availableFonts = fonts,
+            availableWallpapers = walls,
+            availableDicts = dicts
+        )
     }
 
-    override suspend fun saveSettings(pairs: Map<String, String>): Boolean = false
+    override suspend fun saveSettings(pairs: Map<String, String>): Boolean = withContext(Dispatchers.IO) {
+        if (pairs.isEmpty()) return@withContext true
+        val r = rootDoc() ?: return@withContext false
+        val settingsDir = ensureDir(r, "metalio/e-ink/settings") ?: return@withContext false
+        val existing = readText(settingsDir.findFile("sys_config.json"))
+        val obj = existing?.let { runCatching { org.json.JSONObject(it) }.getOrNull() } ?: org.json.JSONObject()
+        fun asBool(v: String) = v == "1" || v.equals("true", ignoreCase = true) || v.equals("on", ignoreCase = true)
+        for ((k, v) in pairs) {
+            when (k) {
+                "daily_goal_min" -> obj.put("daily_goal_min", (v.toIntOrNull() ?: 30).coerceIn(5, 240))
+                "yearly_book_goal" -> obj.put("yearly_book_goal", (v.toIntOrNull() ?: 24).coerceIn(1, 365))
+                "standby_min" -> {
+                    val m = v.toIntOrNull() ?: 5
+                    obj.put("standby_timeout_sec", if (m <= 0) 0 else m.coerceIn(2, 60) * 60)
+                }
+                "poweroff_min" -> {
+                    val m = v.toIntOrNull() ?: 60
+                    obj.put("poweroff_timeout_min", if (m <= 0) 0 else m.coerceIn(5, 480))
+                }
+                "face_down_sleep" -> obj.put("face_down_sleep", asBool(v))
+                "sleep_style" -> obj.put("sleep_style", (v.toIntOrNull() ?: 0).coerceIn(0, 3))
+                "selected_wallpaper" -> obj.put("selected_wallpaper", v)
+                "reading_font" -> obj.put("reading_font", v)
+                "ui_font" -> obj.put("ui_font", v)
+                "fl_enabled" -> obj.put("fl_enabled", asBool(v))
+                "fl_brightness" -> obj.put("fl_brightness", (v.toIntOrNull() ?: 35).coerceIn(0, 100))
+                "fl_warmth" -> obj.put("fl_warmth", (v.toIntOrNull() ?: 45).coerceIn(0, 100))
+                "lock_show_clock" -> obj.put("lock_show_clock", asBool(v))
+                "lock_show_progress" -> obj.put("lock_show_progress", asBool(v))
+                "lock_show_owner" -> obj.put("lock_show_owner", asBool(v))
+                "lock_show_battery" -> obj.put("lock_show_battery", asBool(v))
+                "owner_name" -> obj.put("owner_name", v)
+                "owner_contact" -> obj.put("owner_contact", v)
+                "owner_message" -> obj.put("owner_message", v)
+                "kosync_enabled" -> obj.put("kosync_enabled", asBool(v))
+                "kosync_url" -> if (PosCodec.requireHttpsUnlessLan(v).isNotBlank()) obj.put("kosync_url", v)
+                "kosync_user" -> obj.put("kosync_user", v)
+                "kosync_match_filename" -> obj.put("kosync_match_filename", asBool(v))
+                "cpu_mode" -> obj.put("cpu_mode", (v.toIntOrNull() ?: 0).coerceIn(0, 2))
+            }
+        }
+        writeText(settingsDir, "sys_config.json", obj.toString(2) + "\n")
+    }
     override suspend fun precacheAll(): Boolean = false
 
     override suspend fun fetchPlugins(): List<PluginInfoDto> = withContext(Dispatchers.IO) {
@@ -638,10 +740,6 @@ class UsbOtgDeviceTransport(
         setKey("progress", pct.coerceIn(0, 100).toString())
         if (ch != null) setKey("chapter", ch.coerceAtLeast(0).toString())
         if (pg != null) setKey("page", pg.coerceAtLeast(0).toString())
-        if (ch == null && pg == null && chapterFrac == null) {
-            setKey("chapter", "0")
-            setKey("page", "0")
-        }
         if (chapterFrac != null) {
             setKey("cfrac", String.format(java.util.Locale.US, "%.4f", chapterFrac.coerceIn(0f, 1f)))
         } else {

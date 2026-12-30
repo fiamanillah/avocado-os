@@ -329,14 +329,18 @@ void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx) {
         progress_dirty_ms_ = last_tick_ms_;
     }
     if (screen_ == ScreenId::Reader) {
-        close_reader_modal();
+        const bool keep_controls = (reader_modal_ == ReaderModal::Controls);
+        if (!keep_controls) close_reader_modal();
         const bool need_resume_rebuild = (clipping_peek_active_ && !reader_resume_pill_) ||
                                          (!clipping_peek_active_ && reader_resume_pill_) ||
                                          (reader_link_back_stack_.empty() && reader_back_pill_ && reader_resume_pill_) ||
                                          (!reader_link_back_stack_.empty() && !reader_back_pill_);
-        if (need_resume_rebuild || !update_reader_in_place()) {
+        if (need_resume_rebuild || !update_reader_in_place(/*allow_modal=*/keep_controls)) {
             lv_obj_clean(root_);
             render_reader();
+        }
+        if (keep_controls) {
+            update_reader_hub_chapter_in_place();
         }
     }
 }
@@ -727,18 +731,18 @@ bool AvocadoApp::show_dictionary_lookup(const std::string& raw_word) {
 }
 
 uint64_t AvocadoApp::current_layout_sig() const {
-    const bool use_pb = book_.is_open() && book_prog_.fmt.enabled;
+    const bool use_pb = use_per_book_fmt();
     std::string s = (use_pb && !book_prog_.fmt.reading_font.empty() ? book_prog_.fmt.reading_font : cfg_.reading_font)
-                    + "|" + std::to_string(use_pb ? book_prog_.fmt.font_size : cfg_.reading_font_size)
+                    + "|" + std::to_string(active_reading_font_size())
                     + "|" + std::to_string(use_pb ? book_prog_.fmt.line_spacing_pct : cfg_.line_spacing_pct)
                     + "|" + std::to_string(use_pb ? book_prog_.fmt.margin_px : cfg_.margin_px)
                     + "|" + std::to_string(use_pb ? book_prog_.fmt.margin_y_px : cfg_.margin_y_px)
                     + "|" + std::to_string(use_pb ? book_prog_.fmt.text_align : cfg_.text_align)
                     + "|" + std::to_string(use_pb ? book_prog_.fmt.weight_boost : cfg_.weight_boost)
-                    + "|" + std::to_string(cfg_.letter_spacing_px)
-                    + "|" + std::to_string(cfg_.word_spacing)
-                    + "|" + std::to_string(cfg_.first_line_indent ? 1 : 0)
-                    + "|" + std::to_string(cfg_.paragraph_spacing ? cfg_.para_spacing_px : 0)
+                    + "|" + std::to_string(active_letter_spacing_px())
+                    + "|" + std::to_string(active_word_spacing())
+                    + "|" + std::to_string(active_first_line_indent() ? 1 : 0)
+                    + "|" + std::to_string(active_paragraph_spacing() ? active_para_spacing_px() : 0)
                     + "|" + std::to_string(reader_top_bar_h())
                     + "|" + std::to_string(reader_footer_bar_h())
                     + "|" + std::to_string(reader_view_w())

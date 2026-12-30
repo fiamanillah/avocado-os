@@ -139,6 +139,7 @@ void AvocadoApp::invalidate_library_sorted_cache() {
     ++library_data_rev_;
     library_sorted_valid_ = false;
     library_sorted_items_.clear();
+    font_entries_valid_ = false;
 }
 
 void AvocadoApp::start_cover_worker() {
@@ -153,15 +154,22 @@ void AvocadoApp::start_cover_worker() {
         while (true) {
             PrecacheJob job;
             bool is_priority = false;
+            bool do_prune = false;
+            std::unordered_set<std::string> prune_seeds;
             {
                 std::unique_lock<std::mutex> ul(cover_bg_mu_);
                 cover_bg_cv_.wait(ul, [&]() {
                     return cover_worker_stop_ ||
                            (!cover_worker_paused_ &&
-                            (!cover_priority_jobs_.empty() || !cover_idle_jobs_.empty()));
+                            (cover_prune_pending_ || !cover_priority_jobs_.empty() || !cover_idle_jobs_.empty()));
                 });
                 if (cover_worker_stop_) break;
-                if (!cover_priority_jobs_.empty()) {
+                if (cover_prune_pending_) {
+                    do_prune = true;
+                    cover_prune_pending_ = false;
+                    prune_seeds = std::move(cover_prune_seeds_);
+                    cover_prune_seeds_.clear();
+                } else if (!cover_priority_jobs_.empty()) {
                     job = std::move(cover_priority_jobs_.front());
                     cover_priority_jobs_.pop_front();
                     is_priority = true;
@@ -171,6 +179,51 @@ void AvocadoApp::start_cover_worker() {
                 }
             }
             if (is_usb_msc_active()) continue;
+            if (do_prune) {
+                std::vector<PrecacheJob> queued;
+                auto add_targets = [&](const std::string& path, bool is_audio) {
+                    if (is_audio) {
+                        for (int sz : {192, 88, 56}) {
+                            if (!cover_cache_.has_disk_cache(path, sz, sz, true) &&
+                                !cover_cache_.is_known_missing(path)) {
+                                queued.push_back({path, sz, sz, true});
+                            }
+                        }
+                    } else if (path.size() >= 5) {
+                        std::string ext = fs::path(path).extension().string();
+                        std::transform(ext.begin(), ext.end(), ext.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (ext == ".epub") {
+                            if (!cover_cache_.has_disk_cache(path, 192, 288, false) &&
+                                !cover_cache_.is_known_missing(path)) {
+                                queued.push_back({path, 192, 288, false});
+                            }
+                            if (!cover_cache_.has_disk_cache(path, 76, 114, false) &&
+                                !cover_cache_.is_known_missing(path)) {
+                                queued.push_back({path, 76, 114, false});
+                            }
+                        }
+                    }
+                };
+                for (const auto& sp : prune_seeds) add_targets(sp, false);
+                for (const auto& a : paths_.list_audiobooks()) {
+                    cover_cache_.register_signature(a.full_path, a.size_bytes, a.mtime_sec);
+                    prune_seeds.insert(a.full_path);
+                    add_targets(a.full_path, true);
+                }
+                for (const auto& w : paths_.list_wallpapers()) {
+                    prune_seeds.insert(w.full_path);
+                }
+                (void)cover_cache_.prune_orphans(prune_seeds);
+                if (!queued.empty()) {
+                    std::lock_guard<std::mutex> lk(cover_bg_mu_);
+                    for (auto& qj : queued) {
+                        if (cover_idle_jobs_.size() >= 1024) break;
+                        cover_idle_jobs_.push_back(std::move(qj));
+                    }
+                }
+                continue;
+            }
             if (!cover_cache_.has_disk_cache(job.path, job.w, job.h, job.preserve_aspect) &&
                 !cover_cache_.is_known_missing(job.path)) {
                 cover_cache_.warm_cover(job.path, job.w, job.h, job.preserve_aspect);
@@ -207,7 +260,8 @@ void AvocadoApp::refresh_library_cache(bool sync_index) {
     refresh_library_cache_unlocked(sync_index);
 }
 
-void AvocadoApp::release_all_sd_handles() {
+void AvocadoApp::release_all_sd_handles(bool suspend_book_only) {
+    font_entries_valid_ = false;
     stop_cover_worker();
     // Stop network/transfer workers that might touch /sdcard
     hal_.cancel_wifi_connect();
@@ -248,8 +302,12 @@ void AvocadoApp::release_all_sd_handles() {
     font_preview_cache_key_.clear();
     font_preview_dsc_ = nullptr;
     ui_shaper_.release();
-    book_.close();
-    sync_active_book_snapshot();
+    if (suspend_book_only) {
+        book_.suspend_for_sleep();
+    } else {
+        book_.close();
+        sync_active_book_snapshot();
+    }
     audio_player_.close();
     recorder_.stop_all();
     dict_.close();
@@ -294,29 +352,22 @@ void AvocadoApp::queue_uncached_media_precache() {
         for (const auto& kv : library_index_.entries()) {
             cover_cache_.register_signature(kv.first, kv.second.size_bytes, kv.second.mtime_sec);
             active_paths.insert(kv.first);
-            enqueue_precache_targets(kv.first);
         }
     }
-    for (const auto& a : paths_.list_audiobooks()) {
-        cover_cache_.register_signature(a.full_path, a.size_bytes, a.mtime_sec);
-        active_paths.insert(a.full_path);
-        enqueue_precache_targets(a.full_path);
+    if (!cfg_.current_book_path.empty()) {
+        active_paths.insert(cfg_.current_book_path);
+        enqueue_precache_targets(cfg_.current_book_path);
     }
-    if (!cfg_.current_book_path.empty()) active_paths.insert(cfg_.current_book_path);
-    for (const auto& w : get_wallpapers()) {
-        active_paths.insert(w.full_path);
-    }
-    (void)cover_cache_.prune_orphans(active_paths);
-    if (!precache_jobs_.empty()) {
-        {
-            std::lock_guard<std::mutex> lk(cover_bg_mu_);
-            while (!precache_jobs_.empty()) {
-                cover_idle_jobs_.push_back(std::move(precache_jobs_.front()));
-                precache_jobs_.pop_front();
-            }
+    {
+        std::lock_guard<std::mutex> lk(cover_bg_mu_);
+        cover_prune_seeds_ = std::move(active_paths);
+        cover_prune_pending_ = true;
+        while (!precache_jobs_.empty()) {
+            cover_idle_jobs_.push_back(std::move(precache_jobs_.front()));
+            precache_jobs_.pop_front();
         }
-        notify_cover_worker();
     }
+    notify_cover_worker();
 }
 
 void AvocadoApp::queue_next_page_covers(const std::vector<std::string>& next_page_covers) {

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
+    <!-- Dynamic DHCP LAN IPs (192.168.x.x / 10.x.x.x) cannot be wildcarded in Android XML.
+         All OkHttp clients share DeviceDiscovery's interceptor to block non-LAN cleartext HTTP. -->
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

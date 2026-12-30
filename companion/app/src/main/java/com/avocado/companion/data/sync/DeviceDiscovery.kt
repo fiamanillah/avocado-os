@@ -28,6 +28,7 @@ data class UsbHardwareProbe(
 data class AutoDetectResult(
     val wifiUrl: String? = null,
     val usbReady: Boolean = false,
+    val usbStatus: DeviceStatus? = null,
     val usbHardware: UsbHardwareProbe = UsbHardwareProbe(),
     val statusNote: String = ""
 )
@@ -144,9 +145,8 @@ object DeviceDiscovery {
             )
         }
 
-        // Priority 2: Fast parallel /24 subnet scan (bound to Wi-Fi SocketFactory for Wi-Fi interfaces)
+        // Priority 2: Fast parallel /24 subnet scan sharing baseClient's connection pool & dispatcher
         val lanClient = baseClient.newBuilder()
-            .connectionPool(okhttp3.ConnectionPool(16, 10, TimeUnit.SECONDS))
             .connectTimeout(220, TimeUnit.MILLISECONDS)
             .readTimeout(450, TimeUnit.MILLISECONDS)
             .build()
@@ -175,6 +175,7 @@ object DeviceDiscovery {
             if (usbStatus != null) {
                 return@withContext AutoDetectResult(
                     usbReady = true,
+                    usbStatus = usbStatus,
                     usbHardware = usbHw.copy(detected = true, hasMountedTree = true),
                     statusNote = "Detected Metalio USB OTG Drive"
                 )

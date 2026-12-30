@@ -125,6 +125,7 @@ class BookSyncRepository(
                 pushCategoriesIfChanged(transport, bookDao.getAll())
             }
         }
+        val updatedProgBooks = mutableListOf<BookEntity>()
         for (b in bookDao.getPendingProgress()) {
             currentCoroutineContext().ensureActive()
             if (!b.onDevice && b.pendingUploadToDevice) continue
@@ -141,9 +142,12 @@ class BookSyncRepository(
                 chapterFrac = cfrac
             )
             if (ok) {
-                bookDao.upsert(b.copy(pendingProgressSync = false))
+                updatedProgBooks += b.copy(pendingProgressSync = false)
                 syncedProgress++
             }
+        }
+        if (updatedProgBooks.isNotEmpty()) {
+            db.withTransaction { bookDao.upsertAll(updatedProgBooks) }
         }
         val pendingClips = clippingDao.getPendingSync()
         if (pendingClips.isNotEmpty()) {
@@ -834,6 +838,11 @@ class BookSyncRepository(
             } else {
                 val authKey = TsvSyncCodec.md5Hex(koConfig.pass)
                 for (book in allBooks) {
+                    // Skip unread books lacking both local cache & cached hash to avoid sequential HTTP/hash storms
+                    val hasCachedHash = !cachedKoHashes[book.relPath].isNullOrBlank()
+                    if (book.progressPct == 0 && !book.syncedToServer && book.localFilePath.isBlank() && !hasCachedHash) {
+                        continue
+                    }
                     val docHash = koSyncClient.resolveHash(
                         relPath = book.relPath,
                         fileName = book.fileName,
@@ -856,6 +865,8 @@ class BookSyncRepository(
                             bookDao.upsert(
                                 book.copy(
                                     progressPct = remotePct,
+                                    chapterIdx = 0,
+                                    pageIdx = 0,
                                     finished = remotePct >= 100,
                                     updatedTs = mergedTs,
                                     syncedToServer = true

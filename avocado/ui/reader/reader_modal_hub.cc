@@ -37,11 +37,12 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
             a->request_open_library();
         }, LV_EVENT_CLICKED, this);
 
+        const int title_max_w = std::max(180, vw - 250);
         std::string ch_t = reader_current_chapter_title();
-        lv_obj_t* ct = make_ui_text(top_bar, ch_t.c_str(), f_sm(), rc_ink(), 404, 1, LV_TEXT_ALIGN_LEFT);
+        lv_obj_t* ct = make_ui_text(top_bar, ch_t.c_str(), f_sm(), rc_ink(), title_max_w, 1, LV_TEXT_ALIGN_LEFT);
         lv_obj_align(ct, LV_ALIGN_TOP_LEFT, 150, 10);
 
-        lv_obj_t* bt = make_ui_text(top_bar, book_.meta().title.c_str(), f_xs(), rc_muted(), 404, 1, LV_TEXT_ALIGN_LEFT);
+        lv_obj_t* bt = make_ui_text(top_bar, book_.meta().title.c_str(), f_xs(), rc_muted(), title_max_w, 1, LV_TEXT_ALIGN_LEFT);
         lv_obj_align(bt, LV_ALIGN_BOTTOM_LEFT, 150, -10);
 
         bool bmed = is_current_page_bookmarked();
@@ -72,7 +73,8 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
             }
         }, LV_EVENT_CLICKED, this);
 
-        // Bottom Control Hub (Chapter Stepper + 3x Clickable 10-Box Steppers + 5x3 Icon Action Grid)
+        // Bottom Control Hub (Chapter Stepper + Compact 3-Stepper Strip + 4x2 Icon Action Grid)
+        const int inner_w = vw - 40;
         lv_obj_t* hub = lv_obj_create(reader_modal_backdrop_);
         lv_obj_set_size(hub, vw, LV_SIZE_CONTENT);
         lv_obj_align(hub, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -82,27 +84,27 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_style_border_width(hub, 2, 0);
         lv_obj_set_style_border_color(hub, rc_ink(), 0);
         lv_obj_set_style_pad_hor(hub, 20, 0);
-        lv_obj_set_style_pad_top(hub, 14, 0);
-        lv_obj_set_style_pad_bottom(hub, 16, 0);
+        lv_obj_set_style_pad_top(hub, 12, 0);
+        lv_obj_set_style_pad_bottom(hub, 14, 0);
         lv_obj_set_flex_flow(hub, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(hub, 12, 0);
+        lv_obj_set_style_pad_row(hub, 10, 0);
 
         if (!reader_toast_.empty()) {
             lv_obj_t* tl = r_label(hub, reader_toast_.c_str(), f_xs(), rc_ink());
             lv_obj_set_style_text_align(tl, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_width(tl, kDisplayWidth - 40);
+            lv_obj_set_width(tl, inner_w);
             reader_toast_.clear();
         }
 
         // Row 1: Chapter Stepper (< Chapter | Chapter X/Y · Page A/B | Chapter >)
         lv_obj_t* crow = lv_obj_create(hub);
-        lv_obj_set_size(crow, kDisplayWidth - 40, 58);
+        lv_obj_set_size(crow, inner_w, 54);
         lv_obj_add_style(crow, &st_flat_, 0);
         lv_obj_clear_flag(crow, LV_OBJ_FLAG_SCROLLABLE);
 
         auto mk_ch_btn = [&](const char* txt, bool left, lv_align_t al, int delta) {
             lv_obj_t* b = lv_button_create(crow);
-            lv_obj_set_size(b, 152, 48);
+            lv_obj_set_size(b, 152, 46);
             lv_obj_align(b, al, 0, 0);
             lv_obj_add_style(b, &st_row_, 0);
             lv_obj_set_style_border_color(b, rc_ink(), 0);
@@ -120,14 +122,13 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 int d = static_cast<int>(reinterpret_cast<intptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
                 a->jump_to_chapter(a->cur_chapter_ + d, 0);
-                a->open_reader_modal(ReaderModal::Controls);
             }, LV_EVENT_CLICKED, this);
         };
         mk_ch_btn("Chapter", true, LV_ALIGN_LEFT_MID, -1);
         mk_ch_btn("Chapter", false, LV_ALIGN_RIGHT_MID, +1);
 
         lv_obj_t* cinfo = lv_obj_create(crow);
-        lv_obj_set_size(cinfo, 300, 54);
+        lv_obj_set_size(cinfo, std::max(180, inner_w - 320), 50);
         lv_obj_align(cinfo, LV_ALIGN_CENTER, 0, 0);
         lv_obj_add_style(cinfo, &st_flat_, 0);
         lv_obj_clear_flag(cinfo, LV_OBJ_FLAG_SCROLLABLE);
@@ -138,16 +139,16 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         char ch_buf[40], pg_buf[40];
         std::snprintf(ch_buf, sizeof(ch_buf), "Chapter %d/%d", cur_chapter_ + 1, std::max(1, book_.chapter_count()));
         std::snprintf(pg_buf, sizeof(pg_buf), "Page %d/%zu", cur_page_ + 1, std::max<size_t>(1, cur_pages_.size()));
-        r_label(cinfo, ch_buf, f_sm(), rc_ink());
-        r_label(cinfo, pg_buf, f_xs(), rc_muted());
+        reader_hub_ch_lbl_ = r_label(cinfo, ch_buf, f_sm(), rc_ink());
+        reader_hub_pg_lbl_ = r_label(cinfo, pg_buf, f_xs(), rc_muted());
 
-        // Shared 10-box clickable segmented stepper rows (Brightness, Warmth, Text Size)
+        // Row 2: Compact 3-Stepper Quick Strip (Light, Warmth, Text Size in one clean horizontal row)
         auto reader_stepper_cb = [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             uintptr_t pk = reinterpret_cast<uintptr_t>(
                 lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
             uint8_t k = static_cast<uint8_t>((pk >> 8) & 0xFF);
-            uint8_t code = static_cast<uint8_t>(pk & 0xFF);  // 0=minus, 1=plus, 2=icon toggle, 11..20=box 1..10
+            uint8_t code = static_cast<uint8_t>(pk & 0xFF);  // 0=minus, 1=plus, 2=icon quick-toggle
             if (k == 0) {
                 auto fl = a->hal_.get_frontlight();
                 if (code == 2) {
@@ -160,9 +161,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                     }
                 } else {
                     int v = fl.enabled ? fl.brightness : 0;
-                    if (code == 0) v = std::max(0, v - 5);
-                    else if (code == 1) v = std::min(100, v + 5);
-                    else v = (code - 10) * 10;
+                    v = (code == 0) ? std::max(0, v - 10) : std::min(100, v + 10);
                     fl.brightness = static_cast<uint8_t>(v);
                     fl.enabled = (v > 0);
                     if (fl.brightness > 0) a->prev_brightness_ = fl.brightness;
@@ -170,24 +169,20 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 a->cfg_.frontlight = fl;
                 a->hal_.set_frontlight(fl);
                 a->mark_config_dirty();
-                int bx = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
-                a->update_reader_hub_stepper_in_place(0, bx, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
+                a->update_reader_hub_stepper_in_place(0, 0, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
             } else if (k == 1) {
                 auto fl = a->hal_.get_frontlight();
                 if (code == 2) {
                     fl.warmth = (fl.warmth >= 50) ? 0 : 100;
                 } else {
                     int v = fl.warmth;
-                    if (code == 0) v = std::max(0, v - 10);
-                    else if (code == 1) v = std::min(100, v + 10);
-                    else v = (code - 10) * 10;
+                    v = (code == 0) ? std::max(0, v - 10) : std::min(100, v + 10);
                     fl.warmth = static_cast<uint8_t>(v);
                 }
                 a->cfg_.frontlight = fl;
                 a->hal_.set_frontlight(fl);
                 a->mark_config_dirty();
-                int bx = std::clamp((fl.warmth + 5) / 10, 0, 10);
-                a->update_reader_hub_stepper_in_place(1, bx, std::to_string(fl.warmth) + "%");
+                a->update_reader_hub_stepper_in_place(1, 0, std::to_string(fl.warmth) + "%");
             } else {
                 bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
                 auto& fs_ref = pb ? a->book_prog_.fmt.font_size : a->cfg_.reading_font_size;
@@ -195,48 +190,93 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 int v = fs_ref;
                 if (code == 2) v = 28;
                 else if (code == 0) v = std::max(18, v - 2);
-                else if (code == 1) v = std::min(44, v + 2);
-                else v = std::clamp(18 + (code - 11) * 2, 18, 44);
+                else v = std::min(44, v + 2);
                 fs_ref = static_cast<uint8_t>(v);
-                int bx = std::clamp(((static_cast<int>(fs_ref) - 18) / 2) + 1, 1, 10);
-                a->update_reader_hub_stepper_in_place(2, bx, std::to_string(fs_ref));
+                a->update_reader_hub_stepper_in_place(2, 0, std::to_string(fs_ref));
                 if (pb) a->save_current_progress(); else a->mark_config_dirty();
                 a->schedule_reader_repaginate(220);
             }
         };
 
         auto fl = hal_.get_frontlight();
-        const uint8_t cur_fs = (reader_scope_per_book_ && book_.is_open() && book_prog_.fmt.enabled)
-                                   ? book_prog_.fmt.font_size
-                                   : cfg_.reading_font_size;
-        int br_boxes = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
-        int wm_boxes = std::clamp((fl.warmth + 5) / 10, 0, 10);
-        int sz_boxes = std::clamp(((static_cast<int>(cur_fs) - 18) / 2) + 1, 1, 10);
+        const uint8_t cur_fs = active_reading_font_size();
+        const int br_cur = fl.enabled ? fl.brightness : 0;
 
-        build_box_stepper(hub, icons::ICON_SUN, br_boxes,
-                          std::to_string(fl.enabled ? fl.brightness : 0) + "%", 0, reader_stepper_cb,
-                          644, reader_hub_boxes_[0], &reader_hub_vals_[0]);
-        build_box_stepper(hub, icons::ICON_FLAME, wm_boxes,
-                          std::to_string(fl.warmth) + "%", 1, reader_stepper_cb,
-                          644, reader_hub_boxes_[1], &reader_hub_vals_[1]);
-        build_box_stepper(hub, icons::ICON_TYPE, sz_boxes,
-                          std::to_string(cur_fs), 2, reader_stepper_cb,
-                          644, reader_hub_boxes_[2], &reader_hub_vals_[2]);
+        lv_obj_t* srow = lv_obj_create(hub);
+        lv_obj_set_size(srow, inner_w, 52);
+        lv_obj_add_style(srow, &st_flat_, 0);
+        lv_obj_clear_flag(srow, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(srow, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(srow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+        struct PillDef { const char* ic; std::string val; bool can_dec; bool can_inc; uint8_t k; };
+        const PillDef pills[3] = {
+            {icons::ICON_SUN, std::to_string(br_cur) + "%", br_cur > 0, br_cur < 100, 0},
+            {icons::ICON_FLAME, std::to_string(fl.warmth) + "%", fl.warmth > 0, fl.warmth < 100, 1},
+            {icons::ICON_TYPE, std::to_string(cur_fs), cur_fs > 18, cur_fs < 44, 2},
+        };
+        const int pill_w = (inner_w - 16) / 3;
+        for (const auto& pd : pills) {
+            lv_obj_t* card = lv_obj_create(srow);
+            lv_obj_set_size(card, pill_w, 48);
+            lv_obj_add_style(card, &st_row_, 0);
+            lv_obj_set_style_border_color(card, rc_ink(), 0);
+            lv_obj_set_style_radius(card, 10, 0);
+            lv_obj_set_style_pad_hor(card, 6, 0);
+            lv_obj_set_style_pad_ver(card, 0, 0);
+            lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+            lv_obj_t* ic_btn = lv_button_create(card);
+            lv_obj_set_size(ic_btn, 32, 36);
+            lv_obj_set_style_bg_opa(ic_btn, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(ic_btn, 0, 0);
+            lv_obj_set_style_shadow_width(ic_btn, 0, 0);
+            lv_obj_set_style_pad_all(ic_btn, 0, 0);
+            if (font_icon_xs_) lv_obj_center(r_icon(ic_btn, pd.ic, font_icon_xs_, rc_ink()));
+            lv_obj_set_user_data(ic_btn, reinterpret_cast<void*>(static_cast<uintptr_t>((pd.k << 8) | 2u)));
+            lv_obj_add_event_cb(ic_btn, reader_stepper_cb, LV_EVENT_CLICKED, this);
+
+            lv_obj_t* dm = lv_button_create(card);
+            lv_obj_set_size(dm, 38, 36);
+            lv_obj_set_style_radius(dm, 8, 0);
+            lv_obj_set_style_pad_all(dm, 0, 0);
+            lv_obj_set_ext_click_area(dm, 4);
+            lv_obj_center(r_label(dm, "-", f_md(), rc_ink()));
+            apply_stepper_btn_state(dm, pd.can_dec);
+            lv_obj_set_user_data(dm, reinterpret_cast<void*>(static_cast<uintptr_t>((pd.k << 8) | 0u)));
+            lv_obj_add_event_cb(dm, reader_stepper_cb, LV_EVENT_CLICKED, this);
+            reader_hub_dec_[pd.k] = dm;
+
+            reader_hub_vals_[pd.k] = r_label(card, pd.val.c_str(), f_xs(), rc_ink());
+
+            lv_obj_t* dp = lv_button_create(card);
+            lv_obj_set_size(dp, 38, 36);
+            lv_obj_set_style_radius(dp, 8, 0);
+            lv_obj_set_style_pad_all(dp, 0, 0);
+            lv_obj_set_ext_click_area(dp, 4);
+            lv_obj_center(r_label(dp, "+", f_md(), rc_ink()));
+            apply_stepper_btn_state(dp, pd.can_inc);
+            lv_obj_set_user_data(dp, reinterpret_cast<void*>(static_cast<uintptr_t>((pd.k << 8) | 1u)));
+            lv_obj_add_event_cb(dp, reader_stepper_cb, LV_EVENT_CLICKED, this);
+            reader_hub_inc_[pd.k] = dp;
+        }
 
         // Subtle divider before clean 4x2 Essential Action Grid (8 spacious controls)
         lv_obj_t* div = lv_obj_create(hub);
-        lv_obj_set_size(div, vw - 40, 1);
+        lv_obj_set_size(div, inner_w, 1);
         lv_obj_set_style_bg_color(div, rc_rule(), 0);
         lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(div, 0, 0);
 
         lv_obj_t* grid = lv_obj_create(hub);
-        lv_obj_set_size(grid, vw - 40, LV_SIZE_CONTENT);
+        lv_obj_set_size(grid, inner_w, LV_SIZE_CONTENT);
         lv_obj_add_style(grid, &st_flat_, 0);
         lv_obj_clear_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
         lv_obj_set_flex_align(grid, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
-        lv_obj_set_style_pad_row(grid, 12, 0);
+        lv_obj_set_style_pad_row(grid, 10, 0);
         lv_obj_set_style_pad_column(grid, 12, 0);
 
         struct ActDef { const char* icon; const char* label; bool active; int id; };
@@ -253,7 +293,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
 
         for (const auto& ac : acts) {
             lv_obj_t* cell = lv_button_create(grid);
-            lv_obj_set_size(cell, (vw - 40 - 36) / 4, 86);
+            lv_obj_set_size(cell, (inner_w - 36) / 4, 80);
             lv_obj_add_style(cell, ac.active ? &st_btn_solid_ : &st_row_, 0);
             lv_obj_set_style_border_color(cell, rc_ink(), 0);
             lv_obj_set_style_radius(cell, 12, 0);
@@ -262,6 +302,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
             lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
             lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
             lv_obj_set_style_pad_row(cell, 6, 0);
+            if (ac.id == 5) reader_hub_dark_btn_ = cell;
 
             lv_color_t fg = ac.active ? rc_paper() : rc_ink();
             if (font_icon_md_) {
@@ -279,8 +320,20 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                     case 1: a->open_reader_marks(0); break;
                     case 2: a->reader_open_search_keyboard(); break;
                     case 3:
-                        if (a->dict_query_.empty()) a->dict_query_ = "institution";
-                        a->show_dictionary_lookup(a->dict_query_);
+                        if (a->dict_query_.empty()) {
+                            a->close_reader_modal(false);
+                            KeyboardConfig kc;
+                            kc.title = "Dictionary Lookup";
+                            kc.placeholder = "Type a word...";
+                            kc.submit_label = "Lookup";
+                            kc.max_length = 48;
+                            kc.on_submit = [a](const std::string& w) {
+                                if (!w.empty()) a->show_dictionary_lookup(w);
+                            };
+                            a->open_keyboard(kc);
+                        } else {
+                            a->show_dictionary_lookup(a->dict_query_);
+                        }
                         break;
                     case 4: a->open_reader_display(0); break;
                     case 5:
@@ -288,7 +341,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                         a->save_config();
                         a->hal_.request_full_refresh();
                         a->reader_refresh_page_only();
-                        a->open_reader_modal(ReaderModal::Controls);
+                        a->update_reader_hub_dark_btn_in_place();
                         break;
                     case 6:
                         a->close_reader_modal(true);
@@ -323,9 +376,9 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_style_pad_top(sheet, 12, 0);
         lv_obj_set_style_pad_bottom(sheet, 18, 0);
         lv_obj_set_flex_flow(sheet, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(sheet, (reader_display_tab_ == 1) ? 10 : 12, 0);
+        lv_obj_set_style_pad_row(sheet, 12, 0);
 
-        // Top Tab Bar: Text | Layout | Page | Page turn   [ X ]
+        // Top Tab Bar: Text | Spacing | Page | Turn   [ X ]
         lv_obj_t* thdr = lv_obj_create(sheet);
         lv_obj_set_size(thdr, vw - 44, 54);
         lv_obj_add_style(thdr, &st_flat_, 0);
@@ -338,7 +391,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_flex_flow(thdr, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(thdr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        const char* tab_names[] = {"Text", "Layout", "Page", "Turn"};
+        const char* tab_names[] = {"Text", "Spacing", "Page", "Turn"};
         const char* tab_icons[] = {icons::ICON_TYPE, icons::ICON_SLIDERS, icons::ICON_FILE_TEXT, icons::ICON_BOOK_OPEN};
         for (int ti = 0; ti < 4; ++ti) {
             bool active = (reader_display_tab_ == ti);
@@ -387,7 +440,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_add_style(reader_display_body_, &st_flat_, 0);
         lv_obj_clear_flag(reader_display_body_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(reader_display_body_, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(reader_display_body_, (reader_display_tab_ == 1) ? 10 : 12, 0);
+        lv_obj_set_style_pad_row(reader_display_body_, 12, 0);
         populate_reader_display_body();
         return;
     }
@@ -400,16 +453,16 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         build_reader_sub_header("Status Bar");
 
         lv_obj_t* body = lv_obj_create(reader_modal_backdrop_);
-        lv_obj_set_size(body, kDisplayWidth - 48, kDisplayHeight - 96);
+        lv_obj_set_size(body, vw - 48, vh - 96);
         lv_obj_align(body, LV_ALIGN_TOP_MID, 0, 90);
         lv_obj_add_style(body, &st_flat_, 0);
         lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_row(body, 14, 0);
-        lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
 
         // Live 3-Zone Preview Card
         lv_obj_t* pcard = lv_obj_create(body);
-        lv_obj_set_size(pcard, kDisplayWidth - 48, 152);
+        lv_obj_set_size(pcard, vw - 48, 152);
         lv_obj_add_style(pcard, &st_row_, 0);
         lv_obj_set_style_border_color(pcard, rc_ink(), 0);
         lv_obj_set_style_pad_all(pcard, 0, 0);
@@ -434,14 +487,14 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_style_text_align(mid_lbl, LV_TEXT_ALIGN_CENTER, 0);
 
         lv_obj_t* pbot = lv_obj_create(pcard);
-        lv_obj_set_size(pbot, kDisplayWidth - 52, LV_SIZE_CONTENT);
+        lv_obj_set_size(pbot, vw - 52, LV_SIZE_CONTENT);
         lv_obj_add_style(pbot, &st_flat_, 0);
         lv_obj_clear_flag(pbot, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(pbot, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(pbot, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_row(pbot, 2, 0);
         if (cfg_.reader_status.show_all && cfg_.reader_status.progress_line) {
-            ui::progress_bar(pbot, kDisplayWidth - 84, 5, cfg_.current_book_progress, 2,
+            ui::progress_bar(pbot, vw - 84, 5, cfg_.current_book_progress, 2,
                              lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
         }
         if (cfg_.reader_status.has_footer()) {
@@ -451,7 +504,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
 
         auto mk_pill_row = [&]() {
             lv_obj_t* r = lv_obj_create(body);
-            lv_obj_set_size(r, kDisplayWidth - 48, 46);
+            lv_obj_set_size(r, vw - 48, 46);
             lv_obj_add_style(r, &st_flat_, 0);
             lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
@@ -504,7 +557,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
             const char* znames[3] = {"Left", "Center", "Right"};
             for (int zi = 0; zi < 3; ++zi) {
                 lv_obj_t* r = lv_obj_create(body);
-                lv_obj_set_size(r, kDisplayWidth - 48, 56);
+                lv_obj_set_size(r, vw - 48, 56);
                 lv_obj_add_style(r, &st_row_, 0);
                 lv_obj_set_style_border_color(r, rc_ink(), 0);
                 lv_obj_set_style_pad_hor(r, 16, 0);

@@ -549,10 +549,17 @@ void AvocadoApp::tick(uint32_t now_ms) {
         return;
     }
 
-    // Cache battery charging status once per Sleep tick (eliminates duplicate I2C reads).
+    // Cache battery charging status during Sleep without hammering I2C every tick.
     const bool sleep_active = (screen_ == ScreenId::Sleep && !audio_player_.state().playing &&
                                sleep_entered_ms_ > 0 && now_ms > sleep_entered_ms_);
-    const bool sleep_on_battery = sleep_active ? !hal_.get_battery().charging : false;
+    bool sleep_on_battery = false;
+    if (sleep_active) {
+        if (last_bat_poll_ms_ == 0 || now_ms - last_bat_poll_ms_ >= 5000u) {
+            last_bat_poll_ms_ = now_ms;
+            last_bat_charging_ = hal_.get_battery().charging;
+        }
+        sleep_on_battery = !last_bat_charging_;
+    }
 
     // Auto Power-Off while sleeping (cuts quiescent drain after extended standby; skips audio/charging)
     if (sleep_active && cfg_.poweroff_timeout_min >= 5 && sleep_on_battery) {
@@ -578,10 +585,10 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
 
-    // Hardware light-sleep standby loop (only when on battery, no audio, no USB MSC, after lock commit)
+    // Hardware light-sleep standby loop (grace window keeps SD + fonts + book live for quick wakes)
     if (sleep_active && !sleep_is_preview_ && sleep_hw_entered_ &&
         !is_usb_msc_active() && !hal_.epd_busy() &&
-        (now_ms - sleep_entered_ms_) >= 1200u && sleep_on_battery) {
+        (now_ms - sleep_entered_ms_) >= 15000u && sleep_on_battery) {
         if (!sleep_sd_parked_) {
             if (sd_park_retry_ms_ > 0 && static_cast<int32_t>(now_ms - sd_park_retry_ms_) < 0) {
                 return;
@@ -593,7 +600,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             flush_pending_saves(true);
             // CRITICAL: Freeze LVGL->EPD flushing BEFORE lv_obj_clean(root_) so timer wakes never paint white!
             hal_.set_display_frozen(true);
-            release_all_sd_handles();
+            release_all_sd_handles(/*suspend_book_only=*/true);
             if (!hal_.park_sd_for_sleep()) {
                 ++sd_park_fail_streak_;
                 const uint32_t shift = std::min<uint32_t>(sd_park_fail_streak_ - 1u, 3u);
@@ -727,16 +734,8 @@ void AvocadoApp::tick(uint32_t now_ms) {
                     reader_modal_ == ReaderModal::None && !quickbar_open() && !keyboard_.is_open() &&
                     !reader_highlight_mode_ && !reader_selection_active()) {
                     update_reader_footer_only();
-                } else if (screen_ == ScreenId::SettingsDetail && settings_detail_ == 7 && root_) {
-                    if (lv_obj_t* body = lv_obj_get_child(root_, 2)) {
-                        if (lv_obj_t* card = lv_obj_get_child(body, 0)) {
-                            const uint32_t cn = lv_obj_get_child_count(card);
-                            if (cn >= 2) {
-                                lv_label_set_text(lv_obj_get_child(card, font_icon_md_ ? 1 : 0),
-                                                  last_clock_str_.c_str());
-                            }
-                        }
-                    }
+                } else {
+                    sync_datetime_ui_if_open();
                 }
             }
         }
@@ -796,7 +795,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
     // Reader-only SC7A20H auto-rotate (strictly off on all non-Reader screens to save battery)
     if (screen_ == ScreenId::Reader && cfg_.orientation_auto &&
         reader_modal_ == ReaderModal::None && !hal_.epd_busy() &&
-        (now_ms - last_orient_poll_ms_) >= 250u) {
+        (now_ms - last_orient_poll_ms_) >= 600u) {
         last_orient_poll_ms_ = now_ms;
         const int mode = hal_.poll_orientation_mode();
         if (mode >= 0 && mode <= 2 && mode != reader_orient_) {
@@ -814,11 +813,15 @@ void AvocadoApp::tick(uint32_t now_ms) {
             show_screen(screen_, settings_detail_, false);
         }
     }
-    // SC7A20H accelerometer polling strictly for Reader tilt page-turn / shake refresh (pedometer OFF)
+    // SC7A20H accelerometer polling strictly for Reader tilt page-turn / shake refresh (adaptive backoff)
+    const uint32_t tilt_poll_ms = (last_activity_ms_ > 0 && now_ms >= last_activity_ms_ &&
+                                   (now_ms - last_activity_ms_) < 4000u)
+                                      ? 160u
+                                      : 380u;
     if (screen_ == ScreenId::Reader && hal_.accel_mode() == AccelMode::TiltPageTurn &&
         reader_modal_ == ReaderModal::None && !keyboard_.is_open() && !quickbar_open() &&
         !hal_.epd_busy() &&
-        now_ms - last_accel_poll_ms_ >= 120u) {
+        now_ms - last_accel_poll_ms_ >= tilt_poll_ms) {
         last_accel_poll_ms_ = now_ms;
         AccelGesture ag = hal_.poll_accel_gesture();
         if (ag == AccelGesture::TiltNext) {
@@ -1019,6 +1022,12 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         if (!sleep_sd_parked_ && sd_park_retry_ms_ > last_tick_ms_) {
             return std::clamp<uint32_t>(sd_park_retry_ms_ - last_tick_ms_, 200u, 30000u);
         }
+        if (!sleep_sd_parked_ && sleep_entered_ms_ > 0 && last_tick_ms_ >= sleep_entered_ms_) {
+            const uint32_t el = last_tick_ms_ - sleep_entered_ms_;
+            if (el < 15000u) {
+                return std::clamp<uint32_t>(15000u - el, 200u, 5000u);
+            }
+        }
         return sleep_sd_parked_ ? 200u : 5000u;
     }
     if (!hal_.epd_busy() && !hal_.input_pending() && reader_has_pending_cache_work()) return 15u;
@@ -1067,10 +1076,14 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         wait_ms = std::min<uint32_t>(wait_ms, static_cast<uint32_t>(cfg_.auto_turn_sec) * 1000u);
     }
     if (screen_ == ScreenId::Reader && hal_.accel_mode() == AccelMode::TiltPageTurn) {
-        wait_ms = std::min<uint32_t>(wait_ms, 120u);
+        const uint32_t tilt_wait = (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
+                                    (last_tick_ms_ - last_activity_ms_) < 4000u)
+                                       ? 160u
+                                       : 380u;
+        wait_ms = std::min<uint32_t>(wait_ms, tilt_wait);
     }
     if (screen_ == ScreenId::Reader && cfg_.orientation_auto) {
-        wait_ms = std::min<uint32_t>(wait_ms, 250u);
+        wait_ms = std::min<uint32_t>(wait_ms, 600u);
     }
     if (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_) {
         const uint32_t idle_elapsed = last_tick_ms_ - last_activity_ms_;

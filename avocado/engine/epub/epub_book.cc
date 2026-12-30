@@ -19,6 +19,7 @@ using namespace epub_internal;
 void BookDocument::close() {
     zip_.close();
     open_ = false;
+    suspended_for_sleep_ = false;
     meta_ = BookMeta{};
     opf_dir_.clear();
     spine_hrefs_.clear();
@@ -27,6 +28,22 @@ void BookDocument::close() {
     txt_chapters_.clear();
     centered_classes_.clear();
     right_classes_.clear();
+}
+
+void BookDocument::suspend_for_sleep() {
+    if (!open_) return;
+    if (meta_.is_epub) zip_.close_file_only();
+    suspended_for_sleep_ = true;
+}
+
+bool BookDocument::resume_from_sleep() {
+    if (!open_) return false;
+    if (!suspended_for_sleep_) return true;
+    suspended_for_sleep_ = false;
+    if (meta_.is_epub && !zip_.reopen_file_only(meta_.path)) {
+        return false;
+    }
+    return true;
 }
 
 void extract_series_meta(const std::string& opf, BookMeta& meta, const std::string& path) {

@@ -56,7 +56,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Workspaces = listOf("Transfer", "KoSync", "Media", "Files", "Plugins & OTA", "Power")
+private val Workspaces = listOf("Sync & Books", "KoSync & Power", "Files & Fonts", "Media & OTA")
 
 @Composable
 fun DeviceScreen(
@@ -83,7 +83,7 @@ fun DeviceScreen(
     val lightSyncOnly by vm.lightSyncOnly.collectAsState()
     var urlInput by remember(wifiUrl) { mutableStateOf(wifiUrl) }
     var tokenInput by remember(wifiToken) { mutableStateOf(if (wifiToken.length >= 16) "" else wifiToken) }
-    var activeWorkspace by remember { mutableStateOf("Transfer") }
+    var activeWorkspace by remember { mutableStateOf("Sync & Books") }
 
     val usbFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.setUsbTreeUri(uri)
@@ -241,8 +241,10 @@ fun DeviceScreen(
                     selected = activeWorkspace,
                     onSelect = { ws ->
                         activeWorkspace = ws
-                        if (ws == "Media") vm.loadMediaLists()
-                        if (ws == "Files") vm.loadFs("books", "")
+                        if (status.connected) {
+                            if (ws == "Media & OTA") vm.loadMediaLists()
+                            if (ws == "Files & Fonts") vm.loadFs("books", "")
+                        }
                     },
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
                 )
@@ -252,7 +254,7 @@ fun DeviceScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
                     when (activeWorkspace) {
-                        "Transfer" -> {
+                        "Sync & Books" -> {
                             FolioCard(modifier = Modifier.fillMaxWidth()) {
                                 Eyebrow("Phone Library Folder", color = Folio.Leaf)
                                 Text(
@@ -285,7 +287,11 @@ fun DeviceScreen(
                                     }
                                 }
                             }
-                            SendBookWorkspace(vm = vm, availableCategories = availableCategories)
+                            SendBookWorkspace(
+                                vm = vm,
+                                availableCategories = availableCategories,
+                                connected = status.connected
+                            )
                             FolioCard(modifier = Modifier.fillMaxWidth()) {
                                 Eyebrow("Maintenance", color = Folio.InkSoft)
                                 ToggleRow(
@@ -314,11 +320,34 @@ fun DeviceScreen(
                                 }
                             }
                         }
-                        "KoSync" -> KoSyncWorkspace(vm = vm, config = koSyncConfig, statusNote = koSyncStatus, savedUrls = savedKoSyncUrls)
-                        "Media" -> MediaWorkspace(vm = vm, wallpapers = wallpapers, screenshots = screenshots)
-                        "Files" -> FilesAndFontsWorkspace(vm = vm, fsItems = fsItems, settings = settings)
-                        "Plugins & OTA" -> PluginsAndOtaWorkspace(vm = vm)
-                        else -> GoalsAndPowerWorkspace(vm = vm, settings = settings)
+                        "KoSync & Power" -> {
+                            KoSyncWorkspace(vm = vm, config = koSyncConfig, statusNote = koSyncStatus, savedUrls = savedKoSyncUrls)
+                            GoalsAndPowerWorkspace(
+                                vm = vm,
+                                settings = settings,
+                                connected = status.connected,
+                                isUsbOtg = transportMode == TransportMode.USB_OTG
+                            )
+                        }
+                        "Files & Fonts" -> FilesAndFontsWorkspace(
+                            vm = vm,
+                            fsItems = fsItems,
+                            settings = settings,
+                            connected = status.connected
+                        )
+                        else -> {
+                            MediaWorkspace(
+                                vm = vm,
+                                wallpapers = wallpapers,
+                                screenshots = screenshots,
+                                connected = status.connected
+                            )
+                            PluginsAndOtaWorkspace(
+                                vm = vm,
+                                connected = status.connected,
+                                isWifiMode = transportMode == TransportMode.WIFI
+                            )
+                        }
                     }
                 }
             }

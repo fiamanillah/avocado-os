@@ -1141,14 +1141,19 @@ static void test_power_settings_layout_and_sync_fixes() {
     TEST_CHECK(app.companion_api_request("GET", "/api/sync/state", "", code, ctype, state2));
     TEST_CHECK(state2 != state1 && state2.find("\"ts\":1700002200") != std::string::npos);
 
-    // 3. Remote /api/settings cannot disable auto-standby or auto-poweroff via standby_min=0/poweroff_min=0
+    // 3. Remote /api/settings aligns with on-device Sleep/Power-Off "Never" (0) and restores discrete values
     std::string cfg_before, cfg_after;
     TEST_CHECK(app.companion_api_request("GET", "/api/settings", "", code, ctype, cfg_before));
     TEST_CHECK(app.companion_api_request("POST", "/api/settings", "standby_min=0\npoweroff_min=0\n", code, ctype, body_s));
     app.tick(20000);
     TEST_CHECK(app.companion_api_request("GET", "/api/settings", "", code, ctype, cfg_after));
-    TEST_CHECK(cfg_after.find("\"standby_min\":0") == std::string::npos);
-    TEST_CHECK(cfg_after.find("\"poweroff_min\":0") == std::string::npos);
+    TEST_CHECK(cfg_after.find("\"standby_min\":0") != std::string::npos);
+    TEST_CHECK(cfg_after.find("\"poweroff_min\":0") != std::string::npos);
+    TEST_CHECK(app.companion_api_request("POST", "/api/settings", "standby_min=5\npoweroff_min=60\n", code, ctype, body_s));
+    app.tick(20000);
+    TEST_CHECK(app.companion_api_request("GET", "/api/settings", "", code, ctype, cfg_after));
+    TEST_CHECK(cfg_after.find("\"standby_min\":5") != std::string::npos);
+    TEST_CHECK(cfg_after.find("\"poweroff_min\":60") != std::string::npos);
 
     // 4. Flashcard flip updates only card body while keeping chrome header child intact
     app.vocab_store().add_word("ephemeral", "Lasting for a very short time.");

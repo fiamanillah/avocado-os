@@ -36,8 +36,10 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     bp.chapter_idx = 2; bp.page_idx = 4; bp.progress_pct = 96;
     bp.finished = true; bp.finish_prompted = true;
     bp.fmt.enabled = true; bp.fmt.reading_font = "Lora-Medium.ttf"; bp.fmt.font_size = 34;
-    bp.fmt.line_spacing_pct = 150; bp.fmt.margin_px = 44; bp.fmt.margin_y_px = 28;
+    bp.fmt.line_spacing_pct = 150; bp.fmt.letter_spacing_px = 2; bp.fmt.word_spacing = 2;
+    bp.fmt.margin_px = 44; bp.fmt.margin_y_px = 28;
     bp.fmt.weight_boost = 3; bp.fmt.text_align = 0;
+    bp.fmt.first_line_indent = false; bp.fmt.paragraph_spacing = true; bp.fmt.para_spacing_px = 18;
 
     std::string long_quote(420, 'A');
     long_quote += " end-of-clipping.";
@@ -51,6 +53,8 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     TEST_CHECK(bp2.highlights.size() == 2 && bp2.highlights[0].start_word == 4);
     TEST_CHECK(bp2.highlights[1].text == long_quote && bp2.highlights[1].created_ts == 1735200000ull);
     TEST_CHECK(bp2.finished && bp2.fmt.enabled && bp2.fmt.font_size == 34);
+    TEST_CHECK(bp2.fmt.letter_spacing_px == 2 && bp2.fmt.word_spacing == 2);
+    TEST_CHECK(!bp2.fmt.first_line_indent && bp2.fmt.paragraph_spacing && bp2.fmt.para_spacing_px == 18);
 
     // Cross-book list + remove_highlight
     avocado::BookProgress p2;
