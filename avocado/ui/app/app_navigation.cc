@@ -213,7 +213,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 web_drop_.request_stop();
                 stop_transfer_services();
                 if ((cfg_.wifi_auto_off_sleep || is_power_saver()) && hal_.wifi_enabled()) {
-                    hal_.set_wifi_enabled(false);
+                    request_wifi_off_async();
                 }
                 if (is_power_saver() && hal_.ble_pager_enabled()) {
                     hal_.set_ble_pager_enabled(false);
@@ -553,8 +553,6 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     if (id != ScreenId::DictionaryApp && id != ScreenId::Reader) {
         dict_renderer_.release_buffer();
         if (screen_ == ScreenId::DictionaryApp || screen_ == ScreenId::Reader) {
-            dict_.close();
-            dict_attempted_ = false;
             dict_result_ = DictEntry{};
         }
     }
@@ -757,13 +755,14 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     sync_key_binding_masks();
     sync_glyph_aa_mode();
     if (id == ScreenId::Sleep || old_screen == ScreenId::Sleep) {
-        hal_.request_full_refresh();
+        hal_.request_clean_full_refresh();
     } else if ((screen_changed || detail_changed) &&
                id != ScreenId::Boot && id != ScreenId::BookLoading && id != ScreenId::Loading) {
         const int dir = (nav_dir != 0) ? nav_dir : +1;
         // Leaving a monochrome DU reading page clears latent text bias on rich Home/Library covers.
         const bool clean_on_leave_reader = (old_screen == ScreenId::Reader);
-        hal_.request_screen_change(cfg_.one_flash_nav || clean_on_leave_reader, dir, cfg_.ui_wave_anim);
+        hal_.request_screen_change(cfg_.one_flash_nav || clean_on_leave_reader, dir, cfg_.ui_wave_anim,
+                                   clean_on_leave_reader);
     }
 }
 

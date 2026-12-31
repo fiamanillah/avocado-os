@@ -40,73 +40,11 @@ lv_obj_t* AvocadoApp::build_box_stepper(lv_obj_t* parent, const char* icon, int 
     lv_obj_set_user_data(ic_box, reinterpret_cast<void*>(ic_packed));
     lv_obj_add_event_cb(ic_box, cb, LV_EVENT_CLICKED, this);
 
-    auto mk_pm = [&](const char* pm_icon, uint8_t code) {
-        lv_obj_t* b = lv_button_create(row);
-        lv_obj_set_size(b, 44, 42);
-        lv_obj_add_style(b, &st_row_, 0);
-        lv_obj_set_style_border_width(b, 2, 0);
-        lv_obj_set_style_border_color(b, ui::ink(), 0);
-        lv_obj_set_style_radius(b, 8, 0);
-        lv_obj_set_style_pad_all(b, 0, 0);
-        lv_obj_set_ext_click_area(b, 6);
-        if (font_icon_xs_) lv_obj_center(ui::icon(b, pm_icon, font_icon_xs_, ui::ink()));
-        uintptr_t packed = (kind_tag << 8) | static_cast<uintptr_t>(code);
-        lv_obj_set_user_data(b, reinterpret_cast<void*>(packed));
-        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, this);
-    };
-
-    mk_pm(icons::ICON_MINUS, 0);
-
     // Whole segment bar is one continuous touch target (zero dead gaps between boxes!).
     const int segs_w = std::max(270, row_w - 242);
     const int box_w = std::max(21, (segs_w - 9 * 6) / 10);
-    lv_obj_t* segs = lv_obj_create(row);
-    lv_obj_set_size(segs, segs_w, 44);
-    lv_obj_add_style(segs, &st_flat_, 0);
-    lv_obj_clear_flag(segs, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(segs, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(segs, 6);
-    lv_obj_set_flex_flow(segs, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(segs, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-    for (int box = 1; box <= 10; ++box) {
-        bool on = (box <= filled_boxes);
-        lv_obj_t* sb = lv_obj_create(segs);
-        lv_obj_set_size(sb, box_w, 26);
-        lv_obj_set_style_bg_color(sb, on ? ui::ink() : ui::paper(), 0);
-        lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(sb, ui::ink(), 0);
-        lv_obj_set_style_border_width(sb, 2, 0);
-        lv_obj_set_style_radius(sb, 4, 0);
-        lv_obj_set_style_shadow_width(sb, 0, 0);
-        lv_obj_set_style_pad_all(sb, 0, 0);
-        lv_obj_clear_flag(sb, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_clear_flag(sb, LV_OBJ_FLAG_CLICKABLE);
-        if (out_boxes) out_boxes[box - 1] = sb;
-    }
-
-    // Pre-callback resolves exact touch X -> box 1..10, then cb handles it (supports click & drag/scrub!).
-    auto seg_pos_cb = [](lv_event_t* e) {
-        auto* target = static_cast<lv_obj_t*>(lv_event_get_target(e));
-        uintptr_t ktag = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
-        lv_indev_t* indev = lv_indev_active();
-        int box = 5;
-        if (indev) {
-            lv_point_t pt{};
-            lv_indev_get_point(indev, &pt);
-            lv_area_t coords{};
-            lv_obj_get_coords(target, &coords);
-            const int w = std::max(1, static_cast<int>(coords.x2 - coords.x1 + 1));
-            box = std::clamp(1 + ((static_cast<int>(pt.x) - static_cast<int>(coords.x1)) * 10) / w, 1, 10);
-        }
-        lv_obj_set_user_data(target, reinterpret_cast<void*>((ktag << 8) | static_cast<uintptr_t>(10 + box)));
-    };
-    lv_obj_add_event_cb(segs, seg_pos_cb, LV_EVENT_CLICKED, reinterpret_cast<void*>(kind_tag));
-    lv_obj_add_event_cb(segs, cb, LV_EVENT_CLICKED, this);
-    lv_obj_add_event_cb(segs, seg_pos_cb, LV_EVENT_PRESSING, reinterpret_cast<void*>(kind_tag));
-    lv_obj_add_event_cb(segs, cb, LV_EVENT_PRESSING, this);
-
-    mk_pm(icons::ICON_PLUS, 1);
+    ui::box_stepper_controls(row, icons::ICON_MINUS, icons::ICON_PLUS, font_icon_xs_, &st_row_,
+                             filled_boxes, kind_tag, cb, this, 44, 42, segs_w, box_w, 26, true, out_boxes);
 
     lv_obj_t* vl = ui::label(row, val_txt.c_str(), f_xs(), ui::ink());
     lv_obj_set_width(vl, 58);
@@ -239,48 +177,16 @@ void AvocadoApp::open_quickbar() {
             lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
         uint8_t k = static_cast<uint8_t>((pk >> 8) & 0xFF);
         uint8_t code = static_cast<uint8_t>(pk & 0xFF);  // 0=minus, 1=plus, 2=icon toggle, 11..20=box 1..10
-        if (k == 0) {
-            auto fl = a->hal_.get_frontlight();
-            if (code == 2) {
-                if (fl.enabled && fl.brightness > 0) {
-                    a->prev_brightness_ = fl.brightness;
-                    fl.enabled = false;
-                } else {
-                    fl.enabled = true;
-                    fl.brightness = (a->prev_brightness_ > 0) ? a->prev_brightness_ : 35;
-                }
+        if (k == 0 || k == 1) {
+            a->adjust_frontlight(k, code);
+            const auto fl = a->hal_.get_frontlight();
+            if (k == 0) {
+                int boxes = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
+                a->update_quickbar_stepper_in_place(0, boxes, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
             } else {
-                int v = fl.enabled ? fl.brightness : 0;
-                if (code == 0) v = std::max(0, v - 5);
-                else if (code == 1) v = std::min(100, v + 5);
-                else v = (code - 10) * 10;
-                fl.brightness = static_cast<uint8_t>(v);
-                fl.enabled = (v > 0);
-                if (fl.brightness > 0) a->prev_brightness_ = fl.brightness;
+                int boxes = std::clamp((fl.warmth + 5) / 10, 0, 10);
+                a->update_quickbar_stepper_in_place(1, boxes, std::to_string(fl.warmth) + "%");
             }
-            a->fl_idle_dimmed_ = false;
-            a->cfg_.frontlight = fl;
-            a->hal_.set_frontlight(fl);
-            a->mark_config_dirty();
-            int boxes = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
-            a->update_quickbar_stepper_in_place(0, boxes, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
-        } else if (k == 1) {
-            auto fl = a->hal_.get_frontlight();
-            if (code == 2) {
-                fl.warmth = (fl.warmth >= 50) ? 0 : 100;
-            } else {
-                int v = fl.warmth;
-                if (code == 0) v = std::max(0, v - 10);
-                else if (code == 1) v = std::min(100, v + 10);
-                else v = (code - 10) * 10;
-                fl.warmth = static_cast<uint8_t>(v);
-            }
-            a->fl_idle_dimmed_ = false;
-            a->cfg_.frontlight = fl;
-            a->hal_.set_frontlight(fl);
-            a->mark_config_dirty();
-            int boxes = std::clamp((fl.warmth + 5) / 10, 0, 10);
-            a->update_quickbar_stepper_in_place(1, boxes, std::to_string(fl.warmth) + "%");
         } else {
             int v = a->cfg_.audio_volume;
             if (code == 2) {
@@ -536,18 +442,7 @@ void AvocadoApp::open_quickbar() {
                     a->open_quickbar();
                     break;
                 case 5: {
-                    auto f = a->hal_.get_frontlight();
-                    if (f.enabled && f.brightness > 0) {
-                        a->prev_brightness_ = f.brightness;
-                        f.enabled = false;
-                    } else {
-                        f.enabled = true;
-                        f.brightness = (a->prev_brightness_ > 0) ? a->prev_brightness_ : 35;
-                    }
-                    a->fl_idle_dimmed_ = false;
-                    a->cfg_.frontlight = f;
-                    a->hal_.set_frontlight(f);
-                    a->mark_config_dirty();
+                    a->adjust_frontlight(0, 2);
                     a->refresh_status_bar();
                     a->open_quickbar();
                     break;

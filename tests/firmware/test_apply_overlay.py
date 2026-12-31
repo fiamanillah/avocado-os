@@ -53,6 +53,9 @@ def main() -> int:
         assert "phases += 11;" in epd_ref and "Transition(" not in epd_ref
         assert "my_waveform_gray8()" not in epd_ref
         assert "bool wave = false" in epd_hdr
+        assert "bool clean_clear = false" in epd_hdr
+        assert "EpdRequestCleanClearNextCommit" in epd_hdr and "EpdRequestCleanClearNextCommit" in epd_ref
+        assert "kCleanClear = 16" in epd_ref and "epd_clear_checked" in epd_ref
 
         # 3. Verify priority 7, immediate refr wake, input check, and dead startup/poweroff cleanup (Items 4, 6, 9, 11)
         lv_epd = (stage / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "lv_adapter_epdiy.cc").read_text(encoding="utf-8")
@@ -83,7 +86,7 @@ def main() -> int:
         assert "ConnectDirect(" in ws_h and "WifiStation::ConnectDirect(" in ws_cc
         assert "StopBackgroundScanTimer(" in ws_h and "WifiStation::StopBackgroundScanTimer(" in ws_cc
         assert "WIFI_EVENT_DISCONNECTED_BIT" in ws_cc and "compat_fallback" in ws_cc
-        assert "WIFI_PROTOCOL_11AX" in ws_cc
+        assert "WIFI_PROTOCOL_11AX" in ws_cc and "WIFI_PS_MIN_MODEM" in ws_cc
         assert "WPA3_SAE_PWE_BOTH" in ws_cc and "pmf_cfg.capable = true" in ws_cc
         sm_cc = (stage / "components" / "esp-wifi-connect" / "ssid_manager.cc").read_text(encoding="utf-8")
         assert "CloudZao-Test" not in sm_cc

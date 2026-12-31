@@ -57,9 +57,21 @@ void AvocadoApp::gdrive_refresh_current() {
 
     // Run TLS/HTTPS listing off the UI thread so lv_epdiy_tick never blocks or overflows stack
     gdrive_list_job_.worker = std::thread([this, folder_id, api_key, token]() {
+        bool ign = false;
         std::vector<GDriveFile> files;
         std::string err;
-        bool ok = GDriveClient::list_folder(hal_, folder_id, api_key, token, files, &err);
+        bool ok = false;
+        if (gdrive_list_job_.cancel.load(std::memory_order_relaxed)) {
+            err = "Cancelled";
+        } else if (!hal_.wifi_enabled() || hal_.local_ip().empty()) {
+            if (!ensure_wifi_connected_brief(ign)) {
+                err = "No Wi-Fi connection";
+            } else {
+                ok = GDriveClient::list_folder(hal_, folder_id, api_key, token, files, &err);
+            }
+        } else {
+            ok = GDriveClient::list_folder(hal_, folder_id, api_key, token, files, &err);
+        }
         {
             std::lock_guard<std::mutex> lk(gdrive_list_job_.mu);
             gdrive_list_job_.ok = ok;

@@ -552,7 +552,7 @@ void AvocadoApp::process_incoming_transfers_tick() {
                                                                static_cast<float>(latest.progress_pct) / 100.0f, ch, cf);
                                 book_prog_.chapter_frac = cf;
                             }
-                            jump_to_chapter(ch, pg);
+                            jump_to_chapter(ch, pg, /*apply_chapter_frac=*/true);
                             jumped = true;
                         }
                     }

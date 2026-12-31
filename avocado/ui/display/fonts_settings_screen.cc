@@ -258,33 +258,16 @@ void AvocadoApp::render_fonts_settings() {
     lv_obj_set_style_pad_hor(pfoot, 28, 0);
 
     auto mk_fp = [&](const char* txt, bool en, lv_align_t al, int delta) {
-        lv_obj_t* b = lv_button_create(pfoot);
-        lv_obj_set_size(b, 144, 48);
+        lv_obj_t* b = ui::pager_button(pfoot, txt, f_sm(), &st_btn_, &st_row_, 144, 48, 24, en, delta,
+                                       [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            const int d = static_cast<int>(reinterpret_cast<intptr_t>(
+                lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+            if (a->turn_list_page(a->fonts_page_, a->fonts_total_pages_, d)) {
+                a->show_screen(ScreenId::SettingsDetail, 1, false);
+            }
+        }, this);
         lv_obj_align(b, al, 0, 0);
-        lv_obj_add_style(b, en ? &st_btn_ : &st_row_, 0);
-        if (!en) {
-            lv_obj_set_style_bg_color(b, lv_color_hex(0xEBEBEB), 0);
-            lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(b, 1, 0);
-            lv_obj_set_style_border_color(b, lv_color_hex(0xC2C2C2), 0);
-        } else {
-            lv_obj_set_style_border_color(b, dc_ink(), 0);
-        }
-        lv_obj_set_style_radius(b, 24, 0);
-        lv_obj_center(d_label(b, txt, f_sm(), en ? dc_ink() : lv_color_hex(0x969696)));
-        if (en) {
-            lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
-            lv_obj_add_event_cb(b, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                const int d = static_cast<int>(reinterpret_cast<intptr_t>(
-                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                if (a->turn_list_page(a->fonts_page_, a->fonts_total_pages_, d)) {
-                    a->show_screen(ScreenId::SettingsDetail, 1, false);
-                }
-            }, LV_EVENT_CLICKED, this);
-        } else {
-            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
-        }
     };
     mk_fp("‹ Prev", fonts_page_ > 0, LV_ALIGN_LEFT_MID, -1);
     char fp_buf[32];

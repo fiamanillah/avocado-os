@@ -190,43 +190,17 @@ void AvocadoApp::render_display_settings() {
             lv_obj_t* sbox = lv_obj_get_parent(lv_obj_get_parent(trig));
             auto* r = static_cast<StepperRefs*>(lv_obj_get_user_data(sbox));
 
-            if (k == 0) {
-                auto fl = a->hal_.get_frontlight();
-                if (code == 2) {
-                    if (fl.enabled && fl.brightness > 0) {
-                        a->prev_brightness_ = fl.brightness;
-                        fl.enabled = false;
-                    } else {
-                        fl.enabled = true;
-                        fl.brightness = (a->prev_brightness_ > 0) ? a->prev_brightness_ : 35;
-                    }
+            if (k == 0 || k == 1) {
+                a->adjust_frontlight(k, code);
+                const auto fl = a->hal_.get_frontlight();
+                if (k == 0) {
+                    const int fill = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
+                    sync_stepper_box(sbox, fill, fl.enabled ? (std::to_string(fl.brightness) + "%") : "Off");
+                    if (r && r->fl_pills) sync_pill_group(r->fl_pills, fl.enabled ? 0u : 1u, &a->st_btn_solid_, &a->st_row_);
+                    a->refresh_status_bar();
                 } else {
-                    int v = fl.enabled ? fl.brightness : 0;
-                    v = (code == 0) ? std::max(0, v - 5)
-                                    : (code == 1 ? std::min(100, v + 5) : (code - 10) * 10);
-                    fl.brightness = static_cast<uint8_t>(v);
-                    fl.enabled = (v > 0);
-                    if (fl.brightness > 0) a->prev_brightness_ = fl.brightness;
+                    sync_stepper_box(sbox, std::clamp((fl.warmth + 5) / 10, 0, 10), format_warmth_label(fl.warmth));
                 }
-                a->cfg_.frontlight = fl;
-                a->hal_.set_frontlight(fl);
-                const int fill = fl.enabled ? std::clamp((fl.brightness + 5) / 10, 0, 10) : 0;
-                sync_stepper_box(sbox, fill, fl.enabled ? (std::to_string(fl.brightness) + "%") : "Off");
-                if (r && r->fl_pills) sync_pill_group(r->fl_pills, fl.enabled ? 0u : 1u, &a->st_btn_solid_, &a->st_row_);
-                a->refresh_status_bar();
-            } else if (k == 1) {
-                auto fl = a->hal_.get_frontlight();
-                if (code == 2) {
-                    fl.warmth = (fl.warmth >= 50) ? 0 : 100;
-                } else {
-                    int v = fl.warmth;
-                    v = (code == 0) ? std::max(0, v - 10)
-                                    : (code == 1 ? std::min(100, v + 10) : (code - 10) * 10);
-                    fl.warmth = static_cast<uint8_t>(v);
-                }
-                a->cfg_.frontlight = fl;
-                a->hal_.set_frontlight(fl);
-                sync_stepper_box(sbox, std::clamp((fl.warmth + 5) / 10, 0, 10), format_warmth_label(fl.warmth));
             } else if (k == 2) {
                 int v = a->cfg_.image_contrast;
                 v = (code == 0) ? std::max(0, v - 1)
@@ -264,62 +238,9 @@ void AvocadoApp::render_display_settings() {
             lv_obj_add_event_cb(tl, apply_cb, LV_EVENT_CLICKED, this);
         }
 
-        auto mk_pm = [&](const char* sym_ic, uint8_t code) {
-            lv_obj_t* b = lv_button_create(row);
-            lv_obj_set_size(b, 46, 42);
-            lv_obj_add_style(b, &st_row_, 0);
-            lv_obj_set_style_border_width(b, 2, 0);
-            lv_obj_set_style_border_color(b, dc_ink(), 0);
-            lv_obj_set_style_radius(b, 8, 0);
-            lv_obj_set_style_pad_all(b, 0, 0);
-            lv_obj_set_ext_click_area(b, 8);
-            lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
-            if (font_icon_xs_) lv_obj_center(d_icon(b, sym_ic, font_icon_xs_, dc_ink()));
-            lv_obj_set_user_data(b, reinterpret_cast<void*>((static_cast<uintptr_t>(kind) << 8) | code));
-            lv_obj_add_event_cb(b, apply_cb, LV_EVENT_CLICKED, this);
-        };
-        mk_pm(icons::ICON_MINUS, 0);
-
-        lv_obj_t* segs = lv_obj_create(row);
-        lv_obj_set_size(segs, kContentW - 146, 42);
-        lv_obj_add_style(segs, &st_flat_, 0);
-        lv_obj_clear_flag(segs, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(segs, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_ext_click_area(segs, 6);
-        lv_obj_clear_flag(segs, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_set_flex_flow(segs, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(segs, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-        for (int b_idx = 1; b_idx <= 10; ++b_idx) {
-            lv_obj_t* sb = lv_obj_create(segs);
-            lv_obj_set_size(sb, 41, 22);
-            lv_obj_set_style_bg_color(sb, (b_idx <= filled_boxes) ? dc_ink() : dc_paper(), 0);
-            lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_color(sb, dc_ink(), 0);
-            lv_obj_set_style_border_width(sb, 2, 0);
-            lv_obj_set_style_radius(sb, 4, 0);
-            lv_obj_set_style_shadow_width(sb, 0, 0);
-            lv_obj_set_style_pad_all(sb, 0, 0);
-            lv_obj_clear_flag(sb, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_clear_flag(sb, LV_OBJ_FLAG_CLICKABLE);
-        }
-        lv_obj_add_event_cb(segs, [](lv_event_t* e) {
-            auto* target = static_cast<lv_obj_t*>(lv_event_get_target(e));
-            uintptr_t ktag = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
-            int hit = 5;
-            if (lv_indev_t* indev = lv_indev_active()) {
-                lv_point_t pt{};
-                lv_indev_get_point(indev, &pt);
-                lv_area_t coords{};
-                lv_obj_get_coords(target, &coords);
-                const int w = std::max(1, static_cast<int>(coords.x2 - coords.x1 + 1));
-                hit = std::clamp(1 + ((static_cast<int>(pt.x) - static_cast<int>(coords.x1)) * 10) / w, 1, 10);
-            }
-            lv_obj_set_user_data(target, reinterpret_cast<void*>((ktag << 8) | static_cast<uintptr_t>(10 + hit)));
-        }, LV_EVENT_CLICKED, reinterpret_cast<void*>(static_cast<uintptr_t>(kind)));
-        lv_obj_add_event_cb(segs, apply_cb, LV_EVENT_CLICKED, this);
-
-        mk_pm(icons::ICON_PLUS, 1);
+        ui::box_stepper_controls(row, icons::ICON_MINUS, icons::ICON_PLUS, font_icon_xs_, &st_row_,
+                                 filled_boxes, static_cast<uintptr_t>(kind), apply_cb, this,
+                                 46, 42, kContentW - 146, 41, 22, false);
         return box;
     };
 
@@ -354,6 +275,7 @@ void AvocadoApp::render_display_settings() {
             auto f = a->hal_.get_frontlight();
             f.enabled = enable;
             if (enable && f.brightness == 0) f.brightness = 30;
+            a->fl_idle_dimmed_ = false;
             a->cfg_.frontlight = f;
             a->hal_.set_frontlight(f);
             a->mark_config_dirty();

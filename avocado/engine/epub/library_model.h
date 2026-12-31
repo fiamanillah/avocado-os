@@ -73,6 +73,8 @@ struct LibraryItem {
     MediaEntry entry;
     std::string title;
     std::string author;
+    std::string title_lower;
+    std::string author_lower;
     std::string category;
     std::string series;
     float series_index = 0.0f;

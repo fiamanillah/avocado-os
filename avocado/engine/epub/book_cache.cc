@@ -62,13 +62,7 @@ std::string pagination_index_path(const std::string& cache_dir, const std::strin
 
 bool save_epub_index(const std::string& cache_dir, const std::string& book_path, const EpubIndexData& d) {
     if (cache_dir.empty() || book_path.empty()) return false;
-    std::error_code ec;
-    fs::create_directories(cache_dir, ec);
-    const std::string dst = epub_index_path(cache_dir, book_path);
-    const std::string tmp = dst + ".tmp";
-    {
-        std::FILE* f = std::fopen(tmp.c_str(), "wb");
-        if (!f) return false;
+    return atomic_write_with(epub_index_path(cache_dir, book_path), [&](std::FILE* f) {
         (void)std::fwrite(kEidxMagic, 1, 4, f);
         write_u16(f, kCacheVer);
         write_u16(f, 0);
@@ -114,18 +108,8 @@ bool save_epub_index(const std::string& cache_dir, const std::string& book_path,
             write_u32(f, d.zip_entries[i].second.uncomp_size);
             write_u32(f, d.zip_entries[i].second.local_hdr_offset);
         }
-        const bool ok = !std::ferror(f) && (std::fflush(f) == 0);
-        const bool closed = (std::fclose(f) == 0);
-        if (!ok || !closed) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!atomic_replace_file(tmp, dst)) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+        return true;
+    });
 }
 
 bool load_epub_index(const std::string& cache_dir, const std::string& book_path,
@@ -201,13 +185,7 @@ bool load_epub_index(const std::string& cache_dir, const std::string& book_path,
 bool save_pagination_index(const std::string& cache_dir, const std::string& book_path,
                            const PaginationIndexData& d) {
     if (cache_dir.empty() || book_path.empty() || d.chapter_pages.empty()) return false;
-    std::error_code ec;
-    fs::create_directories(cache_dir, ec);
-    const std::string dst = pagination_index_path(cache_dir, book_path);
-    const std::string tmp = dst + ".tmp";
-    {
-        std::FILE* f = std::fopen(tmp.c_str(), "wb");
-        if (!f) return false;
+    return atomic_write_with(pagination_index_path(cache_dir, book_path), [&](std::FILE* f) {
         (void)std::fwrite(kPidxMagic, 1, 4, f);
         write_u16(f, kCacheVer);
         write_u16(f, 0);
@@ -218,18 +196,8 @@ bool save_pagination_index(const std::string& cache_dir, const std::string& book
         write_u32(f, cc);
         write_u32(f, d.total_pages);
         for (uint32_t i = 0; i < cc; ++i) write_u16(f, d.chapter_pages[i]);
-        const bool ok = !std::ferror(f) && (std::fflush(f) == 0);
-        const bool closed = (std::fclose(f) == 0);
-        if (!ok || !closed) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!atomic_replace_file(tmp, dst)) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+        return true;
+    });
 }
 
 bool load_pagination_index(const std::string& cache_dir, const std::string& book_path,

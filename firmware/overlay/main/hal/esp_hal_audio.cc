@@ -63,7 +63,7 @@ void EspHal::audio_tx_loop() {
             }
             primed = false;
             prime_waits = 0;
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
         const bool tx_mode = (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::HeadphonesTx);

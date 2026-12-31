@@ -434,7 +434,7 @@ void WebDropServer::serve_loop() {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
-        timeval tv{0, 200000};
+        timeval tv{2, 0};
         int r = ::select(lfd + 1, &rfds, nullptr, nullptr, &tv);
         if (r <= 0 || !running_.load()) continue;
         int cfd = ::accept(lfd, nullptr, nullptr);

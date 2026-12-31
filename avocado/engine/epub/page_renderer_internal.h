@@ -47,6 +47,7 @@ struct CachedGlyph {
     int16_t left = 0;
     int16_t top = 0;
     std::vector<uint8_t> pixels;
+    std::list<uint64_t>::iterator lru_it;
 };
 
 struct ShapedGlyph {
@@ -66,6 +67,7 @@ struct ShapedRun {
 struct CachedShapedWord {
     int advance_px = 0;
     std::vector<ShapedRun> runs;
+    std::list<std::string>::iterator lru_it;
 };
 
 namespace pr_internal {
@@ -106,6 +108,7 @@ struct FontSlot {
     FT_Int32 ascii_cache_flags = 0;
     FT_UInt ascii_gid[128] = {};
     int32_t ascii_adv_26_6[128] = {};
+    std::vector<int16_t> ascii_kern_26_6;
 };
 
 using namespace pr_internal;
@@ -234,6 +237,33 @@ struct PageRenderer::Impl {
         }
         s.ascii_cache_px = px_size;
         s.ascii_cache_flags = want_flags;
+        if (s.has_kerning) {
+            s.ascii_kern_26_6.assign(96u * 96u, INT16_MIN);
+        } else {
+            s.ascii_kern_26_6.clear();
+        }
+    }
+
+    int32_t get_ascii_kern_26_6(FontSlot& s, unsigned char prev_c, unsigned char cur_c,
+                                FT_UInt prev_gid, FT_UInt gid) {
+        if (!s.has_kerning || prev_gid == 0) return 0;
+        if (prev_c >= 0x20 && prev_c < 0x80 && cur_c >= 0x20 && cur_c < 0x80 &&
+            s.ascii_kern_26_6.size() == 96u * 96u) {
+            const size_t idx = static_cast<size_t>(prev_c - 0x20) * 96u + static_cast<size_t>(cur_c - 0x20);
+            int16_t cached = s.ascii_kern_26_6[idx];
+            if (cached != INT16_MIN) return static_cast<int32_t>(cached);
+            FT_Vector kv{};
+            int32_t kx = (FT_Get_Kerning(s.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0)
+                             ? static_cast<int32_t>(kv.x)
+                             : 0;
+            s.ascii_kern_26_6[idx] = static_cast<int16_t>(
+                std::clamp<int32_t>(kx, INT16_MIN + 1, INT16_MAX));
+            return kx;
+        }
+        FT_Vector kv{};
+        return (FT_Get_Kerning(s.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0)
+                   ? static_cast<int32_t>(kv.x)
+                   : 0;
     }
 
     const CachedGlyph* get_cached_glyph(FontSlot* slot, FT_UInt gid, int px_size,
@@ -246,7 +276,10 @@ struct PageRenderer::Impl {
                              (static_cast<uint64_t>(no_hint ? 1 : 0) << 43) |
                              static_cast<uint64_t>(gid);
         auto it = glyph_cache.find(key);
-        if (it != glyph_cache.end()) return &it->second;
+        if (it != glyph_cache.end()) {
+            glyph_order.splice(glyph_order.begin(), glyph_order, it->second.lru_it);
+            return &it->second;
+        }
 
         if (slot->px_size != px_size) {
             FT_Set_Pixel_Sizes(slot->ft, 0, static_cast<FT_UInt>(px_size));
@@ -277,13 +310,12 @@ struct PageRenderer::Impl {
                 std::memcpy(&cg.pixels[static_cast<size_t>(r) * cg.w], src, cg.w);
             }
         }
-        if (glyph_cache.size() >= kMaxCachedGlyphs) {
-            for (size_t k = 0; k < 256 && !glyph_order.empty(); ++k) {
-                glyph_cache.erase(glyph_order.front());
-                glyph_order.pop_front();
-            }
+        while (glyph_cache.size() >= kMaxCachedGlyphs && !glyph_order.empty()) {
+            glyph_cache.erase(glyph_order.back());
+            glyph_order.pop_back();
         }
-        glyph_order.push_back(key);
+        glyph_order.push_front(key);
+        cg.lru_it = glyph_order.begin();
         auto res = glyph_cache.emplace(key, std::move(cg));
         return &res.first->second;
     }
@@ -547,7 +579,10 @@ struct PageRenderer::Impl {
             word_cache_lsp = letter_spacing_px;
         }
         auto wit = shaped_word_cache.find(word);
-        if (wit != shaped_word_cache.end()) return wit->second;
+        if (wit != shaped_word_cache.end()) {
+            shaped_word_order.splice(shaped_word_order.begin(), shaped_word_order, wit->second.lru_it);
+            return wit->second;
+        }
 
         CachedShapedWord entry;
         auto runs = split_script_runs(word);
@@ -573,14 +608,12 @@ struct PageRenderer::Impl {
         }
         entry.advance_px = total_w;
 
-        // Evict oldest 256 entries instead of wiping the entire cache!
-        if (shaped_word_cache.size() >= kMaxCachedWords) {
-            for (size_t k = 0; k < 256 && !shaped_word_order.empty(); ++k) {
-                shaped_word_cache.erase(shaped_word_order.front());
-                shaped_word_order.pop_front();
-            }
+        while (shaped_word_cache.size() >= kMaxCachedWords && !shaped_word_order.empty()) {
+            shaped_word_cache.erase(shaped_word_order.back());
+            shaped_word_order.pop_back();
         }
-        shaped_word_order.push_back(word);
+        shaped_word_order.push_front(word);
+        entry.lru_it = shaped_word_order.begin();
         auto res = shaped_word_cache.emplace(word, std::move(entry));
         return res.first->second;
     }
@@ -593,6 +626,7 @@ struct PageRenderer::Impl {
             ensure_ascii_metrics(s0, px_size);
             int32_t adv_26_6 = 0;
             FT_UInt prev_gid = 0;
+            unsigned char prev_c = 0;
             bool ok = true;
             for (unsigned char c : word) {
                 FT_UInt gid = s0.ascii_gid[c];
@@ -601,13 +635,11 @@ struct PageRenderer::Impl {
                     break;
                 }
                 if (prev_gid && s0.has_kerning) {
-                    FT_Vector kv{};
-                    if (FT_Get_Kerning(s0.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0) {
-                        adv_26_6 += static_cast<int32_t>(kv.x);
-                    }
+                    adv_26_6 += get_ascii_kern_26_6(s0, prev_c, c, prev_gid, gid);
                 }
                 adv_26_6 += s0.ascii_adv_26_6[c];
                 prev_gid = gid;
+                prev_c = c;
             }
             if (ok) {
                 int w = (adv_26_6 + 32) >> 6;

@@ -40,6 +40,20 @@ lv_obj_t* section_header(lv_obj_t* parent, const char* title, const lv_font_t* f
 lv_obj_t* progress_bar(lv_obj_t* parent, int w, int h, int value, int radius,
                        lv_color_t track_bg, lv_color_t border_col);
 
+// Populate [ - ] [ 10-box scrub bar ] [ + ] controls inside an existing flex row.
+lv_obj_t* box_stepper_controls(lv_obj_t* row, const char* minus_ic, const char* plus_ic,
+                               const lv_font_t* icon_font, const lv_style_t* st_row,
+                               int filled_boxes, uintptr_t kind_tag, lv_event_cb_t cb,
+                               void* user_data, int btn_w, int btn_h, int segs_w,
+                               int box_w, int box_h, bool scrub_pressing,
+                               lv_obj_t** out_boxes = nullptr);
+
+// Styled Previous/Next pagination button with disabled look when !enabled.
+lv_obj_t* pager_button(lv_obj_t* parent, const char* txt, const lv_font_t* font,
+                       const lv_style_t* st_enabled, const lv_style_t* st_disabled,
+                       int w, int h, int radius, bool enabled, intptr_t delta,
+                       lv_event_cb_t cb, void* user_data);
+
 std::string format_mmss(int sec);
 std::string format_bytes_short(uint64_t bytes, bool include_gb = false);
 

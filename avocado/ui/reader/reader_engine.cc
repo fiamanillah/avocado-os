@@ -184,14 +184,11 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     configure_page_renderer();
     // Restore pre-indexed pagination map (.pidx) if file size, mtime & layout signature match!
     {
-        std::error_code ec;
-        uint64_t fsz = fs::file_size(path, ec);
-        auto ft = fs::last_write_time(path, ec);
-        int64_t mtime = ec ? 0 : static_cast<int64_t>(
-            std::chrono::duration_cast<std::chrono::seconds>(ft.time_since_epoch()).count());
+        uint64_t fsz = 0;
+        int64_t mtime = 0;
         PaginationIndexData pidx;
-        if (fsz > 0 && load_pagination_index(paths_.cache_dir(), path, fsz, mtime,
-                                             current_layout_sig(), pidx)) {
+        if (file_sig_stat(path, fsz, mtime) && fsz > 0 &&
+            load_pagination_index(paths_.cache_dir(), path, fsz, mtime, current_layout_sig(), pidx)) {
             for (size_t i = 0; i < pidx.chapter_pages.size(); ++i) {
                 if (pidx.chapter_pages[i] > 0) {
                     chapter_page_counts_[static_cast<int>(i)] = pidx.chapter_pages[i];
@@ -257,7 +254,7 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     return true;
 }
 
-void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx) {
+void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx, bool apply_chapter_frac) {
     if (!book_.is_open()) return;
     reader_end_page_peek();
     reader_repaginate_pending_ = false;
@@ -307,7 +304,7 @@ void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx) {
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, want_pg);
         }
     }
-    if (book_prog_.chapter_frac >= 0.0f) {
+    if (apply_chapter_frac && book_prog_.chapter_frac >= 0.0f) {
         if (!renderer_.pagination_complete()) {
             renderer_.paginate(cur_paragraphs_, cur_pages_);
         }
@@ -315,6 +312,7 @@ void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx) {
         cur_page_ = std::clamp(static_cast<int>(std::lround(book_prog_.chapter_frac * max_pg)), 0, max_pg);
         book_prog_.chapter_frac = -1.0f;
     } else {
+        book_prog_.chapter_frac = -1.0f;
         if (want_pg >= static_cast<int>(cur_pages_.size()) && !renderer_.pagination_complete()) {
             renderer_.paginate_step(cur_pages_, want_pg - static_cast<int>(cur_pages_.size()) + 1);
         }
@@ -753,12 +751,9 @@ uint64_t AvocadoApp::current_layout_sig() const {
 void AvocadoApp::persist_pagination_cache() {
     if (!book_.is_open() || chapter_page_counts_.empty()) return;
     const std::string& path = book_.meta().path;
-    std::error_code ec;
-    uint64_t fsz = fs::file_size(path, ec);
-    auto ft = fs::last_write_time(path, ec);
-    int64_t mtime = ec ? 0 : static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(ft.time_since_epoch()).count());
-    if (fsz == 0) return;
+    uint64_t fsz = 0;
+    int64_t mtime = 0;
+    if (!file_sig_stat(path, fsz, mtime) || fsz == 0) return;
 
     PaginationIndexData pd;
     pd.file_size = fsz;

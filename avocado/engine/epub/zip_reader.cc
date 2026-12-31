@@ -229,13 +229,10 @@ bool ZipReader::read_entry(const std::string& name, std::vector<uint8_t>& out) c
         }
         return true;
     }
-    return read_entry_raw(name, nullptr, &out);
+    return read_entry_raw(e, nullptr, &out);
 }
 
-bool ZipReader::read_entry_raw(const std::string& name, std::string* dst_str, std::vector<uint8_t>* dst_vec) const {
-    auto it = entries_.find(name);
-    if (it == entries_.end()) return false;
-    const ZipEntry& e = it->second;
+bool ZipReader::read_entry_raw(const ZipEntry& e, std::string* dst_str, std::vector<uint8_t>* dst_vec) const {
     uint8_t* out_data = dst_str ? reinterpret_cast<uint8_t*>(dst_str->data())
                                 : (dst_vec ? dst_vec->data() : nullptr);
     const size_t out_cap = dst_str ? dst_str->size() : (dst_vec ? dst_vec->size() : 0);
@@ -365,7 +362,7 @@ bool ZipReader::read_entry(const std::string& name, std::string& out) const {
         }
         return true;
     }
-    return read_entry_raw(name, &out, nullptr);
+    return read_entry_raw(e, &out, nullptr);
 }
 
 }  // namespace avocado

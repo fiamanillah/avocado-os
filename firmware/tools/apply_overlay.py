@@ -319,7 +319,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         epd_hdr_txt = replace_req(
             epd_hdr_txt,
             "void EpdRequestScreenChange(bool full_gc = false);",
-            "void EpdRequestScreenChange(bool full_gc = false, int direction = 0, bool wave = false);",
+            "void EpdRequestScreenChange(bool full_gc = false, int direction = 0, bool wave = false, bool clean_clear = false);\n"
+            "void EpdRequestCleanClearNextCommit();",
             "epd_refresh.h EpdRequestScreenChange dir+wave",
         )
         epd_hdr.write_text(epd_hdr_txt, encoding="utf-8")
@@ -359,6 +360,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "static EpdRippleColumn* ripple_columns;\n",
             "static uint8_t *render_fb, *pending_fb;\n"
             "static constexpr unsigned kScreenWave = 8;\n"
+            "static constexpr unsigned kCleanClear = 16;\n"
             "static std::atomic<int> next_screen_dir{0};\n"
             "static std::atomic<bool> next_turn_wave{false};\n"
             "static int pending_screen_dir = 0;\n"
@@ -515,7 +517,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = replace_req(
             txt,
             "        bool details = false;\n",
-            "        bool details = false, screen_wave = false, turn_wave = false;\n",
+            "        bool details = false, screen_wave = false, turn_wave = false, clean_clear = false;\n",
             "Worker wave flags local",
         )
         txt = replace_req(
@@ -529,6 +531,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "            screen_change = (pending_screen_change & kScreenChange) != 0;\n",
             "            screen_change = (pending_screen_change & kScreenChange) != 0;\n"
             "            screen_wave = (pending_screen_change & kScreenWave) != 0;\n"
+            "            clean_clear = (pending_screen_change & kCleanClear) != 0;\n"
             "            screen_dir = pending_screen_dir;\n"
             "            pending_screen_dir = 0;\n"
             "            turn_wave = pending_turn_wave;\n"
@@ -575,11 +578,14 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "void EpdRequestScreenChange(bool full_gc) {\n"
             "    next_screen_change.fetch_or(kScreenChange | (full_gc ? kFullGc : 0));\n"
             "}",
-            "void EpdRequestScreenChange(bool full_gc, int direction, bool wave) {\n"
+            "void EpdRequestScreenChange(bool full_gc, int direction, bool wave, bool clean_clear) {\n"
             "    if (direction != 0) {\n"
             "        next_screen_dir.store(direction);\n"
             "    }\n"
-            "    next_screen_change.fetch_or(kScreenChange | (full_gc ? kFullGc : 0) | (wave ? kScreenWave : 0));\n"
+            "    next_screen_change.fetch_or(kScreenChange | (full_gc ? kFullGc : 0) | (wave ? kScreenWave : 0) | (clean_clear ? kCleanClear : 0));\n"
+            "}\n"
+            "void EpdRequestCleanClearNextCommit() {\n"
+            "    next_screen_change.fetch_or(kCleanClear);\n"
             "}",
             "EpdRequestScreenChange with direction and wave",
         )
@@ -753,22 +759,22 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "            (void)gray_page_turn;\n"
             "            (void)binary_pages;\n"
             "            // A failed intermediate frame invalidates the physical baseline.\n"
-            "            promote |= state_unknown;\n"
+            "            promote |= state_unknown || clean_clear;\n"
             "            int mode = promote ? MODE_GC16\n"
             "                               : ((analysis.writes_gray || scroll_settle)\n"
             "                                      ? MODE_GL16\n"
             "                                      : MODE_DU);\n"
             "            const bool reset_gray =\n"
-            "                !full_gc && gray_on_panel && (pattern != static_cast<int>(EpdPattern::Gray) || promote || turn);\n"
+            "                clean_clear || (!full_gc && gray_on_panel && (pattern != static_cast<int>(EpdPattern::Gray) || promote || turn));\n"
             "            const bool wave_req = (screen_change && screen_wave) || (turn != 0 && turn_wave);\n"
             "            const int min_wave_px = (epd_width() * epd_height()) / 40;\n"
             "            const bool wave_eligible = wave_req && !promote && !scrolling &&\n"
-            "                                       !full && !full_gc && !startup_frame && !gray_on_panel && !reset_gray &&\n"
+            "                                       !full && !full_gc && !clean_clear && !startup_frame && !gray_on_panel && !reset_gray &&\n"
             "                                       !state_unknown && pattern < 0 && changed >= min_wave_px;\n"
             "            const int wave_dir = (turn != 0) ? turn : (screen_dir != 0 ? screen_dir : 1);\n"
             "            const int draw_orient = wave_eligible ? EpdWipeOrient(orient, wave_dir) : orient;\n"
             "            bool deferred = false;\n"
-            "            const bool can_defer = details && !screen_change && !full && !full_gc && !startup_frame && !light &&\n"
+            "            const bool can_defer = details && !screen_change && !full && !full_gc && !clean_clear && !startup_frame && !light &&\n"
             "                                   !turn && !scrolling && !scroll_settle && !equalize_black && !state_unknown &&\n"
             "                                   !panel_powered && pattern < 0;\n"
             "            const bool combined = false;\n"
@@ -778,7 +784,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "                                        scroll_settle || equalize_black)\n"
             "                                           ? Draw(hl, mode, promote, reset_gray, false, EpdRefreshPageDraw::None,\n"
             "                                                  draw_orient, {reader_aa, updates.load() == draws_before,\n"
-            "                                                           can_defer ? &deferred : nullptr, navigation_at_dequeue, wave_eligible, full_gc})\n"
+            "                                                           can_defer ? &deferred : nullptr, navigation_at_dequeue, wave_eligible, full_gc || clean_clear})\n"
             "                                           : EPD_DRAW_SUCCESS);",
             "Worker crisp single-pass update",
         )
@@ -2353,7 +2359,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         "    return error==ESP_OK ? esp_wifi_set_protocol(WIFI_IF_STA,WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N) : error;\n"
         "}",
         "static esp_err_t ApplyWifiProfile() {\n"
-        "    const auto error = esp_wifi_set_ps(WIFI_PS_NONE);\n"
+        "    const auto error = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);\n"
         "    if (error != ESP_OK) return error;\n"
         "    esp_err_t perr = esp_wifi_set_protocol(WIFI_IF_STA,\n"
         "                                           WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_11AX);\n"

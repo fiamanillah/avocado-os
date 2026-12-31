@@ -28,7 +28,9 @@ public:
     void set_frontlight(const FrontlightState& fl) override;
     FrontlightState get_frontlight() const override;
     void request_full_refresh() override;
-    void request_screen_change(bool full_gc = false, int direction = 0, bool effect = false) override;
+    void request_clean_full_refresh() override;
+    void request_screen_change(bool full_gc = false, int direction = 0, bool effect = false,
+                               bool clean_clear = false) override;
     void request_ui_page_turn(int direction, bool effect = false) override;
     void request_page_turn(int direction, bool wave_effect) override;
     void set_refresh_mode(RefreshMode mode) override;

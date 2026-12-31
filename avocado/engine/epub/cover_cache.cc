@@ -468,6 +468,7 @@ void CoverCache::set_contrast_level(uint8_t level_0_to_10) {
     // Evict unpinned entries so new contrast is immediately picked up cleanly
     for (auto it = mem_.begin(); it != mem_.end();) {
         if (pinned_.count(it->first) == 0) {
+            if (it->second.is_large && large_unpinned_count_ > 0) --large_unpinned_count_;
             lru_.erase(it->second.lru_it);
             it = mem_.erase(it);
         } else {
@@ -571,10 +572,9 @@ std::string CoverCache::cached_signature_locked(const std::string& book_path) co
 }
 
 std::string CoverCache::file_signature(const std::string& book_path) {
-    struct stat st{};
-    if (::stat(book_path.c_str(), &st) != 0) return "0:0";
-    uint64_t sz = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
-    uint64_t mt = st.st_mtime > 0 ? static_cast<uint64_t>(st.st_mtime) : 0;
+    uint64_t sz = 0;
+    int64_t mt = 0;
+    if (!file_sig_stat(book_path, sz, mt)) return "0:0";
     return std::to_string(sz) + ":" + std::to_string(mt);
 }
 
@@ -664,28 +664,15 @@ bool CoverCache::load_disk(const std::string& path, CachedCover& out) const {
 }
 
 bool CoverCache::save_disk(const std::string& path, const CachedCover& cov) const {
-    std::error_code ec;
-    fs::create_directories(cache_dir_, ec);
-    std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    uint8_t hdr[8] = {
-        'A', 'T', 'H', '2',
-        static_cast<uint8_t>(cov.width & 0xFF), static_cast<uint8_t>((cov.width >> 8) & 0xFF),
-        static_cast<uint8_t>(cov.height & 0xFF), static_cast<uint8_t>((cov.height >> 8) & 0xFF),
-    };
-    const bool ok = (std::fwrite(hdr, 1, 8, f) == 8) &&
-                    (std::fwrite(cov.pixels.data(), 1, cov.pixels.size(), f) == cov.pixels.size());
-    std::fclose(f);
-    if (!ok) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    if (!atomic_replace_file(tmp, path)) {
-        fs::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    return atomic_write_with(path, [&](std::FILE* f) {
+        const uint8_t hdr[8] = {
+            'A', 'T', 'H', '2',
+            static_cast<uint8_t>(cov.width & 0xFF), static_cast<uint8_t>((cov.width >> 8) & 0xFF),
+            static_cast<uint8_t>(cov.height & 0xFF), static_cast<uint8_t>((cov.height >> 8) & 0xFF),
+        };
+        return (std::fwrite(hdr, 1, 8, f) == 8) &&
+               (std::fwrite(cov.pixels.data(), 1, cov.pixels.size(), f) == cov.pixels.size());
+    });
 }
 
 void CoverCache::touch_lru_locked(const std::string& key) {
@@ -696,18 +683,9 @@ void CoverCache::touch_lru_locked(const std::string& key) {
 }
 
 void CoverCache::evict_if_needed_locked() {
-    constexpr size_t kLargePixels = 200000;
     constexpr size_t kMaxLargeUnpinned = 2;
-    size_t large_unpinned = 0;
-    for (const auto& k : lru_) {
-        auto it = mem_.find(k);
-        if (it == mem_.end() || pinned_.count(k) > 0) continue;
-        if (static_cast<size_t>(it->second.cov->width) * static_cast<size_t>(it->second.cov->height) > kLargePixels) {
-            ++large_unpinned;
-        }
-    }
     auto rit = lru_.end();
-    while (rit != lru_.begin() && (mem_.size() > max_mem_entries_ || large_unpinned > kMaxLargeUnpinned)) {
+    while (rit != lru_.begin() && (mem_.size() > max_mem_entries_ || large_unpinned_count_ > kMaxLargeUnpinned)) {
         --rit;
         if (pinned_.count(*rit) > 0) continue;
         auto it = mem_.find(*rit);
@@ -715,11 +693,10 @@ void CoverCache::evict_if_needed_locked() {
             rit = lru_.erase(rit);
             continue;
         }
-        const bool is_large =
-            static_cast<size_t>(it->second.cov->width) * static_cast<size_t>(it->second.cov->height) > kLargePixels;
+        const bool is_large = it->second.is_large;
         if (mem_.size() <= max_mem_entries_ && !is_large) continue;
         std::string victim = *rit;
-        if (is_large && large_unpinned > 0) --large_unpinned;
+        if (is_large && large_unpinned_count_ > 0) --large_unpinned_count_;
         auto next_it = lru_.erase(rit);
         mem_.erase(victim);
         rit = next_it;
@@ -738,6 +715,12 @@ size_t CoverCache::pinned_count() const {
 
 void CoverCache::clear_pins() {
     std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& k : pinned_) {
+        auto it = mem_.find(k);
+        if (it != mem_.end() && it->second.is_large) {
+            ++large_unpinned_count_;
+        }
+    }
     pinned_.clear();
     evict_if_needed_locked();
 }
@@ -747,6 +730,7 @@ void CoverCache::clear_memory_cache() {
     pinned_.clear();
     lru_.clear();
     mem_.clear();
+    large_unpinned_count_ = 0;
     no_cover_.clear();
     disk_files_.clear();
     disk_indexed_ = false;
@@ -769,6 +753,7 @@ void CoverCache::invalidate(const std::string& book_path) {
     }
     for (auto it = mem_.begin(); it != mem_.end();) {
         if (it->first.rfind(prefix, 0) == 0 && pinned_.count(it->first) == 0) {
+            if (it->second.is_large && large_unpinned_count_ > 0) --large_unpinned_count_;
             lru_.erase(it->second.lru_it);
             it = mem_.erase(it);
         } else {
@@ -839,7 +824,9 @@ const lv_image_dsc_t* CoverCache::get_cached_only(const std::string& book_path,
     auto it = mem_.find(mem_key);
     if (it != mem_.end()) {
         touch_lru_locked(mem_key);
-        pinned_.insert(mem_key);
+        if (pinned_.insert(mem_key).second && it->second.is_large && large_unpinned_count_ > 0) {
+            --large_unpinned_count_;
+        }
         return &it->second.cov->dsc;
     }
 
@@ -860,8 +847,10 @@ const lv_image_dsc_t* CoverCache::get_cached_only(const std::string& book_path,
     }
 
     const lv_image_dsc_t* ptr = &cov->dsc;
+    const bool is_large =
+        static_cast<size_t>(cov->width) * static_cast<size_t>(cov->height) > 200000u;
     lru_.push_front(mem_key);
-    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
+    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin(), is_large});
     pinned_.insert(mem_key);
     evict_if_needed_locked();
     return ptr;
@@ -996,8 +985,10 @@ const lv_image_dsc_t* CoverCache::get_cover(const std::string& book_path,
     }
     std::string mem_key = make_mem_key(book_path, sig, target_w, target_h, preserve_aspect);
     const lv_image_dsc_t* ptr = &cov->dsc;
+    const bool is_large =
+        static_cast<size_t>(cov->width) * static_cast<size_t>(cov->height) > 200000u;
     lru_.push_front(mem_key);
-    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin()});
+    mem_.emplace(mem_key, LruEntry{std::move(cov), lru_.begin(), is_large});
     pinned_.insert(mem_key);
     evict_if_needed_locked();
     return ptr;

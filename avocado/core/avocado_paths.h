@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -93,5 +95,11 @@ private:
 // Replace dst_path with tmp_path safely across POSIX (atomic rename) and ESP-IDF FatFS
 // (where f_rename fails with EEXIST if dst_path already exists).
 bool atomic_replace_file(const std::string& tmp_path, const std::string& dst_path);
+
+// Read POSIX file size + mtime consistently across simulator and ESP-IDF FatFS.
+bool file_sig_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime);
+
+// Stage to dst_path + ".tmp", flush/verify, close, and atomically replace dst_path.
+bool atomic_write_with(const std::string& dst_path, const std::function<bool(std::FILE*)>& writer);
 
 }  // namespace avocado

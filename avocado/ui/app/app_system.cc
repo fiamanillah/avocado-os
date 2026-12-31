@@ -163,6 +163,41 @@ void AvocadoApp::run_scheduled_rtc_sync() {
     }
 }
 
+void AvocadoApp::adjust_frontlight(uint8_t channel, uint8_t code) {
+    auto fl = hal_.get_frontlight();
+    if (channel == 0) {
+        if (code == 2) {
+            if (fl.enabled && fl.brightness > 0) {
+                prev_brightness_ = fl.brightness;
+                fl.enabled = false;
+            } else {
+                fl.enabled = true;
+                fl.brightness = (prev_brightness_ > 0) ? prev_brightness_ : 35;
+            }
+        } else {
+            int v = fl.enabled ? fl.brightness : 0;
+            v = (code == 0) ? std::max(0, v - 5)
+                            : (code == 1 ? std::min(100, v + 5) : (static_cast<int>(code) - 10) * 10);
+            fl.brightness = static_cast<uint8_t>(std::clamp(v, 0, 100));
+            fl.enabled = (fl.brightness > 0);
+            if (fl.brightness > 0) prev_brightness_ = fl.brightness;
+        }
+    } else if (channel == 1) {
+        if (code == 2) {
+            fl.warmth = (fl.warmth >= 50) ? 0 : 100;
+        } else {
+            int v = fl.warmth;
+            v = (code == 0) ? std::max(0, v - 10)
+                            : (code == 1 ? std::min(100, v + 10) : (static_cast<int>(code) - 10) * 10);
+            fl.warmth = static_cast<uint8_t>(std::clamp(v, 0, 100));
+        }
+    }
+    fl_idle_dimmed_ = false;
+    cfg_.frontlight = fl;
+    hal_.set_frontlight(fl);
+    mark_config_dirty();
+}
+
 void AvocadoApp::trigger_screenshot() {
     if (is_usb_msc_active()) return;
     std::error_code ec;

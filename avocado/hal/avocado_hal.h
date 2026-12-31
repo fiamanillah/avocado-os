@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.56";
+    std::string running_version = "0.8.58";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -142,10 +142,13 @@ struct Hal {
     virtual void set_frontlight(const FrontlightState& fl) = 0;
     virtual FrontlightState get_frontlight() const = 0;
     virtual void request_full_refresh() = 0;
-    virtual void request_screen_change(bool full_gc = false, int direction = 0, bool effect = false) {
+    virtual void request_clean_full_refresh() { request_full_refresh(); }
+    virtual void request_screen_change(bool full_gc = false, int direction = 0, bool effect = false,
+                                       bool clean_clear = false) {
         (void)direction;
         (void)effect;
-        if (full_gc) request_full_refresh();
+        if (clean_clear) request_clean_full_refresh();
+        else if (full_gc) request_full_refresh();
     }
     virtual void request_ui_page_turn(int direction, bool effect = false) {
         (void)direction;

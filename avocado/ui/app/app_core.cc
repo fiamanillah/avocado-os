@@ -554,7 +554,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                                sleep_entered_ms_ > 0 && now_ms > sleep_entered_ms_);
     bool sleep_on_battery = false;
     if (sleep_active) {
-        if (last_bat_poll_ms_ == 0 || now_ms - last_bat_poll_ms_ >= 5000u) {
+        if (last_bat_poll_ms_ == 0 || now_ms - last_bat_poll_ms_ >= 30000u) {
             last_bat_poll_ms_ = now_ms;
             last_bat_charging_ = hal_.get_battery().charging;
         }
@@ -598,6 +598,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                     ? cfg_.current_book_path
                     : "";
             flush_pending_saves(true);
+            wait_wifi_off_worker();
             // CRITICAL: Freeze LVGL->EPD flushing BEFORE lv_obj_clean(root_) so timer wakes never paint white!
             hal_.set_display_frozen(true);
             release_all_sd_handles(/*suspend_book_only=*/true);
@@ -857,6 +858,9 @@ void AvocadoApp::tick(uint32_t now_ms) {
                               wifi_connect_job_.active.load(std::memory_order_relaxed) ||
                               ntp_job_.active.load(std::memory_order_relaxed) ||
                               kosync_pull_job_.active.load(std::memory_order_relaxed) ||
+                              kosync_push_job_.active.load(std::memory_order_relaxed) ||
+                              plugin_job_.active.load(std::memory_order_relaxed) ||
+                              gdrive_list_job_.active.load(std::memory_order_relaxed) ||
                               gdrive_job_.active.load(std::memory_order_relaxed) ||
                               screen_ == ScreenId::Transfer ||
                               screen_ == ScreenId::ReadingSync ||
@@ -1028,7 +1032,7 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
                 return std::clamp<uint32_t>(15000u - el, 200u, 5000u);
             }
         }
-        return sleep_sd_parked_ ? 200u : 5000u;
+        return sleep_sd_parked_ ? 200u : 30000u;
     }
     if (!hal_.epd_busy() && !hal_.input_pending() && reader_has_pending_cache_work()) return 15u;
     const bool cover_ready = cover_ready_flag_.load(std::memory_order_relaxed);

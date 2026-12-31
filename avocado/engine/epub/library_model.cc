@@ -78,8 +78,8 @@ bool matches_filters(const LibraryItem& it, const LibraryQuery& q, const std::st
     if (q.format == LibraryFormatFilter::Epub && it.ext_upper != "EPUB") return false;
     if (q.format == LibraryFormatFilter::Txt && it.ext_upper != "TXT") return false;
     if (!search_lower.empty()) {
-        if (!ci_contains_lower(it.title, search_lower) &&
-            !ci_contains_lower(it.author, search_lower) &&
+        if (it.title_lower.find(search_lower) == std::string::npos &&
+            it.author_lower.find(search_lower) == std::string::npos &&
             !ci_contains_lower(it.category, search_lower) &&
             !ci_contains_lower(it.series, search_lower) &&
             !ci_contains_lower(it.genres, search_lower) &&
@@ -98,6 +98,8 @@ LibraryItem make_book_item(const MediaEntry& e, const BookProgressStore& progres
     BookMeta meta = index.get_or_probe(e.full_path, e.size_bytes, e.mtime_sec, allow_probe);
     it.title = meta.title;
     it.author = meta.author.empty() ? "Unknown Author" : meta.author;
+    it.title_lower = ascii_lower(it.title);
+    it.author_lower = ascii_lower(it.author);
     it.series = meta.series;
     it.series_index = meta.series_index;
     it.genres = meta.genres;
@@ -143,14 +145,11 @@ void sort_items(std::vector<LibraryItem>& items, const LibraryQuery& q) {
         int cmp = 0;
         switch (q.sort) {
             case LibrarySort::Title:
-                if (ci_less(a.title, b.title)) cmp = -1;
-                else if (ci_less(b.title, a.title)) cmp = 1;
+                if (a.title_lower != b.title_lower) cmp = (a.title_lower < b.title_lower) ? -1 : 1;
                 break;
             case LibrarySort::Author:
-                if (ci_less(a.author, b.author)) cmp = -1;
-                else if (ci_less(b.author, a.author)) cmp = 1;
-                else if (ci_less(a.title, b.title)) cmp = -1;
-                else if (ci_less(b.title, a.title)) cmp = 1;
+                if (a.author_lower != b.author_lower) cmp = (a.author_lower < b.author_lower) ? -1 : 1;
+                else if (a.title_lower != b.title_lower) cmp = (a.title_lower < b.title_lower) ? -1 : 1;
                 break;
             case LibrarySort::Recent:
                 if (a.sort_timestamp != b.sort_timestamp) {
@@ -565,8 +564,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                         return query.sort_asc ? (a.series_index < b.series_index)
                                               : (a.series_index > b.series_index);
                     }
-                    if (ci_less(a.title, b.title)) return query.sort_asc;
-                    if (ci_less(b.title, a.title)) return !query.sort_asc;
+                    if (a.title_lower != b.title_lower) return (a.title_lower < b.title_lower) == query.sort_asc;
                     return false;
                 });
             } else {
@@ -582,8 +580,10 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                 if (g.child_count == 0) {
                     g.kind = LibraryItemKind::CategoryGroup;
                     g.title = book.category;
+                    g.title_lower = ascii_lower(g.title);
                     g.category = book.category;
                     g.author = book.author;
+                    g.author_lower = book.author_lower;
                     g.cover_book_path = book.entry.full_path;
                     g.sort_timestamp = book.sort_timestamp;
                     g.entry.size_bytes = book.entry.size_bytes;

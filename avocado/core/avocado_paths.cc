@@ -390,4 +390,31 @@ bool atomic_replace_file(const std::string& tmp_path, const std::string& dst_pat
 #endif
 }
 
+bool file_sig_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime) {
+    out_size = 0;
+    out_mtime = 0;
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) return false;
+    out_size = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
+    out_mtime = (st.st_mtime > 0) ? static_cast<int64_t>(st.st_mtime) : 0ll;
+    return true;
+}
+
+bool atomic_write_with(const std::string& dst_path, const std::function<bool(std::FILE*)>& writer) {
+    if (dst_path.empty() || !writer) return false;
+    std::error_code ec;
+    fs::create_directories(fs::path(dst_path).parent_path(), ec);
+    const std::string tmp = dst_path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool body_ok = writer(f);
+    const bool io_ok = body_ok && !std::ferror(f) && (std::fflush(f) == 0);
+    const bool closed_ok = (std::fclose(f) == 0);
+    if (!io_ok || !closed_ok || !atomic_replace_file(tmp, dst_path)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace avocado

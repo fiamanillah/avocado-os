@@ -84,6 +84,7 @@ private:
     struct LruEntry {
         std::unique_ptr<CachedCover> cov;
         std::list<std::string>::iterator lru_it;
+        bool is_large = false;
     };
 
     std::string cached_signature_locked(const std::string& book_path) const;
@@ -116,6 +117,7 @@ private:
     std::list<std::string> lru_;
     std::unordered_map<std::string, LruEntry> mem_;
     std::unordered_set<std::string> pinned_;
+    size_t large_unpinned_count_ = 0;
     std::unordered_set<std::string> no_cover_;  // keyed by book_path + "|" + sig
     mutable std::unordered_set<std::string> disk_files_;  // cached filenames in cache_dir_ (.athm / .nocov)
     mutable bool disk_indexed_ = false;

@@ -1,5 +1,6 @@
 #include "avocado/engine/epub/epub_book.h"
 #include "avocado/engine/epub/epub_internal.h"
+#include "avocado/core/avocado_paths.h"
 #include "avocado/core/avocado_util.h"
 #include "avocado/engine/epub/book_cache.h"
 
@@ -163,15 +164,7 @@ bool BookDocument::open_epub(const std::string& path, const std::string& cache_d
     uint64_t fsize = 0;
     int64_t fmtime = 0;
     if (!cache_dir.empty()) {
-        std::error_code ec;
-        fsize = static_cast<uint64_t>(fs::file_size(path, ec));
-        if (!ec) {
-            auto ft = fs::last_write_time(path, ec);
-            if (!ec) {
-                fmtime = static_cast<int64_t>(
-                    std::chrono::duration_cast<std::chrono::seconds>(ft.time_since_epoch()).count());
-            }
-        }
+        (void)file_sig_stat(path, fsize, fmtime);
         EpubIndexData idx;
         if (fsize > 0 && load_epub_index(cache_dir, path, fsize, fmtime, idx) &&
             zip_.open_indexed(path, idx.zip_entries)) {

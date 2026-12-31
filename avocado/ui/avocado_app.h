@@ -76,7 +76,7 @@ public:
     int reader_view_h() const;
     void apply_reader_orientation(int orient, bool persist = true);
     bool move_book_file(const std::string& src_path, const std::string& dst_dir, std::string* out_new_path = nullptr);
-    void jump_to_chapter(int chapter_idx, int page_idx = 0);
+    void jump_to_chapter(int chapter_idx, int page_idx = 0, bool apply_chapter_frac = false);
     bool open_book_at_clipping(const std::string& path, int clip_ch, int clip_pg);
     void jump_to_clipping_in_reader(int clip_ch, int clip_pg);
     void resume_reading_from_clipping();
@@ -428,6 +428,7 @@ private:
     void log_battery_health_event(const BatteryState& b, const char* event_name);
     void run_scheduled_rtc_sync();
     void trigger_screenshot();
+    void adjust_frontlight(uint8_t channel, uint8_t code);
     void update_reader_bars_in_place();
     void schedule_reader_repaginate(uint32_t delay_ms = 220);
     void schedule_reader_page_refresh(uint32_t delay_ms = 120);

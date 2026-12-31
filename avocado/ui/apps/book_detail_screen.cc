@@ -14,10 +14,9 @@ bool AvocadoApp::open_book_detail(const std::string& path) {
     detail_pages_exact_ = false;
 
     // Zero-ZIP-open metadata lookup: reuse open book_, .pidx/.eidx cache, or LibraryIndex
-    uint64_t fsz = fs::file_size(path, ec);
-    auto ft = fs::last_write_time(path, ec);
-    int64_t mtime = ec ? 0 : static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(ft.time_since_epoch()).count());
+    uint64_t fsz = 0;
+    int64_t mtime = 0;
+    (void)file_sig_stat(path, fsz, mtime);
     if (book_.is_open() && book_.meta().path == path) {
         detail_book_chapters_ = book_.chapter_count();
     } else {

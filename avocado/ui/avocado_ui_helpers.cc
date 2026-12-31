@@ -1,5 +1,6 @@
 #include "avocado/ui/avocado_ui_helpers.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace avocado::ui {
@@ -67,6 +68,105 @@ lv_obj_t* progress_bar(lv_obj_t* parent, int w, int h, int value, int radius,
     lv_obj_set_style_bg_color(b, ink(), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_radius(b, radius, LV_PART_INDICATOR);
+    return b;
+}
+
+lv_obj_t* box_stepper_controls(lv_obj_t* row, const char* minus_ic, const char* plus_ic,
+                               const lv_font_t* icon_font, const lv_style_t* st_row,
+                               int filled_boxes, uintptr_t kind_tag, lv_event_cb_t cb,
+                               void* user_data, int btn_w, int btn_h, int segs_w,
+                               int box_w, int box_h, bool scrub_pressing,
+                               lv_obj_t** out_boxes) {
+    auto mk_pm = [&](const char* pm_ic, uint8_t code) {
+        lv_obj_t* b = lv_button_create(row);
+        lv_obj_set_size(b, btn_w, btn_h);
+        lv_obj_add_style(b, st_row, 0);
+        lv_obj_set_style_border_width(b, 2, 0);
+        lv_obj_set_style_border_color(b, ink(), 0);
+        lv_obj_set_style_radius(b, 8, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_ext_click_area(b, 8);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        if (icon_font && pm_ic) lv_obj_center(icon(b, pm_ic, icon_font, ink()));
+        lv_obj_set_user_data(b, reinterpret_cast<void*>((kind_tag << 8) | static_cast<uintptr_t>(code)));
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user_data);
+    };
+    mk_pm(minus_ic, 0);
+
+    lv_obj_t* segs = lv_obj_create(row);
+    lv_obj_set_size(segs, segs_w, btn_h);
+    lv_obj_set_style_bg_opa(segs, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(segs, 0, 0);
+    lv_obj_set_style_pad_all(segs, 0, 0);
+    lv_obj_clear_flag(segs, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(segs, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(segs, 6);
+    lv_obj_clear_flag(segs, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_flex_flow(segs, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(segs, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    for (int box = 1; box <= 10; ++box) {
+        lv_obj_t* sb = lv_obj_create(segs);
+        lv_obj_set_size(sb, box_w, box_h);
+        lv_obj_set_style_bg_color(sb, (box <= filled_boxes) ? ink() : paper(), 0);
+        lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(sb, ink(), 0);
+        lv_obj_set_style_border_width(sb, 2, 0);
+        lv_obj_set_style_radius(sb, 4, 0);
+        lv_obj_set_style_shadow_width(sb, 0, 0);
+        lv_obj_set_style_pad_all(sb, 0, 0);
+        lv_obj_clear_flag(sb, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(sb, LV_OBJ_FLAG_CLICKABLE);
+        if (out_boxes) out_boxes[box - 1] = sb;
+    }
+
+    auto seg_pos_cb = [](lv_event_t* e) {
+        auto* target = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        uintptr_t ktag = reinterpret_cast<uintptr_t>(lv_event_get_user_data(e));
+        int box = 5;
+        if (lv_indev_t* indev = lv_indev_active()) {
+            lv_point_t pt{};
+            lv_indev_get_point(indev, &pt);
+            lv_area_t coords{};
+            lv_obj_get_coords(target, &coords);
+            const int w = std::max(1, static_cast<int>(coords.x2 - coords.x1 + 1));
+            box = std::clamp(1 + ((static_cast<int>(pt.x) - static_cast<int>(coords.x1)) * 10) / w, 1, 10);
+        }
+        lv_obj_set_user_data(target, reinterpret_cast<void*>((ktag << 8) | static_cast<uintptr_t>(10 + box)));
+    };
+    lv_obj_add_event_cb(segs, seg_pos_cb, LV_EVENT_CLICKED, reinterpret_cast<void*>(kind_tag));
+    lv_obj_add_event_cb(segs, cb, LV_EVENT_CLICKED, user_data);
+    if (scrub_pressing) {
+        lv_obj_add_event_cb(segs, seg_pos_cb, LV_EVENT_PRESSING, reinterpret_cast<void*>(kind_tag));
+        lv_obj_add_event_cb(segs, cb, LV_EVENT_PRESSING, user_data);
+    }
+
+    mk_pm(plus_ic, 1);
+    return segs;
+}
+
+lv_obj_t* pager_button(lv_obj_t* parent, const char* txt, const lv_font_t* font,
+                       const lv_style_t* st_enabled, const lv_style_t* st_disabled,
+                       int w, int h, int radius, bool enabled, intptr_t delta,
+                       lv_event_cb_t cb, void* user_data) {
+    lv_obj_t* b = lv_button_create(parent);
+    lv_obj_set_size(b, w, h);
+    lv_obj_add_style(b, enabled ? st_enabled : st_disabled, 0);
+    if (!enabled) {
+        lv_obj_set_style_bg_color(b, lv_color_hex(0xEBEBEB), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(0xC2C2C2), 0);
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    } else {
+        lv_obj_set_style_border_color(b, ink(), 0);
+    }
+    if (radius >= 0) lv_obj_set_style_radius(b, radius, 0);
+    lv_obj_center(label(b, txt, font, enabled ? ink() : lv_color_hex(0x969696)));
+    if (enabled && cb) {
+        lv_obj_set_user_data(b, reinterpret_cast<void*>(delta));
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user_data);
+    }
     return b;
 }
 

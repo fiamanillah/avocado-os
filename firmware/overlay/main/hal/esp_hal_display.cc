@@ -150,6 +150,12 @@ void EspHal::request_full_refresh() {
     wake_lvgl_refresh();
 }
 
+void EspHal::request_clean_full_refresh() {
+    // Physically clear leftover text polarization before painting grayscale covers/screens.
+    EpdRequestCleanClearNextCommit();
+    request_full_refresh();
+}
+
 void EspHal::set_refresh_mode(RefreshMode mode) {
     refresh_mode_ = mode;
     EpdRefreshProfile prof = EpdRefreshProfile::Balanced;
@@ -217,9 +223,9 @@ void EspHal::set_full_refresh_interval(uint8_t n) {
     EpdSetFullRefreshCount(static_cast<int>(n));
 }
 
-void EspHal::request_screen_change(bool full_gc, int direction, bool effect) {
+void EspHal::request_screen_change(bool full_gc, int direction, bool effect, bool clean_clear) {
     EpdSetScreenEffect(EpdEffect::None);
-    EpdRequestScreenChange(full_gc, direction, effect);
+    EpdRequestScreenChange(full_gc, direction, effect, clean_clear);
     wake_lvgl_refresh();
 }
 

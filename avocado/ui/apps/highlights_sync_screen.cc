@@ -247,30 +247,15 @@ void AvocadoApp::render_highlights_app() {
     lv_obj_set_flex_align(pbar, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     auto mk_hp = [&](const char* txt, int delta, bool enabled) {
-        lv_obj_t* b = lv_button_create(pbar);
-        lv_obj_set_size(b, 160, 46);
-        lv_obj_add_style(b, enabled ? &st_btn_ : &st_row_, 0);
-        if (!enabled) {
-            lv_obj_set_style_bg_color(b, lv_color_hex(0xEBEBEB), 0);
-            lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-            lv_obj_set_style_border_width(b, 1, 0);
-            lv_obj_set_style_border_color(b, lv_color_hex(0xC2C2C2), 0);
-            lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
-        } else {
-            lv_obj_set_style_border_color(b, ac_ink(), 0);
-        }
-        lv_obj_center(a_label(b, txt, f_sm(), enabled ? ac_ink() : lv_color_hex(0x969696)));
-        if (enabled) {
-            lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
-            lv_obj_add_event_cb(b, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                int d = static_cast<int>(reinterpret_cast<intptr_t>(
-                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                if (a->turn_list_page(a->highlights_page_, a->highlights_total_pages_, d)) {
-                    a->show_screen(ScreenId::HighlightsApp, -1, false);
-                }
-            }, LV_EVENT_CLICKED, this);
-        }
+        ui::pager_button(pbar, txt, f_sm(), &st_btn_, &st_row_, 160, 46, -1, enabled, delta,
+                         [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            int d = static_cast<int>(reinterpret_cast<intptr_t>(
+                lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+            if (a->turn_list_page(a->highlights_page_, a->highlights_total_pages_, d)) {
+                a->show_screen(ScreenId::HighlightsApp, -1, false);
+            }
+        }, this);
     };
     mk_hp("< Prev", -1, highlights_page_ > 0);
     char pbuf[24];

@@ -22,12 +22,17 @@ public:
     std::string sd_root() const override { return sd_root_; }
 
     void request_full_refresh() override { ++full_refresh_calls; }
+    void request_clean_full_refresh() override {
+        ++full_refresh_calls;
+        ++clean_full_refresh_calls;
+    }
 
-    void request_screen_change(bool full_gc, int direction, bool effect) override {
+    void request_screen_change(bool full_gc, int direction, bool effect, bool clean_clear = false) override {
         ++screen_change_calls;
         last_screen_full_gc = full_gc;
         last_screen_dir = direction;
         last_screen_wave = effect;
+        last_screen_clean_clear = clean_clear;
     }
 
     void request_ui_page_turn(int direction, bool effect) override {
@@ -83,13 +88,17 @@ public:
         last_ui_turn_dir = 0;
         last_page_turn_dir = 0;
         haptic_ms.clear();
+        clean_full_refresh_calls = 0;
+        last_screen_clean_clear = false;
     }
 
     int full_refresh_calls = 0;
+    int clean_full_refresh_calls = 0;
     int screen_change_calls = 0;
     bool last_screen_full_gc = false;
     int last_screen_dir = 0;
     bool last_screen_wave = false;
+    bool last_screen_clean_clear = false;
     int ui_page_turn_calls = 0;
     int last_ui_turn_dir = 0;
     bool last_ui_turn_wave = false;
@@ -519,19 +528,31 @@ static void test_reader_exit_requests_clean_gc() {
     // Home -> Library uses fast/wave transition (full_gc == false).
     hal.reset_counters();
     app.request_open_library();
-    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc);
+    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc && !hal.last_screen_clean_clear);
 
-    // Opening Reader uses fast/wave transition, whereas holding BezelHome to exit Reader requests clean GC16.
+    // Opening Reader uses fast/wave transition, whereas holding BezelHome to exit Reader requests clean GC16 + clear.
     hal.reset_counters();
     TEST_CHECK(app.open_book_path(book_path, false));
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
-    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc);
+    TEST_CHECK(hal.screen_change_calls == 1 && !hal.last_screen_full_gc && !hal.last_screen_clean_clear);
 
     hal.reset_counters();
     app.on_key(avocado::HardwareKey::BezelHome, avocado::KeyPressType::Long);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
     TEST_CHECK(hal.screen_change_calls == 1);
     TEST_CHECK(hal.last_screen_full_gc == true);
+    TEST_CHECK(hal.last_screen_clean_clear == true);
+
+    // Entering & waking Sleep both request a clean full refresh to wipe ghosting under cards/wallpapers.
+    hal.reset_counters();
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
+    TEST_CHECK(hal.clean_full_refresh_calls >= 1);
+
+    hal.reset_counters();
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+    TEST_CHECK(hal.clean_full_refresh_calls >= 1);
 }
 
 static void test_face_down_auto_sleep_and_usb_eject_loading() {

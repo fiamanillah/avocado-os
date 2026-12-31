@@ -148,7 +148,6 @@ void AvocadoApp::open_transfer_mode(int mode) {
         }
 #endif
     } else if (mode == 3) {
-        hal_.set_wifi_enabled(true);
         gdrive_stack_.clear();
         gdrive_files_.clear();
         gdrive_page_ = 0;

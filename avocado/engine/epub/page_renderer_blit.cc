@@ -32,7 +32,7 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
         img_dsc_.reserved = nullptr;
         img_dsc_.reserved_2 = nullptr;
     } else {
-        std::fill(pixels_.begin(), pixels_.end(), bg_val);
+        std::memset(pixels_.data(), bg_val, pixels_.size());
     }
     if (impl_->slots.empty()) return &img_dsc_;
 
@@ -413,14 +413,12 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
                 }
                 if (all_mapped) {
                     FT_UInt prev_gid = 0;
+                    unsigned char prev_c = 0;
                     const int extra_26_6 = style_.letter_spacing_px << 6;
                     for (unsigned char c : *lw.word) {
                         FT_UInt gid = s0.ascii_gid[c];
                         if (prev_gid && s0.has_kerning) {
-                            FT_Vector kv{};
-                            if (FT_Get_Kerning(s0.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0) {
-                                pen_x_26_6 += static_cast<int>(kv.x);
-                            }
+                            pen_x_26_6 += impl_->get_ascii_kern_26_6(s0, prev_c, c, prev_gid, gid);
                         }
                         const CachedGlyph* cg = impl_->get_cached_glyph(&s0, gid, px, eff_wl, embolden_str);
                         if (cg) {
@@ -430,6 +428,7 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
                         }
                         pen_x_26_6 += s0.ascii_adv_26_6[c] + extra_26_6;
                         prev_gid = gid;
+                        prev_c = c;
                     }
                     continue;
                 }
