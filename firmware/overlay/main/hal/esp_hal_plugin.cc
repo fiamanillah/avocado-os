@@ -238,9 +238,15 @@ static void p_clear(void* widget) {
 
 static int p_load_data(void* host, char* buf, int max_len) {
     (void)host;
-    if (!buf || max_len <= 1 || s_plugin.data_path.empty()) return -1;
+    if (!buf || max_len <= 1) return -1;
+    std::string dpath;
+    {
+        std::lock_guard<std::mutex> lk(s_plugin_mu);
+        dpath = s_plugin.data_path;
+    }
+    if (dpath.empty()) return -1;
     std::string contents;
-    if (!read_file_str(s_plugin.data_path, contents, static_cast<size_t>(max_len - 1))) return -1;
+    if (!read_file_str(dpath, contents, static_cast<size_t>(max_len - 1))) return -1;
     const size_t n = std::min(contents.size(), static_cast<size_t>(max_len - 1));
     if (n > 0) std::memcpy(buf, contents.data(), n);
     buf[n] = '\0';
@@ -249,10 +255,16 @@ static int p_load_data(void* host, char* buf, int max_len) {
 
 static int p_save_data(void* host, const char* data, int len) {
     (void)host;
-    if (!data || len < 0 || len > 16384 || s_plugin.data_path.empty()) return -1;
-    const std::string tmp = s_plugin.data_path + ".tmp";
+    if (!data || len < 0 || len > 16384) return -1;
+    std::string dpath;
+    {
+        std::lock_guard<std::mutex> lk(s_plugin_mu);
+        dpath = s_plugin.data_path;
+    }
+    if (dpath.empty()) return -1;
+    const std::string tmp = dpath + ".tmp";
     if (!write_file_str(tmp, std::string_view(data, static_cast<size_t>(len))) ||
-        !atomic_replace_file(tmp, s_plugin.data_path)) {
+        !atomic_replace_file(tmp, dpath)) {
         std::remove(tmp.c_str());
         return -1;
     }
@@ -358,7 +370,7 @@ bool EspHal::consume_plugin_exit_request() {
 
 bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                            std::string* err_out) {
-    std::lock_guard<std::mutex> lk(s_plugin_mu);
+    std::unique_lock<std::mutex> lk(s_plugin_mu);
     close_plugin_locked();
     plugin_exit_requested_.store(false, std::memory_order_relaxed);
     if (!lv_root) {
@@ -419,14 +431,21 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     buf.shrink_to_fit();
 
     auto* cont = static_cast<lv_obj_t*>(lv_root);
+    static lv_obj_t* s_hooked_cont = nullptr;
     s_plugin.container = cont;
-    lv_obj_add_event_cb(cont, [](lv_event_t* e) {
-        if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
-            s_plugin.loaded.store(false, std::memory_order_release);
-            s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
-            s_plugin.container = nullptr;
-        }
-    }, LV_EVENT_DELETE, nullptr);
+    if (s_hooked_cont != cont) {
+        s_hooked_cont = cont;
+        lv_obj_add_event_cb(cont, [](lv_event_t* e) {
+            if (s_hooked_cont == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+                s_hooked_cont = nullptr;
+            }
+            if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+                s_plugin.loaded.store(false, std::memory_order_release);
+                s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
+                s_plugin.container = nullptr;
+            }
+        }, LV_EVENT_DELETE, nullptr);
+    }
 
     const size_t slash = elf_path.rfind('/');
     s_plugin.data_path = (slash != std::string::npos) ? (elf_path.substr(0, slash + 1) + "data.tsv") : "";
@@ -453,8 +472,11 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     s_plugin.api.ext_magic = AVOCADO_PLUGIN_EXT_MAGIC;
 
     char* argv[1] = {reinterpret_cast<char*>(&s_plugin.api)};
-    const int rc = esp_elf_request(&s_plugin.elf, 0, 1, argv);
+    esp_elf_t* elf_ptr = &s_plugin.elf;
+    lk.unlock();
+    const int rc = esp_elf_request(elf_ptr, 0, 1, argv);
     if (rc != 0) {
+        lk.lock();
         close_plugin_locked();
         if (err_out) *err_out = "Plugin entry returned error";
         return false;

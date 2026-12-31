@@ -1,7 +1,6 @@
 #include "avocado/engine/transfer/web_drop_server.h"
 #include "avocado/core/avocado_paths.h"
 #include "avocado/core/avocado_util.h"
-#include "avocado/engine/transfer/gdrive_client.h"
 
 #include <algorithm>
 #include <cctype>

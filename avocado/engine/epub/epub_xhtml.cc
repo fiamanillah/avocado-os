@@ -189,7 +189,14 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
         if (tv.empty()) {
             // Preserve empty anchor ids (e.g. <p id="filepos10016"></p><p>Chapter 1</p>)
             for (const auto& aid : cur.anchor_ids) add_unique_anchor(pending_anchor_ids, aid);
-            cur = Paragraph{};
+            cur.text.clear();
+            cur.anchor_ids.clear();
+            cur.links.clear();
+            cur.is_heading = false;
+            cur.is_rtl = false;
+            cur.align_right = false;
+            cur.align_center = false;
+            cur.align_left_explicit = false;
             raw_links.clear();
             last_space = true;
             return;
@@ -219,6 +226,30 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
         if (!cur.text.empty() && !raw_links.empty()) {
             const size_t total_words = count_space_words(cur.text);
             if (total_words > 0) {
+                // Sort by start_byte and scan prefix once in O(N) total instead of O(links * len).
+                if (raw_links.size() > 1) {
+                    std::stable_sort(raw_links.begin(), raw_links.end(), [](const RawLinkSpan& a, const RawLinkSpan& b) {
+                        return a.start_byte < b.start_byte;
+                    });
+                }
+                size_t scan_pos = lead;
+                size_t cur_words = 0;
+                bool prev_was_space = true;
+                auto advance_to = [&](size_t target) {
+                    if (target <= scan_pos) return;
+                    std::string_view slice(raw_text.data() + scan_pos, target - scan_pos);
+                    std::string decoded = has_amp ? decode_entities(slice) : std::string();
+                    std::string_view eff = has_amp ? std::string_view(decoded) : slice;
+                    for (unsigned char c : eff) {
+                        if (is_ascii_space(c)) {
+                            prev_was_space = true;
+                        } else if (prev_was_space) {
+                            ++cur_words;
+                            prev_was_space = false;
+                        }
+                    }
+                    scan_pos = target;
+                };
                 for (const auto& rl : raw_links) {
                     size_t sb = std::clamp(rl.start_byte, lead, tail);
                     size_t eb = std::clamp(rl.end_byte, lead, tail);
@@ -226,17 +257,14 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
                     while (eb > sb && is_ascii_space(static_cast<unsigned char>(raw_text[eb - 1]))) --eb;
                     if (sb >= eb) continue;
 
-                    std::string_view pre_raw(raw_text.data() + lead, sb - lead);
-                    std::string_view lnk_raw(raw_text.data() + sb, eb - sb);
-                    std::string pre_dec = has_amp ? decode_entities(pre_raw) : std::string(pre_raw);
-                    std::string lnk_dec = has_amp ? decode_entities(lnk_raw) : std::string(lnk_raw);
+                    advance_to(sb);
+                    size_t sw = cur_words;
+                    if (!prev_was_space && sw > 0) --sw;
 
-                    size_t sw = count_space_words(pre_dec);
+                    std::string_view lnk_raw(raw_text.data() + sb, eb - sb);
+                    std::string lnk_dec = has_amp ? decode_entities(lnk_raw) : std::string(lnk_raw);
                     size_t lw = count_space_words(lnk_dec);
-                    if (lw == 0) continue;
-                    // If the preceding char wasn't a space, the link starts mid-word (e.g. "word[1]" or "word1")
-                    if (!pre_dec.empty() && pre_dec.back() != ' ' && sw > 0) --sw;
-                    if (sw >= total_words) continue;
+                    if (lw == 0 || sw >= total_words) continue;
                     size_t ew = std::min(total_words - 1, sw + lw - 1);
 
                     InlineLink il;
@@ -252,7 +280,14 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
             }
         }
         if (!cur.text.empty()) out.push_back(std::move(cur));
-        cur = Paragraph{};
+        cur.text.clear();
+        cur.anchor_ids.clear();
+        cur.links.clear();
+        cur.is_heading = false;
+        cur.is_rtl = false;
+        cur.align_right = false;
+        cur.align_center = false;
+        cur.align_left_explicit = false;
         raw_links.clear();
         last_space = true;
     };

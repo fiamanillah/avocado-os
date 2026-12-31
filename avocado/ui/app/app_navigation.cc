@@ -155,7 +155,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
             }
             sleep_toggle_guard_ms_ = cur_ms;
             if (screen_ == ScreenId::Sleep) {
-                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? cur_ms : last_tick_ms_;
+                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? cur_ms : last_tick_ms_.load(std::memory_order_relaxed);
                 const ScreenId target = sleep_is_preview_
                                             ? ScreenId::LockScreenSettings
                                             : (prev_screen_ == ScreenId::Sleep ? ScreenId::Home : prev_screen_);
@@ -175,7 +175,6 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 sleep_hw_enter_pending_ = false;
                 fl_idle_dimmed_ = false;
                 last_bat_poll_ms_ = 0;
-                last_clock_ms_ = 0;
                 bool opened_book = false;
                 if (was_sd_parked) {
                     reload_icon_fonts();
@@ -204,7 +203,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 hal_.drain_wakeup_keys();
                 const uint32_t awake_ms = app_now_ms();
                 sleep_toggle_guard_ms_ = awake_ms;
-                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? awake_ms : last_tick_ms_;
+                last_activity_ms_ = (hal_.monotonic_ms() != 0) ? awake_ms : last_tick_ms_.load(std::memory_order_relaxed);
                 face_down_since_ms_ = 0;
             } else {
                 recorder_.stop_all();
@@ -524,7 +523,6 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     audio_rem_lbl_ = nullptr;
     audio_slider_ = nullptr;
     rec_time_lbl_ = nullptr;
-    rec_level_bar_ = nullptr;
     for (auto*& b : rec_vu_bars_) b = nullptr;
     gdrive_dl_banner_lbl_ = nullptr;
     gdrive_dl_banner_bar_ = nullptr;
@@ -710,7 +708,6 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
             face_down_since_ms_ = 0;
             last_face_down_poll_ms_ = 0;
             last_bat_poll_ms_ = 0;
-            last_clock_ms_ = 0;
             hal_.set_frontlight(cfg_.frontlight);
         }
     }

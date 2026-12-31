@@ -102,6 +102,7 @@ private:
     mutable std::mutex auth_mu_;
     mutable std::unordered_map<uint32_t, ClientAuthState> auth_clients_;
     uint16_t port_ = 8080;
+    mutable std::mutex listen_fd_mu_;
     int listen_fd_ = -1;
     std::atomic<int> active_client_fd_{-1};
     std::mutex client_fd_mu_;

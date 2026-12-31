@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -213,6 +214,33 @@ inline bool json_read_string_at(const std::string& json, size_t q_start, std::st
     return false;
 }
 
+// Skip a JSON double-quoted string starting at `open_quote` without heap allocations.
+inline bool json_skip_string_at(std::string_view json, size_t open_quote, size_t* end_pos = nullptr) {
+    if (open_quote >= json.size() || json[open_quote] != '"') return false;
+    for (size_t i = open_quote + 1; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '\\') {
+            if (i + 1 >= json.size()) return false;
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            if (end_pos) *end_pos = i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool json_key_equals(std::string_view json, size_t open_quote, size_t close_quote_after, const char* key) {
+    if (close_quote_after < open_quote + 2) return false;
+    const std::string_view inner = json.substr(open_quote + 1, close_quote_after - open_quote - 2);
+    if (inner.find('\\') == std::string_view::npos) return inner == key;
+    std::string decoded;
+    return json_read_string_at(std::string(json.substr(open_quote, close_quote_after - open_quote)), 0, decoded) &&
+           decoded == key;
+}
+
 // Find a top-level key inside a JSON object string (skips string values and nested {} / []).
 // Returns index of the ':' value start (first non-whitespace char after ':'), or npos.
 inline size_t json_find_key_value(const std::string& json, const char* key, size_t start = 0) {
@@ -224,14 +252,13 @@ inline size_t json_find_key_value(const std::string& json, const char* key, size
     for (; i < json.size(); ++i) {
         char c = json[i];
         if (c == '"') {
-            std::string tok;
             size_t after = i;
-            if (!json_read_string_at(json, i, tok, &after)) return std::string::npos;
+            if (!json_skip_string_at(json, i, &after)) return std::string::npos;
             if (depth == 1) {
                 size_t j = after;
                 while (j < json.size() && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) ++j;
                 if (j < json.size() && json[j] == ':') {
-                    if (tok == key) {
+                    if (json_key_equals(json, i, after, key)) {
                         size_t v = j + 1;
                         while (v < json.size() && (json[v] == ' ' || json[v] == '\t' || json[v] == '\r' || json[v] == '\n')) ++v;
                         return v;
@@ -247,6 +274,103 @@ inline size_t json_find_key_value(const std::string& json, const char* key, size
         }
     }
     return std::string::npos;
+}
+
+// Single-pass O(N) top-level key/value iterator for JSON objects (`fn(key_sv, val_sv)`).
+template <typename Fn>
+inline void json_for_each_kv(std::string_view json, Fn&& fn) {
+    size_t i = 0;
+    while (i < json.size() && json[i] != '{') ++i;
+    if (i >= json.size()) return;
+    ++i;
+    auto skip_ws = [&]() {
+        while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    };
+    while (i < json.size()) {
+        skip_ws();
+        if (i >= json.size() || json[i] == '}') break;
+        if (json[i] == ',') { ++i; continue; }
+        if (json[i] != '"') break;
+        size_t key_end = i;
+        if (!json_skip_string_at(json, i, &key_end)) break;
+        std::string_view key_sv = json.substr(i + 1, key_end - i - 2);
+        std::string key_unesc;
+        if (key_sv.find('\\') != std::string_view::npos) {
+            if (!json_read_string_at(std::string(json.substr(i, key_end - i)), 0, key_unesc)) break;
+            key_sv = key_unesc;
+        }
+        i = key_end;
+        skip_ws();
+        if (i >= json.size() || json[i] != ':') break;
+        ++i;
+        skip_ws();
+        if (i >= json.size()) break;
+        const size_t val_start = i;
+        if (json[i] == '"') {
+            size_t ve = i;
+            if (!json_skip_string_at(json, i, &ve)) break;
+            i = ve;
+        } else if (json[i] == '{' || json[i] == '[') {
+            int depth = 0;
+            while (i < json.size()) {
+                if (json[i] == '"') {
+                    size_t se = i;
+                    if (!json_skip_string_at(json, i, &se)) return;
+                    i = se;
+                    continue;
+                }
+                if (json[i] == '{' || json[i] == '[') ++depth;
+                else if (json[i] == '}' || json[i] == ']') {
+                    --depth;
+                    if (depth == 0) { ++i; break; }
+                }
+                ++i;
+            }
+        } else {
+            while (i < json.size() && json[i] != ',' && json[i] != '}' &&
+                   json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
+                ++i;
+            }
+        }
+        fn(key_sv, json.substr(val_start, i - val_start));
+    }
+}
+
+inline bool json_decode_sv_str(std::string_view val, std::string& out) {
+    if (val.size() < 2 || val.front() != '"' || val.back() != '"') return false;
+    if (val.find('\\') == std::string_view::npos) {
+        out.assign(val.data() + 1, val.size() - 2);
+        return true;
+    }
+    return json_read_string_at(std::string(val), 0, out);
+}
+
+inline bool json_decode_sv_int(std::string_view val, int& out) {
+    if (val == "true") { out = 1; return true; }
+    if (val == "false") { out = 0; return true; }
+    if (val.empty() || val.size() > 24) return false;
+    char buf[32];
+    std::memcpy(buf, val.data(), val.size());
+    buf[val.size()] = '\0';
+    char* end = nullptr;
+    errno = 0;
+    long long n = std::strtoll(buf, &end, 10);
+    if (end == buf || errno == ERANGE || n < INT_MIN || n > INT_MAX) return false;
+    out = static_cast<int>(n);
+    return true;
+}
+
+inline bool json_decode_sv_u64(std::string_view val, uint64_t& out) {
+    if (val.empty() || val.size() > 24 || val.front() == '-') return false;
+    char buf[32];
+    std::memcpy(buf, val.data(), val.size());
+    buf[val.size()] = '\0';
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long n = std::strtoull(buf, &end, 10);
+    if (end == buf || errno == ERANGE) return false;
+    out = static_cast<uint64_t>(n);
+    return true;
 }
 
 inline bool json_extract_str(const std::string& json, const char* key, std::string& out) {
@@ -471,13 +595,17 @@ inline std::string sha256_file(const std::string& path) {
     // Stream 4 KB chunks so large 3+ MB firmware OTAs verify without full-file heap buffering.
     Sha256Hasher h;
     char io[4096];
+    bool read_err = false;
     for (;;) {
         const size_t n = std::fread(io, 1, sizeof(io), fp);
         if (n > 0) h.update(reinterpret_cast<const uint8_t*>(io), n);
-        if (n < sizeof(io)) break;
+        if (n < sizeof(io)) {
+            read_err = (std::ferror(fp) != 0);
+            break;
+        }
     }
     std::fclose(fp);
-    return h.hex_digest();
+    return read_err ? std::string() : h.hex_digest();
 }
 
 inline bool is_https_url(std::string_view url) {
@@ -528,9 +656,8 @@ inline void json_for_each_object(const std::string& json, size_t start_pos, Fn&&
         if (pos >= json.size() || json[pos] == ']') break;
         if (json[pos] != '{') {
             if (json[pos] == '"') {
-                std::string dummy;
                 size_t after = pos;
-                if (!json_read_string_at(json, pos, dummy, &after)) break;
+                if (!json_skip_string_at(json, pos, &after)) break;
                 pos = after;
             } else {
                 ++pos;
@@ -542,9 +669,8 @@ inline void json_for_each_object(const std::string& json, size_t start_pos, Fn&&
         size_t cb = std::string::npos;
         for (size_t i = ob; i < json.size(); ++i) {
             if (json[i] == '"') {
-                std::string dummy;
                 size_t after = i;
-                if (!json_read_string_at(json, i, dummy, &after)) break;
+                if (!json_skip_string_at(json, i, &after)) break;
                 i = after - 1;
             } else if (json[i] == '{') {
                 ++depth;

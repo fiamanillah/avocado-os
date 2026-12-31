@@ -113,14 +113,23 @@ void AvocadoApp::render_highlights_app() {
                         lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                     if (idx < a->all_highlights_.size()) {
                         const auto item = a->all_highlights_[idx];
-                        const bool removed = a->progress_store_.remove_highlight_match(
-                            item.book_path, item.highlight_idx, item.chapter_idx, item.text, item.pos_path);
+                        bool removed = false;
+                        {
+                            std::lock_guard<std::mutex> clk(a->companion_mu_);
+                            removed = a->progress_store_.remove_highlight_match(
+                                item.book_path, item.highlight_idx, item.chapter_idx, item.text, item.pos_path);
+                        }
                         if (removed) {
                             if (a->book_.is_open() && !item.book_path.empty() &&
                                 BookProgressStore::hash_book_filename(a->book_.meta().path) ==
                                     BookProgressStore::hash_book_filename(item.book_path)) {
                                 BookProgress latest;
-                                if (a->progress_store_.load(a->book_.meta().path, latest)) {
+                                bool loaded = false;
+                                {
+                                    std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                    loaded = a->progress_store_.load(a->book_.meta().path, latest);
+                                }
+                                if (loaded) {
                                     a->book_prog_.highlights = std::move(latest.highlights);
                                 }
                                 for (auto& slot : a->page_cache_) {
@@ -134,7 +143,12 @@ void AvocadoApp::render_highlights_app() {
                             }
                             if (!item.book_path.empty()) {
                                 BookProgress bp;
-                                if (a->progress_store_.load(item.book_path, bp)) {
+                                bool loaded_bp = false;
+                                {
+                                    std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                    loaded_bp = a->progress_store_.load(item.book_path, bp);
+                                }
+                                if (loaded_bp) {
                                     BookProgressStore::export_koreader_sdr(item.book_path, bp);
                                 }
                                 a->clippings_dirty_ = true;
@@ -542,6 +556,7 @@ void AvocadoApp::render_reading_sync() {
                             a->apply_kosync_remote_progress(pulled);
                         } else {
                             BookProgress bp;
+                            std::lock_guard<std::mutex> clk(a->companion_mu_);
                             a->progress_store_.load(a->cfg_.current_book_path, bp);
                             bp.progress_pct = pct;
                             a->progress_store_.save(a->cfg_.current_book_path, bp);
@@ -578,7 +593,11 @@ void AvocadoApp::render_reading_sync() {
         lv_obj_add_event_cb(cb, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             std::string out_txt = a->hal_.sd_root() + "/My Clippings.txt";
-            bool ok = a->progress_store_.export_my_clippings(out_txt);
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> clk(a->companion_mu_);
+                ok = a->progress_store_.export_my_clippings(out_txt);
+            }
             if (a->book_.is_open()) {
                 BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
             }

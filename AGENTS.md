@@ -47,13 +47,16 @@ The **Metalio E-Ink 4 Plus** runs on a single constrained battery-powered **ESP3
    - `CoverCache` caches dithered 4-bit thumbnails to SD `.athm` files with a bounded RAM LRU (`max_mem_entries = 18`) and pin safety (`clear_pins()` on screen teardown).
    - `AvocadoApp::process_lazy_covers_tick()` decodes **at most 1 cover/wallpaper per `tick()`** for `ScreenId::Library` and `ScreenId::WallpaperPicker`.
 6. **Button pagination — NO infinite scroll**: Lists with many items (Library, TOC, Marks, Wallpapers, Fonts) MUST use clean button pagination (`‹ Prev | X / Y | Next ›`) + hardware `PrevPage` / `NextPage` keys.
-7. **Zero leaks, zero UB, zero compiler warnings**: Every code change MUST pass BOTH:
-   ```bash
-   cd /home/fiamanillah/Projects/metalio-minimal-fw
-   make -j$(nproc) test
-   make test-asan
-   ```
-   `-Wall -Wextra` must produce **0 warnings**, and ASan/UBSan (`make test-asan`) must report **0 errors/leaks**.
+7. **Zero leaks, zero UB, zero compiler warnings & ZERO unused code/variables**:
+   - **Never keep unused variables, write-only fields, silenced `(void)var;` locals, dead lambdas/functions, unused `#include`s, or unused named parameters.** Always delete them completely (or omit/comment unused virtual-override parameter names in C++ like `int /*delta*/`) instead of suppressing warnings — unused variables waste ESP32-S31 RAM/flash, cause unexpected compiler errors/warnings across toolchains, and mask disconnected logic or performance regressions.
+   - Remove `-Wno-unused-parameter` in C++ verification checks (`-Wall -Wextra -Wunused-variable -Wunused-but-set-variable -Wunused-function`) and verify **0 warnings** before finishing.
+   - Every code change MUST pass BOTH:
+     ```bash
+     cd /home/fiamanillah/Projects/metalio-minimal-fw
+     make -j$(nproc) test
+     make test-asan
+     ```
+     ASan/UBSan (`make test-asan`) must report **0 errors/leaks**.
 
 ### C. LVGL & E-Ink UI Engineering Rules (Solved Pitfalls — Do Not Regress!)
 8. **`st_btn_solid_` vs `st_row_` padding trap**: `st_btn_solid_` sets `pad_ver = 12`, whereas `st_row_` has `pad_ver = 0`. Any tall row using `active ? &st_btn_solid_ : &st_row_` with top/bottom-aligned stacked labels **MUST** call `lv_obj_set_style_pad_ver(row, 0, 0)` explicitly, or the labels on the active black row will collide in the center.

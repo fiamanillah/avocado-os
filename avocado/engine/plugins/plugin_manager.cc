@@ -224,16 +224,17 @@ std::vector<RemotePluginEntry> PluginManager::parse_catalog_json(const std::stri
         if (arr != std::string::npos) start_pos = arr + 1;
     }
     json_for_each_object(json, start_pos, [&](std::string_view sv) {
-        std::string obj(sv);
         RemotePluginEntry e;
-        json_extract_str(obj, "id", e.id);
-        json_extract_str(obj, "name", e.name);
-        json_extract_str(obj, "version", e.version);
-        json_extract_str(obj, "description", e.description);
-        json_extract_str(obj, "icon", e.icon);
-        json_extract_str(obj, "elf_url", e.elf_url);
-        json_extract_str(obj, "manifest_url", e.manifest_url);
-        json_extract_str(obj, "sha256", e.sha256);
+        json_for_each_kv(sv, [&](std::string_view k, std::string_view v) {
+            if (k == "id") json_decode_sv_str(v, e.id);
+            else if (k == "name") json_decode_sv_str(v, e.name);
+            else if (k == "version") json_decode_sv_str(v, e.version);
+            else if (k == "description") json_decode_sv_str(v, e.description);
+            else if (k == "icon") json_decode_sv_str(v, e.icon);
+            else if (k == "elf_url") json_decode_sv_str(v, e.elf_url);
+            else if (k == "manifest_url") json_decode_sv_str(v, e.manifest_url);
+            else if (k == "sha256") json_decode_sv_str(v, e.sha256);
+        });
         e.id = clean_plugin_id(e.id);
         if (!e.manifest_url.empty() && !is_https_url(e.manifest_url)) {
             e.manifest_url.clear();

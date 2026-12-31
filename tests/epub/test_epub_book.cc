@@ -364,6 +364,15 @@ static void test_xhtml_css_xml_audit_fixes() {
     TEST_CHECK(paras.size() == 1);
     TEST_CHECK(paras[0].text == "Clean body text");
     TEST_CHECK(!paras[0].align_center);
+
+    // 2b. O(N) forward-pass XHTML link word-indexing across multiple links in one paragraph
+    std::vector<avocado::Paragraph> lparas;
+    const std::string link_xhtml =
+        "<html><body><p>Alpha <a href=\"#n1\">two words</a> mid <a href=\"ch2.xhtml\">last</a> end.</p></body></html>";
+    avocado::epub_internal::parse_xhtml_to_paragraphs(link_xhtml, "OEBPS/ch1.xhtml", empty_classes, empty_classes, lparas);
+    TEST_CHECK(lparas.size() == 1 && lparas[0].links.size() == 2);
+    TEST_CHECK(lparas[0].links[0].start_word == 1 && lparas[0].links[0].end_word == 2);
+    TEST_CHECK(lparas[0].links[1].start_word == 4 && lparas[0].links[1].end_word == 4);
     // 3. CSS @media wrapper rules + comment stripping
     std::unordered_set<std::string> centered, right;
     avocado::epub_internal::parse_css_alignments(

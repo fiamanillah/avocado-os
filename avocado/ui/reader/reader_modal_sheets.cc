@@ -787,9 +787,8 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
         for (const auto& ti : toc) {
             if (shown >= 8) break;
             bool cur = (ti.chapter_idx == cur_chapter_);
-            lv_obj_t* l = make_ui_text(sheet, ti.title.c_str(), f_sm(), cur ? rc_ink() : rc_muted(),
-                                       kDisplayWidth - 84, 1, LV_TEXT_ALIGN_LEFT);
-            (void)l;
+            make_ui_text(sheet, ti.title.c_str(), f_sm(), cur ? rc_ink() : rc_muted(),
+                         kDisplayWidth - 84, 1, LV_TEXT_ALIGN_LEFT);
             ++shown;
         }
         if (shown == 0) r_label(sheet, "No Table of Contents entries.", f_sm(), rc_muted());

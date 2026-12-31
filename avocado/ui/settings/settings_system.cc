@@ -864,6 +864,7 @@ void AvocadoApp::render_about_settings() {
                     auto r = a->hal_.http_request(
                         "GET", "https://api.github.com/repos/fiamanillah/avocado-os/releases/latest",
                         {{"User-Agent: AvocadoOS"}, {"Accept: application/vnd.github+json"}}, "");
+                    if (turned_on) a->hal_.set_wifi_enabled(false);
                     if (r.status_code >= 200 && r.status_code < 300) {
                         std::string tag;
                         json_extract_str(r.body, "tag_name", tag);
@@ -871,12 +872,16 @@ void AvocadoApp::render_about_settings() {
                         std::string dl_url;
                         size_t p = r.body.find("avocado-app-");
                         if (p != std::string::npos) {
-                            size_t u = r.body.rfind("\"browser_download_url\"", p);
-                            if (u != std::string::npos) json_extract_str(r.body.substr(u, 512), "browser_download_url", dl_url);
+                            // Inspect only the enclosing asset JSON object { ... } (supports any field ordering).
+                            const size_t obj_b = r.body.rfind('{', p);
+                            const size_t obj_e = r.body.find('}', p);
+                            if (obj_b != std::string::npos && obj_e != std::string::npos && obj_e > obj_b) {
+                                json_extract_str(r.body.substr(obj_b, obj_e - obj_b + 1), "browser_download_url", dl_url);
+                            }
                         }
                         if (ver == a->hal_.get_ota_info().running_version) {
                             a->ota_github_status_ = "Already up to date (v" + ver + ").";
-                        } else if (!tag.empty() && !dl_url.empty()) {
+                        } else if (!tag.empty() && is_https_url(dl_url)) {
                             a->ota_github_tag_ = tag;
                             a->ota_github_bin_url_ = dl_url;
                             a->ota_github_status_ = "Found " + tag + " — tap again to download & flash.";
@@ -890,11 +895,14 @@ void AvocadoApp::render_about_settings() {
                 } else {
                     const std::string tmp_bin = a->paths_.cache_dir() + "/github_ota.bin";
                     std::string err;
-                    if (a->hal_.http_download_file(a->ota_github_bin_url_, {{"User-Agent: AvocadoOS"}}, tmp_bin, &err) &&
-                        a->hal_.ota_apply_file(tmp_bin, &err)) {
+                    const bool dl_ok = a->hal_.http_download_file(a->ota_github_bin_url_, {{"User-Agent: AvocadoOS"}}, tmp_bin, &err);
+                    if (turned_on) a->hal_.set_wifi_enabled(false);
+                    if (dl_ok && a->hal_.ota_apply_file(tmp_bin, &err)) {
                         a->ota_github_status_ = "OTA staged! Rebooting…";
                         a->hal_.reboot();
                     } else {
+                        std::error_code rem_ec;
+                        fs::remove(tmp_bin, rem_ec);
                         a->ota_github_status_ = "OTA failed: " + (err.empty() ? "download/verify error" : err);
                         a->ota_github_bin_url_.clear();
                         a->show_screen(ScreenId::SettingsDetail, 9, false);
@@ -904,7 +912,9 @@ void AvocadoApp::render_about_settings() {
     }, LV_EVENT_CLICKED, this);
 
     if (!ota_github_status_.empty()) {
-        s_label(ocard, ota_github_status_.c_str(), f_xs(), sc_muted());
+        lv_obj_t* slbl = s_label(ocard, ota_github_status_.c_str(), f_xs(), sc_muted());
+        lv_label_set_long_mode(slbl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(slbl, kContentW - 36);
     }
 }
 

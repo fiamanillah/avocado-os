@@ -393,11 +393,14 @@ void AvocadoApp::render_shaped_text_canvas(lv_obj_t* parent, const std::string& 
 
     std::vector<RenderedPage> dpages;
     dict_renderer_.paginate(dparas, dpages);
-    std::vector<WordBox> unused_wb;
-    const lv_image_dsc_t* dimg = dict_renderer_.render_page(dpages[0], unused_wb);
-
-    lv_obj_t* img = lv_image_create(parent);
-    lv_image_set_src(img, dimg);
+    if (!dpages.empty()) {
+        std::vector<WordBox> unused_wb;
+        const lv_image_dsc_t* dimg = dict_renderer_.render_page(dpages[0], unused_wb);
+        if (dimg) {
+            lv_obj_t* img = lv_image_create(parent);
+            lv_image_set_src(img, dimg);
+        }
+    }
 }
 
 void AvocadoApp::render_dict_definition_canvas(lv_obj_t* parent, int canvas_w, int canvas_h) {

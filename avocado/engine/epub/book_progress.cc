@@ -13,10 +13,6 @@ namespace fs = std::filesystem;
 
 namespace avocado {
 
-namespace {
-
-}  // namespace
-
 BookPageEstimate estimate_book_page_progress(
     const std::vector<uint32_t>& chapter_bytes,
     const std::unordered_map<int, int>& known_chapter_pages,
@@ -654,32 +650,6 @@ bool BookProgressStore::remove_record_and_sdr(const std::string& book_path) cons
         if (fs::remove(sdr_lua, ec)) removed = true;
     }
     return removed;
-}
-
-std::vector<ProgressSummaryInfo> BookProgressStore::list_all_records() const {
-    std::vector<ProgressSummaryInfo> out;
-    std::error_code ec;
-    fs::path dir = settings_dir_ + "/books";
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return out;
-    std::error_code it_ec;
-    auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, it_ec);
-    for (; !it_ec && it != fs::directory_iterator(); it.increment(it_ec)) {
-        std::error_code eec;
-        if (!it->is_regular_file(eec) || eec || it->path().extension() != ".pos") continue;
-        BookProgress bp;
-        if (!parse_pos_file(it->path().string(), bp)) continue;
-        ProgressSummaryInfo info;
-        info.book_path = bp.book_path;
-        info.book_title = bp.book_title;
-        info.progress_pct = bp.progress_pct;
-        info.reading_seconds = bp.reading_seconds;
-        info.updated_ts = bp.updated_ts;
-        info.bookmark_count = static_cast<uint16_t>(bp.bookmarks.size());
-        info.highlight_count = static_cast<uint16_t>(bp.highlights.size());
-        info.finished = bp.finished || bp.progress_pct >= 100;
-        out.push_back(std::move(info));
-    }
-    return out;
 }
 
 bool BookProgressStore::rename_record(const std::string& old_path, const std::string& new_path) const {

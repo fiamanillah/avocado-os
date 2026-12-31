@@ -417,7 +417,7 @@ private:
     bool reader_selection_is_highlighted() const;
     void reader_refresh_page_only();
     void reader_repaginate_keep_pos(bool force_rebuild = false);
-    void update_reader_hub_stepper_in_place(uint8_t k, int filled_boxes, const std::string& val_txt);
+    void update_reader_hub_stepper_in_place(uint8_t k, const std::string& val_txt);
     void update_reader_hub_chapter_in_place();
     void update_reader_hub_dark_btn_in_place();
     void reader_start_page_peek(bool is_prev);
@@ -457,7 +457,6 @@ private:
     void apply_kosync_remote_progress(const KoSyncProgress& remote);
     void queue_active_lockscreen_precache();
     const std::vector<MediaEntry>& get_wallpapers();
-    void reader_toggle_highlight_line(int line_idx);
     void reader_highlight_selection();
     void render_selection_action_panel(int top_h, int foot_h, int canvas_h);
     void reader_run_kosync();
@@ -487,7 +486,7 @@ private:
     void invalidate_library_sorted_cache();
     void render_library_cards_content(lv_obj_t* container, bool grid_view);
     void update_library_footer_ui(const LibraryPageResult& page_res);
-    bool refresh_library_page_in_place(int delta);
+    bool refresh_library_page_in_place();
     void render_apps_drawer_body();
     void refresh_drawer_header(int visible_count = -1);
 
@@ -624,6 +623,7 @@ private:
     int gdrive_page_ = 0;
     int gdrive_total_pages_ = 1;
     bool gdrive_hide_downloaded_ = false;
+    bool gdrive_refresh_pending_ = false;
     GDriveDownloadJob gdrive_job_;
     GDriveListJob gdrive_list_job_;
     std::string gdrive_downloading_id_;
@@ -643,6 +643,9 @@ private:
     }
 
     uint32_t last_bat_poll_ms_ = 0;
+    uint32_t last_clock_poll_ms_ = 0;
+    uint32_t last_bt_poll_ms_ = 0;
+    bool last_bt_connected_cache_ = false;
     uint8_t last_bat_pct_ = 255;
     bool last_bat_charging_ = false;
     uint32_t last_usb_poll_ms_ = 0;
@@ -698,7 +701,6 @@ private:
     std::string storage_status_;
 
     std::vector<std::string> dict_recent_;
-    int dict_recent_page_ = 0;
 
     int highlights_tab_ = 0;  // 0=Highlights, 1=Vocab
     int highlights_page_ = 0;
@@ -708,7 +710,6 @@ private:
     // Flashcards SRS session state
     std::vector<size_t> flashcard_queue_;
     bool flashcard_revealed_ = false;
-    bool flashcard_practice_all_ = false;
     uint16_t flashcard_reviewed_session_ = 0;
     uint16_t flashcard_total_session_ = 0;
 
@@ -732,7 +733,7 @@ private:
     std::string home_selected_title_;
     std::string home_selected_author_;
 
-    uint32_t last_tick_ms_ = 0;
+    std::atomic<uint32_t> last_tick_ms_{0};
     uint32_t last_activity_ms_ = 0;
     uint32_t sleep_entered_ms_ = 0;
     bool sleep_is_preview_ = false;
@@ -762,7 +763,6 @@ private:
     std::string recorder_status_;
     std::string rec_confirm_delete_path_;
     lv_obj_t* rec_time_lbl_ = nullptr;
-    lv_obj_t* rec_level_bar_ = nullptr;
     lv_obj_t* rec_vu_bars_[12]{};
     uint32_t last_rec_ui_ms_ = 0;
 
@@ -771,7 +771,6 @@ private:
     int detail_book_chapters_ = 0;
     int detail_book_total_pages_ = 0;
     bool detail_pages_exact_ = false;
-    int detail_book_vocab_count_ = 0;
     bool detail_confirm_delete_ = false;
     std::string detail_status_;
 
@@ -831,8 +830,6 @@ private:
     ReaderStatusZoneWidgets reader_top_zones_[3] = {};
     ReaderStatusZoneWidgets reader_foot_zones_[3] = {};
     bool reader_bar_aa_rendered_ = false;
-    bool reader_toast_is_shot_ = false;
-    uint32_t reader_toast_hide_ms_ = 0;
 
     AvocadoKeyboard keyboard_;
 
@@ -841,7 +838,6 @@ private:
     std::vector<NavEntry> nav_stack_;
     int settings_detail_ = 0;
     uint32_t boot_started_ms_ = 0;
-    uint32_t last_clock_ms_ = 0;
     int last_clock_min_ = -1;
     int last_clock_hour_ = -1;
     int last_clock_sec_ = 0;
@@ -891,8 +887,6 @@ private:
     uint32_t reader_repaginate_at_ms_ = 0;
     uint8_t reader_repaginate_old_size_ = 26;
     bool reader_last_page_had_image_ = false;
-    int book_cur_est_page_ = 1;
-    int book_total_est_pages_ = 1;
 
     // Audio Library & Chapters pagination state
     AudioLibraryTab audio_tab_ = AudioLibraryTab::All;

@@ -34,18 +34,21 @@ const void* avocado_ft_get_glyph_bitmap_cb(lv_font_glyph_dsc_t* g_dsc, lv_draw_b
         src->header.h == 0 || src->header.stride == 0) {
         return src;
     }
-    static lv_draw_buf_t s_mono_buf{};
-    static std::vector<uint8_t> s_mono_pixels;
+    static lv_draw_buf_t s_mono_buf[4]{};
+    static std::vector<uint8_t> s_mono_pixels[4];
+    static size_t s_mono_slot = 0;
+    const size_t slot = s_mono_slot;
+    s_mono_slot = (s_mono_slot + 1u) & 3u;
     const size_t total = static_cast<size_t>(src->header.h) * static_cast<size_t>(src->header.stride);
-    if (s_mono_pixels.size() < total) s_mono_pixels.resize(total);
+    if (s_mono_pixels[slot].size() < total) s_mono_pixels[slot].resize(total);
     const uint8_t* sp = src->data;
-    uint8_t* dp = s_mono_pixels.data();
+    uint8_t* dp = s_mono_pixels[slot].data();
     for (size_t i = 0; i < total; ++i) {
         dp[i] = (sp[i] >= 104) ? 255u : 0u;
     }
-    s_mono_buf = *src;
-    s_mono_buf.data = dp;
-    return &s_mono_buf;
+    s_mono_buf[slot] = *src;
+    s_mono_buf[slot].data = dp;
+    return &s_mono_buf[slot];
 }
 
 void wrap_ft_glyph_bitmap(lv_font_t* font) {
@@ -121,9 +124,14 @@ void AvocadoApp::init_styles() {
 void AvocadoApp::detach_all_ui_for_font_swap() {
     keyboard_.close();
     close_kosync_resume_dialog();
+    close_apps_menu(false);
     close_quickbar(false);
     close_library_sheet(false);
     close_reader_modal(false);
+    if (vol_toast_) {
+        lv_obj_delete(vol_toast_);
+        vol_toast_ = nullptr;
+    }
     if (root_) {
         pending_covers_.clear();
         ++library_render_gen_;
@@ -131,7 +139,6 @@ void AvocadoApp::detach_all_ui_for_font_swap() {
         audio_rem_lbl_ = nullptr;
         audio_slider_ = nullptr;
         rec_time_lbl_ = nullptr;
-        rec_level_bar_ = nullptr;
         for (auto*& b : rec_vu_bars_) b = nullptr;
         gdrive_dl_banner_lbl_ = nullptr;
         gdrive_dl_banner_bar_ = nullptr;

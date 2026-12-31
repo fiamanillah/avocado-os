@@ -241,16 +241,16 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::UiKeepNet);
         }
         const char* ap_ssid = ssid.empty() ? "Avocado-EInk4" : ssid.c_str();
+        static constexpr char kPassChars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        uint8_t rnd[8]{};
+        esp_fill_random(rnd, sizeof(rnd));
+        std::string pass(8, 'A');
+        for (size_t i = 0; i < pass.size(); ++i) {
+            pass[i] = kPassChars[rnd[i] % (sizeof(kPassChars) - 1)];
+        }
         WifiApStartResult res = WifiRadio::GetInstance().StartAccessPoint(ap_ssid);
         bool ap_ok = (res == WifiApStartResult::Ok);
         if (ap_ok) {
-            static constexpr char kPassChars[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-            uint8_t rnd[8]{};
-            esp_fill_random(rnd, sizeof(rnd));
-            std::string pass(8, 'A');
-            for (size_t i = 0; i < pass.size(); ++i) {
-                pass[i] = kPassChars[rnd[i] % (sizeof(kPassChars) - 1)];
-            }
             wifi_config_t ap_cfg{};
             esp_err_t werr = esp_wifi_get_config(WIFI_IF_AP, &ap_cfg);
             if (werr == ESP_OK) {
@@ -354,27 +354,38 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
     wifi_scan_config_t cfg{};
     cfg.show_hidden = false;
     cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    cfg.scan_time.active.min = 120;
-    cfg.scan_time.active.max = 300;
+    cfg.scan_time.active.min = 60;
+    cfg.scan_time.active.max = 120;
 
-    esp_err_t err = ESP_FAIL;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        err = esp_wifi_scan_start(&cfg, true);
-        if (err == ESP_OK) break;
-        ESP_LOGW(kTag, "scan_wifi attempt %d failed: %s", attempt + 1, esp_err_to_name(err));
-        if (err == ESP_ERR_WIFI_STATE) {
-            (void)esp_wifi_scan_stop();
-            vTaskDelay(pdMS_TO_TICKS(250));
-        } else {
-            break;
+    auto run_scan = [&cfg]() -> esp_err_t {
+        esp_err_t e = ESP_FAIL;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            e = esp_wifi_scan_start(&cfg, true);
+            if (e == ESP_OK) break;
+            ESP_LOGW(kTag, "scan_wifi attempt %d failed: %s", attempt + 1, esp_err_to_name(e));
+            if (e == ESP_ERR_WIFI_STATE) {
+                (void)esp_wifi_scan_stop();
+                vTaskDelay(pdMS_TO_TICKS(250));
+            } else {
+                break;
+            }
         }
-    }
+        return e;
+    };
+
+    esp_err_t err = run_scan();
     if (err != ESP_OK) return out;
 
     uint16_t count = 0;
     if (esp_wifi_scan_get_ap_num(&count) != ESP_OK || count == 0) {
-        ESP_LOGW(kTag, "scan_wifi completed with 0 APs");
-        return out;
+        cfg.scan_time.active.min = 120;
+        cfg.scan_time.active.max = 300;
+        err = run_scan();
+        if (err != ESP_OK) return out;
+        if (esp_wifi_scan_get_ap_num(&count) != ESP_OK || count == 0) {
+            ESP_LOGW(kTag, "scan_wifi completed with 0 APs");
+            return out;
+        }
     }
     count = std::min<uint16_t>(count, 64);
     std::vector<wifi_ap_record_t> recs(count);
@@ -580,6 +591,7 @@ bool EspHal::recover_bt_chip_once() {
 }
 
 void EspHal::set_bt_audio_mode(BtAudioMode mode) {
+    std::lock_guard<std::recursive_mutex> bmlk(bt_mode_mu_);
     const BtAudioMode prev = bt_mode_.load(std::memory_order_acquire);
     if (prev == mode && (mode != BtAudioMode::HeadphonesTx || bt_tx_mode_ready_.load(std::memory_order_acquire))) {
         return;
@@ -603,7 +615,7 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
         epd_board_adapter_pa_set_suppressed(false);
         if (bt_audio_inited_) {
             BluetoothAudio_SetPa(false);
-            if (!rec_active_) {
+            if (!rec_active_.load(std::memory_order_acquire)) {
                 stop_audio_task_only();
                 release_codec_if_idle();
             }
@@ -663,10 +675,15 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
             bt_mode_err_.store(false, std::memory_order_release);
             auto& uart = SimpleUart::getInstance();
             if (uart.isInitialized()) {
-                std::lock_guard<std::recursive_timed_mutex> tx_lock(uart.commandMutex());
-                uart.sendString("AT+TX=1\r\n");
+                {
+                    std::lock_guard<std::recursive_timed_mutex> tx_lock(uart.commandMutex());
+                    uart.sendString("AT+TX=1\r\n");
+                }
                 vTaskDelay(pdMS_TO_TICKS(700));
-                uart.sendString("AT+MODE=2\r\n");
+                {
+                    std::lock_guard<std::recursive_timed_mutex> tx_lock(uart.commandMutex());
+                    uart.sendString("AT+MODE=2\r\n");
+                }
             } else {
                 send_bt_uart_at("AT+TX=1\r\n");
                 vTaskDelay(pdMS_TO_TICKS(700));

@@ -159,7 +159,6 @@ void EspHal::set_ntp_auto_sync(bool on) {
 }
 
 void EspHal::set_rtc_sync_alarm(bool enabled, uint8_t hour, uint8_t minute) {
-    rtc_alarm_armed_.store(enabled, std::memory_order_release);
     s_rtc_alarm_armed_flag.store(enabled, std::memory_order_release);
     auto& rtc = Pcf8563::GetInstance();
     if (!rtc.IsReady()) return;
@@ -240,7 +239,8 @@ BatteryState EspHal::get_battery() const {
     const bool cache_fresh = (last_bat_poll_us_ != 0 && (now_us - last_bat_poll_us_) < 30000000LL);
     const bool fail_backoff = (last_bat_fail_us_ != 0 && (now_us - last_bat_fail_us_) < 5000000LL);
     if (!cache_fresh && !fail_backoff) {
-        BatteryState b = cached_bat_;
+        BatteryState b{};
+    b.gauge_model = cached_bat_.gauge_model;
         int lvl = b.percent;
         bool chg = false, dis = false;
         BatteryGauge::Sample sample{};
@@ -273,15 +273,17 @@ BatteryState EspHal::get_battery() const {
             }
         }
         if (cx25601n_is_ready()) {
-            uint8_t chg_stat = 0, vbus_stat = 0;
-            bool ok_chg = (cx25601n_get_chrg_stat(&chg_stat) == ESP_OK);
-            bool ok_vbus = (cx25601n_get_vbus_stat(&vbus_stat) == ESP_OK);
-            if (ok_chg && (chg_stat == CX25601N_CHG_STAT_CC ||
-                           chg_stat == CX25601N_CHG_STAT_CV ||
-                           chg_stat == CX25601N_CHG_STAT_TOPOFF)) {
-                chg = true;
-            } else if (ok_vbus && vbus_stat > 0 && vbus_stat != 7 && b.percent < 100) {
-                chg = true;
+            uint8_t st1 = 0;
+            if (cx25601n_read_reg(0x1E, &st1) == ESP_OK) {
+                const uint8_t chg_stat = static_cast<uint8_t>((st1 >> 3) & 0x03);
+                const uint8_t vbus_stat = static_cast<uint8_t>(st1 & 0x07);
+                if (chg_stat == CX25601N_CHG_STAT_CC ||
+                    chg_stat == CX25601N_CHG_STAT_CV ||
+                    chg_stat == CX25601N_CHG_STAT_TOPOFF) {
+                    chg = true;
+                } else if (vbus_stat > 0 && vbus_stat != 7 && b.percent < 100) {
+                    chg = true;
+                }
             }
         }
         b.charging = chg;

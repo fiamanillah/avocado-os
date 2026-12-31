@@ -91,6 +91,14 @@ bool decode_image_to_gray(const std::vector<uint8_t>& bytes, DecodedGrayImage& o
                           int max_w = 684, int max_h = 1216);
 
 }  // namespace pr_internal
+struct AsciiMetricsSlot {
+    int px_size = 0;
+    FT_Int32 load_flags = 0;
+    FT_UInt ascii_gid[128] = {};
+    int32_t ascii_adv_26_6[128] = {};
+    std::vector<int16_t> ascii_kern_26_6;
+};
+
 struct FontSlot {
     FT_Face ft = nullptr;
     hb_font_t* hb = nullptr;
@@ -103,12 +111,11 @@ struct FontSlot {
     bool has_preshaped = false;
     bool has_kerning = false;
     FT_Int32 load_flags = FT_LOAD_DEFAULT;
-    // Fast ASCII Latin metrics table (refreshed on size/flag change)
-    int ascii_cache_px = 0;
-    FT_Int32 ascii_cache_flags = 0;
-    FT_UInt ascii_gid[128] = {};
-    int32_t ascii_adv_26_6[128] = {};
-    std::vector<int16_t> ascii_kern_26_6;
+    // Two warm size-indexed ASCII metrics slots (body + heading) so heading transitions never thrash.
+    AsciiMetricsSlot ascii_slots[2];
+    uint8_t ascii_active = 0;
+    const AsciiMetricsSlot& active_ascii() const { return ascii_slots[ascii_active]; }
+    AsciiMetricsSlot& active_ascii() { return ascii_slots[ascii_active]; }
 };
 
 using namespace pr_internal;
@@ -142,11 +149,22 @@ struct PageRenderer::Impl {
     bool lut_aa = true;
     uint8_t alpha_lut[256]{};
 
-    // Bounded shaped-glyph-run cache keyed by (word, px_size, lsp): eliminates double HarfBuzz shaping!
-    int word_cache_px = 0;
-    int word_cache_lsp = 0;
-    std::unordered_map<std::string, CachedShapedWord> shaped_word_cache;
-    std::list<std::string> shaped_word_order;
+    // Bounded shaped-glyph-run cache split across 2 size banks (body + heading) to prevent thrashing.
+    struct WordCacheBank {
+        int px = 0;
+        int lsp = 0;
+        size_t cap = 1024;
+        std::unordered_map<std::string, CachedShapedWord> map;
+        std::list<std::string> order;
+        void clear() {
+            map.clear();
+            order.clear();
+            px = 0;
+            lsp = 0;
+        }
+    };
+    WordCacheBank word_banks[2] = {{0, 0, 1536, {}, {}}, {0, 0, 512, {}, {}}};
+    uint8_t word_bank_mru = 0;
 
     // Incremental pagination state
     struct PaginateState {
@@ -179,8 +197,7 @@ struct PageRenderer::Impl {
     void clear_fonts() {
         glyph_cache.clear();
         glyph_order.clear();
-        shaped_word_cache.clear();
-        shaped_word_order.clear();
+        for (auto& wb : word_banks) wb.clear();
         ot_bn_slot = -1;
         dedicated_bn_slot = -1;
         any_bn_slot = -1;
@@ -205,8 +222,7 @@ struct PageRenderer::Impl {
     void clear_glyphs() {
         glyph_cache.clear();
         glyph_order.clear();
-        shaped_word_cache.clear();
-        shaped_word_order.clear();
+        for (auto& wb : word_banks) wb.clear();
     }
 
     uint8_t slot_index(const FontSlot* slot) const {
@@ -218,45 +234,54 @@ struct PageRenderer::Impl {
     void ensure_ascii_metrics(FontSlot& s, int px_size) {
         // Never mutate s.load_flags here — flipping flags destroys HarfBuzz's cache on unified fonts!
         const FT_Int32 want_flags = s.load_flags;
+        for (uint8_t i = 0; i < 2; ++i) {
+            if (s.ascii_slots[i].px_size == px_size && s.ascii_slots[i].load_flags == want_flags) {
+                s.ascii_active = i;
+                return;
+            }
+        }
         if (s.px_size != px_size) {
             FT_Set_Pixel_Sizes(s.ft, 0, static_cast<FT_UInt>(px_size));
             s.px_size = px_size;
             hb_ft_font_changed(s.hb);
         }
-        if (s.ascii_cache_px == px_size && s.ascii_cache_flags == want_flags) return;
+        const uint8_t target = (s.ascii_slots[0].px_size == 0) ? 0u : static_cast<uint8_t>(1u - s.ascii_active);
+        AsciiMetricsSlot& slot_m = s.ascii_slots[target];
+        s.ascii_active = target;
         for (int c = 0; c < 128; ++c) {
-            s.ascii_gid[c] = 0;
-            s.ascii_adv_26_6[c] = 0;
+            slot_m.ascii_gid[c] = 0;
+            slot_m.ascii_adv_26_6[c] = 0;
         }
         for (int c = 0x20; c <= 0x7E; ++c) {
             FT_UInt gid = FT_Get_Char_Index(s.ft, static_cast<FT_ULong>(c));
-            s.ascii_gid[c] = gid;
+            slot_m.ascii_gid[c] = gid;
             if (gid != 0 && FT_Load_Glyph(s.ft, gid, want_flags) == 0) {
-                s.ascii_adv_26_6[c] = static_cast<int32_t>(s.ft->glyph->advance.x);
+                slot_m.ascii_adv_26_6[c] = static_cast<int32_t>(s.ft->glyph->advance.x);
             }
         }
-        s.ascii_cache_px = px_size;
-        s.ascii_cache_flags = want_flags;
+        slot_m.px_size = px_size;
+        slot_m.load_flags = want_flags;
         if (s.has_kerning) {
-            s.ascii_kern_26_6.assign(96u * 96u, INT16_MIN);
+            slot_m.ascii_kern_26_6.assign(96u * 96u, INT16_MIN);
         } else {
-            s.ascii_kern_26_6.clear();
+            slot_m.ascii_kern_26_6.clear();
         }
     }
 
     int32_t get_ascii_kern_26_6(FontSlot& s, unsigned char prev_c, unsigned char cur_c,
                                 FT_UInt prev_gid, FT_UInt gid) {
         if (!s.has_kerning || prev_gid == 0) return 0;
+        AsciiMetricsSlot& slot_m = s.active_ascii();
         if (prev_c >= 0x20 && prev_c < 0x80 && cur_c >= 0x20 && cur_c < 0x80 &&
-            s.ascii_kern_26_6.size() == 96u * 96u) {
+            slot_m.ascii_kern_26_6.size() == 96u * 96u) {
             const size_t idx = static_cast<size_t>(prev_c - 0x20) * 96u + static_cast<size_t>(cur_c - 0x20);
-            int16_t cached = s.ascii_kern_26_6[idx];
+            int16_t cached = slot_m.ascii_kern_26_6[idx];
             if (cached != INT16_MIN) return static_cast<int32_t>(cached);
             FT_Vector kv{};
             int32_t kx = (FT_Get_Kerning(s.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0)
                              ? static_cast<int32_t>(kv.x)
                              : 0;
-            s.ascii_kern_26_6[idx] = static_cast<int16_t>(
+            slot_m.ascii_kern_26_6[idx] = static_cast<int16_t>(
                 std::clamp<int32_t>(kx, INT16_MIN + 1, INT16_MAX));
             return kx;
         }
@@ -572,15 +597,24 @@ struct PageRenderer::Impl {
     }
 
     const CachedShapedWord& get_shaped_word(const std::string& word, int px_size, int letter_spacing_px) {
-        if (word_cache_px != px_size || word_cache_lsp != letter_spacing_px) {
-            shaped_word_cache.clear();
-            shaped_word_order.clear();
-            word_cache_px = px_size;
-            word_cache_lsp = letter_spacing_px;
+        uint8_t idx = 255;
+        for (uint8_t i = 0; i < 2; ++i) {
+            if (word_banks[i].px == px_size && word_banks[i].lsp == letter_spacing_px) {
+                idx = i;
+                break;
+            }
         }
-        auto wit = shaped_word_cache.find(word);
-        if (wit != shaped_word_cache.end()) {
-            shaped_word_order.splice(shaped_word_order.begin(), shaped_word_order, wit->second.lru_it);
+        if (idx == 255) {
+            idx = (word_banks[0].px == 0) ? 0u : static_cast<uint8_t>(1u - word_bank_mru);
+            word_banks[idx].clear();
+            word_banks[idx].px = px_size;
+            word_banks[idx].lsp = letter_spacing_px;
+        }
+        word_bank_mru = idx;
+        WordCacheBank& bank = word_banks[idx];
+        auto wit = bank.map.find(word);
+        if (wit != bank.map.end()) {
+            bank.order.splice(bank.order.begin(), bank.order, wit->second.lru_it);
             return wit->second;
         }
 
@@ -608,13 +642,13 @@ struct PageRenderer::Impl {
         }
         entry.advance_px = total_w;
 
-        while (shaped_word_cache.size() >= kMaxCachedWords && !shaped_word_order.empty()) {
-            shaped_word_cache.erase(shaped_word_order.back());
-            shaped_word_order.pop_back();
+        while (bank.map.size() >= bank.cap && !bank.order.empty()) {
+            bank.map.erase(bank.order.back());
+            bank.order.pop_back();
         }
-        shaped_word_order.push_front(word);
-        entry.lru_it = shaped_word_order.begin();
-        auto res = shaped_word_cache.emplace(word, std::move(entry));
+        bank.order.push_front(word);
+        entry.lru_it = bank.order.begin();
+        auto res = bank.map.emplace(word, std::move(entry));
         return res.first->second;
     }
 
@@ -624,12 +658,13 @@ struct PageRenderer::Impl {
         if (slots[0].has_latin && is_pure_ascii_word(word)) {
             FontSlot& s0 = slots[0];
             ensure_ascii_metrics(s0, px_size);
+            const AsciiMetricsSlot& am = s0.active_ascii();
             int32_t adv_26_6 = 0;
             FT_UInt prev_gid = 0;
             unsigned char prev_c = 0;
             bool ok = true;
             for (unsigned char c : word) {
-                FT_UInt gid = s0.ascii_gid[c];
+                FT_UInt gid = am.ascii_gid[c];
                 if (gid == 0) {
                     ok = false;
                     break;
@@ -637,7 +672,7 @@ struct PageRenderer::Impl {
                 if (prev_gid && s0.has_kerning) {
                     adv_26_6 += get_ascii_kern_26_6(s0, prev_c, c, prev_gid, gid);
                 }
-                adv_26_6 += s0.ascii_adv_26_6[c];
+                adv_26_6 += am.ascii_adv_26_6[c];
                 prev_gid = gid;
                 prev_c = c;
             }

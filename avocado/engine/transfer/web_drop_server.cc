@@ -362,8 +362,11 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
 void WebDropServer::request_stop() {
     stop_requested_.store(true, std::memory_order_release);
     running_.store(false, std::memory_order_release);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> llk(listen_fd_mu_);
+        if (listen_fd_ >= 0) {
+            ::shutdown(listen_fd_, SHUT_RDWR);
+        }
     }
     std::lock_guard<std::mutex> clk(client_fd_mu_);
     const int cfd = active_client_fd_.load(std::memory_order_acquire);
@@ -376,7 +379,12 @@ void WebDropServer::stop() {
     std::lock_guard<std::mutex> slk(stop_mu_);
     stop_requested_.store(true, std::memory_order_release);
     const bool was_running = running_.exchange(false);
-    if (!was_running && listen_fd_ < 0
+    int cur_lfd = -1;
+    {
+        std::lock_guard<std::mutex> llk(listen_fd_mu_);
+        cur_lfd = listen_fd_;
+    }
+    if (!was_running && cur_lfd < 0
 #ifdef AVOCADO_TARGET_ESP32S31
         && esp_done_.load(std::memory_order_acquire) == nullptr
 #else
@@ -385,8 +393,11 @@ void WebDropServer::stop() {
     ) {
         return;
     }
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> llk(listen_fd_mu_);
+        if (listen_fd_ >= 0) {
+            ::shutdown(listen_fd_, SHUT_RDWR);
+        }
     }
     {
         std::lock_guard<std::mutex> clk(client_fd_mu_);
@@ -407,9 +418,12 @@ void WebDropServer::stop() {
 #else
     if (thread_.joinable()) thread_.join();
 #endif
-    if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    {
+        std::lock_guard<std::mutex> llk(listen_fd_mu_);
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
     }
 }
 
@@ -427,7 +441,11 @@ void WebDropServer::serve_task_entry(void* arg) {
 #endif
 
 void WebDropServer::serve_loop() {
-    const int lfd = listen_fd_;
+    int lfd = -1;
+    {
+        std::lock_guard<std::mutex> llk(listen_fd_mu_);
+        lfd = listen_fd_;
+    }
     // Pooled I/O buffer reused across all HTTP requests to eliminate per-connection heap churn.
     std::string io_buf(16384, '\0');
     while (running_.load() && lfd >= 0) {
@@ -1084,8 +1102,8 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             std::string expect_sha = lower_ascii(header_value(headers, "x-avocado-sha256"));
             if (expect_sha.empty()) expect_sha = lower_ascii(query_param(target, "sha256"));
             if (!expect_sha.empty()) {
-                const std::string got_sha = sha256_file(part_path);
-                if (!ct_equal(got_sha, expect_sha)) {
+                const std::string got_sha = is_valid_sha256_hex(expect_sha) ? sha256_file(part_path) : std::string();
+                if (got_sha.empty() || !ct_equal_hex(got_sha, expect_sha)) {
                     fs::remove(part_path, ec);
                     send_response(fd, 422, "Unprocessable Entity", "text/plain",
                                   "Firmware SHA-256 verification failed");

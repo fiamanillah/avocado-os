@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -43,6 +44,37 @@ bool make_test_png_wh(const std::string& path, int w, int h, uint8_t shade) {
 
 bool make_test_png(const std::string& path, uint8_t shade) {
     return make_test_png_wh(path, 64, 64, shade);
+}
+
+bool make_test_png_trns_palette(const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png_create_info_struct(png);
+    if (!png || !info || setjmp(png_jmpbuf(png))) {
+        if (png) png_destroy_write_struct(&png, &info);
+        std::fclose(fp);
+        return false;
+    }
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, 16, 16, 4, PNG_COLOR_TYPE_PALETTE, PNG_INTERLACE_ADAM7,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_color pal[4] = {{0, 0, 0}, {80, 80, 80}, {160, 160, 160}, {240, 240, 240}};
+    png_set_PLTE(png, info, pal, 4);
+    png_byte trans[2] = {0, 128};
+    png_set_tRNS(png, info, trans, 2, nullptr);
+    png_write_info(png, info);
+    std::vector<uint8_t> rows(16 * 8, 0x01);  // 2 pixels per byte at 4-bit palette
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 8; ++x) rows[static_cast<size_t>(y) * 8 + x] = static_cast<uint8_t>(((x + y) & 1) ? 0x01 : 0x23);
+    }
+    std::vector<png_bytep> row_ptrs(16);
+    for (int y = 0; y < 16; ++y) row_ptrs[static_cast<size_t>(y)] = rows.data() + static_cast<size_t>(y) * 8;
+    png_write_image(png, row_ptrs.data());
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    std::fclose(fp);
+    return true;
 }
 }  // namespace
 
@@ -345,10 +377,34 @@ void test_cover_nocov_orphans_extract_and_slice() {
                next_covers[0] == (tmp.path() / "books" / "SubB" / "Orphan.txt").string());
 }
 
+static void test_cover_trns_png_and_concurrent_contrast() {
+    avocado::test::TempDir tmp("avocado_test_trns");
+    const std::string trns_png = (tmp.path() / "trns_pal.png").string();
+    TEST_CHECK(make_test_png_trns_palette(trns_png));
+
+    avocado::CoverCache cc((tmp.path() / "cache").string(), 4);
+    cc.set_contrast_level(7);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&]() {
+            const lv_image_dsc_t* img = cc.get_cover(trns_png, 48, 48, true);
+            TEST_CHECK(img != nullptr);
+            TEST_CHECK(img->header.w > 0 && img->header.h > 0);
+        });
+    }
+    for (auto& th : workers) th.join();
+
+    // Index-0 transparent pixels composite onto white background instead of reading OOB/garbage
+    const lv_image_dsc_t* out = cc.get_cached_only(trns_png, 48, 48, true);
+    TEST_CHECK(out != nullptr && out->header.w > 0);
+    TEST_CHECK(cc.warm_cover(trns_png, 48, 48, true));
+}
+
 int main() {
     TEST_CASE("cover_cache_lru_pins_corrupt_and_large_cap", test_cover_cache_lru_pins_corrupt_and_large_cap);
     TEST_CASE("cover_preserve_aspect_fit", test_cover_preserve_aspect_fit);
     TEST_CASE("library_model_index_filters_sorts_and_folders", test_library_model_index_filters_sorts_and_folders);
     TEST_CASE("cover_nocov_orphans_extract_and_slice", test_cover_nocov_orphans_extract_and_slice);
+    TEST_CASE("cover_trns_png_and_concurrent_contrast", test_cover_trns_png_and_concurrent_contrast);
     return avocado::test::finish("test_library_covers");
 }

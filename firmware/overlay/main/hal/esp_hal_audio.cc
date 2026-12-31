@@ -163,26 +163,32 @@ void EspHal::audio_tx_loop() {
             }
             // Wait up to 10 ms for next chunk before treating it as an underrun
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
-            std::lock_guard<std::mutex> lk(audio_mu_);
-            if (pcm_count_ == 0) {
-                primed = false;
-                prime_waits = 0;
-                audio_fade_in_rem_.store(kFadeSamples, std::memory_order_relaxed);
-                flush_fade_zero(BluetoothAudio_GetCodec());
-            } else if (pcm_count_ > 0 && pcm_count_ < kDmaFrame) {
-                // Drain final sub-block tail cleanly and pad to full DMA descriptor
-                const size_t n = pcm_count_;
-                const size_t cap = pcm_ring_.size();
-                const size_t first = std::min(n, cap - pcm_head_);
-                chunk.insert(chunk.end(), pcm_ring_.begin() + static_cast<std::ptrdiff_t>(pcm_head_),
-                             pcm_ring_.begin() + static_cast<std::ptrdiff_t>(pcm_head_ + first));
-                if (n > first) {
-                    chunk.insert(chunk.end(), pcm_ring_.begin(),
-                                 pcm_ring_.begin() + static_cast<std::ptrdiff_t>(n - first));
+            bool call_fade = false;
+            {
+                std::lock_guard<std::mutex> lk(audio_mu_);
+                if (pcm_count_ == 0) {
+                    primed = false;
+                    prime_waits = 0;
+                    audio_fade_in_rem_.store(kFadeSamples, std::memory_order_relaxed);
+                    call_fade = true;
+                } else if (pcm_count_ > 0 && pcm_count_ < kDmaFrame) {
+                    // Drain final sub-block tail cleanly and pad to full DMA descriptor
+                    const size_t n = pcm_count_;
+                    const size_t cap = pcm_ring_.size();
+                    const size_t first = std::min(n, cap - pcm_head_);
+                    chunk.insert(chunk.end(), pcm_ring_.begin() + static_cast<std::ptrdiff_t>(pcm_head_),
+                                 pcm_ring_.begin() + static_cast<std::ptrdiff_t>(pcm_head_ + first));
+                    if (n > first) {
+                        chunk.insert(chunk.end(), pcm_ring_.begin(),
+                                     pcm_ring_.begin() + static_cast<std::ptrdiff_t>(n - first));
+                    }
+                    pcm_head_ = (pcm_head_ + n) % cap;
+                    pcm_count_ -= n;
+                    chunk.resize(kDmaFrame, 0);
                 }
-                pcm_head_ = (pcm_head_ + n) % cap;
-                pcm_count_ -= n;
-                chunk.resize(kDmaFrame, 0);
+            }
+            if (call_fade) {
+                flush_fade_zero(BluetoothAudio_GetCodec());
             }
             if (chunk.empty()) continue;
         }
@@ -469,7 +475,7 @@ void EspHal::audio_pause(bool paused) {
 
 void EspHal::release_codec_if_idle() {
     std::lock_guard<std::mutex> clk(codec_hw_mu_);
-    if (rec_active_ || audio_task_.load(std::memory_order_acquire) != nullptr ||
+    if (rec_active_.load(std::memory_order_acquire) || audio_task_.load(std::memory_order_acquire) != nullptr ||
         rec_task_.load(std::memory_order_acquire) != nullptr) {
         return;
     }
@@ -639,14 +645,14 @@ bool EspHal::audio_rec_start(int sample_rate) {
             return abort_rec_start(codec);
         }
         rec_task_.store(rhandle, std::memory_order_release);
-        rec_active_ = true;
+        rec_active_.store(true, std::memory_order_release);
     }
     ESP_LOGI(kTag, "Voice recorder mic capture started (16 kHz mono deinterleaved, PA suppressed)");
     return true;
 }
 
 size_t EspHal::audio_rec_read_pcm(int16_t* dst, size_t max_samples) {
-    if (!rec_active_ || !dst || max_samples == 0) return 0;
+    if (!rec_active_.load(std::memory_order_acquire) || !dst || max_samples == 0) return 0;
     std::lock_guard<std::mutex> lk(rec_mu_);
     const size_t n = std::min(rec_count_, max_samples);
     const size_t cap = rec_ring_.size();
@@ -659,11 +665,11 @@ size_t EspHal::audio_rec_read_pcm(int16_t* dst, size_t max_samples) {
 }
 
 void EspHal::audio_rec_stop() {
-    if (!rec_active_ && !rec_running_.load(std::memory_order_relaxed) && !rec_local_mic_held_ &&
+    if (!rec_active_.load(std::memory_order_acquire) && !rec_running_.load(std::memory_order_relaxed) && !rec_local_mic_held_ &&
         rec_task_.load(std::memory_order_acquire) == nullptr) {
         return;
     }
-    rec_active_ = false;
+    rec_active_.store(false, std::memory_order_release);
     rec_running_.store(false, std::memory_order_release);
     if (rec_task_.load(std::memory_order_acquire) != nullptr) {
         if (rec_done_sem_) {

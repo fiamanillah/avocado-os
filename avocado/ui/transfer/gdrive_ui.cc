@@ -34,11 +34,13 @@ void AvocadoApp::gdrive_refresh_current() {
         if (gdrive_list_job_.active.load(std::memory_order_acquire) &&
             !gdrive_list_job_.done.load(std::memory_order_acquire)) {
             gdrive_list_job_.cancel.store(true, std::memory_order_relaxed);
+            gdrive_refresh_pending_ = true;
             transfer_status_ = "Refreshing Google Drive folder...";
             return;
         }
         gdrive_list_job_.worker.join();
     }
+    gdrive_refresh_pending_ = false;
     const std::string folder_id = gdrive_stack_.back().id;
     const std::string api_key = cfg_.gdrive_api_key;
     const std::string token = cfg_.gdrive_refresh_token;
@@ -100,7 +102,13 @@ void AvocadoApp::process_gdrive_list_tick() {
         files = std::move(gdrive_list_job_.files);
         err = std::move(gdrive_list_job_.error);
     }
-    if (cancelled) return;
+    if (cancelled) {
+        if (gdrive_refresh_pending_) {
+            gdrive_refresh_pending_ = false;
+            gdrive_refresh_current();
+        }
+        return;
+    }
     if (ok) {
         gdrive_files_ = std::move(files);
         transfer_status_.clear();

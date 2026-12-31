@@ -404,8 +404,8 @@ void AvocadoApp::apply_incoming_cfg_batch(const std::vector<std::pair<std::strin
                 {
                     std::lock_guard<std::mutex> slk(cfg_snap_mu_);
                     companion_forget_pending_ = false;
+                    web_drop_.set_trusted_tokens(cfg_.paired_tokens());
                 }
-                web_drop_.set_trusted_tokens(cfg_.paired_tokens());
                 save_config_now();
             }
         } else if (k == "__forget_paired__") {
@@ -1508,6 +1508,8 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
     if (method == "POST" && target.rfind("/api/settings", 0) == 0) {
         std::lock_guard<std::mutex> lk(incoming_mu_);
         each_kv_line(body, [&](const std::string& k, const std::string& v) {
+            // Never allow HTTP /api/settings clients to inject internal __* sentinel commands.
+            if (k.rfind("__", 0) == 0) return;
             incoming_cfg_.emplace_back(k, v);
         });
         out_body = "{\"ok\":true}";
@@ -1566,12 +1568,12 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             std::lock_guard<std::mutex> lk(cfg_snap_mu_);
             companion_cfg_snapshot_.paired_devices.clear();
             companion_forget_pending_ = true;
+            web_drop_.set_trusted_tokens({});
         }
         {
             std::lock_guard<std::mutex> ilk(incoming_mu_);
             incoming_cfg_.emplace_back("__forget_paired__", "1");
         }
-        web_drop_.set_trusted_tokens({});
         out_body = "{\"ok\":true}";
         return true;
     }
@@ -1615,13 +1617,21 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
 bool AvocadoApp::start_web_drop_server() {
     sync_companion_cfg_snapshot();
     const BatteryState bat = hal_.get_battery();
+    uint16_t daily_goal = 30;
+    std::vector<std::string> trusted;
+    {
+        std::lock_guard<std::mutex> slk(cfg_snap_mu_);
+        daily_goal = companion_cfg_snapshot_.daily_goal_min;
+        trusted = companion_cfg_snapshot_.paired_tokens();
+        if (daily_goal == 0) daily_goal = cfg_.daily_goal_min;
+    }
     {
         std::lock_guard<std::mutex> lk(companion_mu_);
         if (!library_cache_valid_) refresh_library_cache_unlocked(false);
         if (!progress_store_.dir_preloaded()) progress_store_.preload_dir();
         category_store_.load();
         refresh_sync_digests_locked();
-        const auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
+        const auto st = stats_store_.summarize(hal_.get_time(), daily_goal);
         const size_t books_cnt = !library_index_.entries().empty() ? library_index_.entries().size()
                                                                    : cached_library_books_.size();
         const std::string js = build_companion_status_prefix(
@@ -1687,7 +1697,7 @@ bool AvocadoApp::start_web_drop_server() {
                          std::string& out_ctype, std::string& out_body) -> bool {
         return handle_companion_api(method, target, body, out_code, out_ctype, out_body);
     };
-    web_drop_.set_trusted_tokens(cfg_.paired_tokens());
+    web_drop_.set_trusted_tokens(trusted);
     if (web_drop_.start(hal_.sd_root(), 8080, on_cfg, on_upload, on_status, on_precache, on_ota, on_fs_changed, on_api)) {
         hal_.log("transfer", "Avocado Web Manager live at " + web_drop_.base_url());
         return true;

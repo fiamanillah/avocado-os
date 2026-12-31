@@ -119,8 +119,6 @@ void EspHal::set_frontlight(const FrontlightState& fl) {
         return;
     }
     drv.SetWarmth(fl_.warmth);
-    drv.SetCct(fl_.warmth >= 95 ? FrontlightCct::kWarm
-                                : (fl_.warmth <= 5 ? FrontlightCct::kCool : FrontlightCct::kBoth));
     drv.SetEnabled(true);
     drv.SetBrightness(fl_.brightness, false);
 }
@@ -157,7 +155,6 @@ void EspHal::request_clean_full_refresh() {
 }
 
 void EspHal::set_refresh_mode(RefreshMode mode) {
-    refresh_mode_ = mode;
     EpdRefreshProfile prof = EpdRefreshProfile::Balanced;
     if (mode == RefreshMode::Clear) prof = EpdRefreshProfile::Clear;
     else if (mode == RefreshMode::Fast) prof = EpdRefreshProfile::Fast;
@@ -198,7 +195,6 @@ void EspHal::set_vcom_auto_mode(bool auto_mode) {
 
 void EspHal::set_epd_rail_autocut(bool on) {
     // Hardware rail shutoff is enforced unconditionally by epd_refresh.cc (epd_poweroff() after every waveform).
-    epd_rail_autocut_ = on;
     ESP_LOGI(kTag, "TPS65185 rail auto-cut is always ON in hardware (requested=%s)", on ? "ON" : "OFF");
 }
 
@@ -256,7 +252,6 @@ void EspHal::set_display_orient(int orient) {
     orient = (orient == 1 || orient == 2 || orient == 3) ? orient : 0;
     if (display_orient_ == orient) return;
     display_orient_ = orient;
-    display_inverted_ = (orient == 3);
     int ui_orient = kDisplayUiPortrait;
     if (orient == 1) ui_orient = kDisplayUiLandLeft;
     else if (orient == 2) ui_orient = kDisplayUiLandRight;

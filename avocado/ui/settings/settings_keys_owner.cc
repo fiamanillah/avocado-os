@@ -159,40 +159,6 @@ void AvocadoApp::render_keys_haptics_settings() {
     lv_obj_set_flex_flow(hcard, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(hcard, 8, 0);
 
-    auto apply_pill_style = [](AvocadoApp* a, lv_obj_t* pill, bool on, bool enabled = true,
-                               const char* text = nullptr) {
-        if (!pill) return;
-        lv_obj_remove_style(pill, &a->st_btn_solid_, 0);
-        lv_obj_remove_style(pill, &a->st_row_, 0);
-        lv_obj_add_style(pill, (on && enabled) ? &a->st_btn_solid_ : &a->st_row_, 0);
-        lv_obj_set_style_border_color(pill, enabled ? sc_ink() : sc_rule(), 0);
-        lv_color_t fg = (on && enabled) ? sc_paper() : (enabled ? sc_ink() : sc_muted());
-        const uint32_t cnt = lv_obj_get_child_count(pill);
-        for (uint32_t ci = 0; ci < cnt; ++ci) {
-            lv_obj_set_style_text_color(lv_obj_get_child(pill, ci), fg, 0);
-        }
-        if (text && cnt > 0) {
-            lv_label_set_text(lv_obj_get_child(pill, cnt - 1), text);
-        }
-    };
-    auto sync_hcard_ui = [apply_pill_style](AvocadoApp* a, lv_obj_t* card) {
-        if (!card) return;
-        const bool any_on = (a->cfg_.button_haptics_enabled || a->cfg_.touch_haptics_enabled);
-        a->cfg_.haptics_enabled = any_on;
-        for (int ri = 0; ri < 2; ++ri) {
-            lv_obj_t* r = lv_obj_get_child(card, static_cast<uint32_t>(ri));
-            if (!r || lv_obj_get_child_count(r) == 0) continue;
-            const bool en = (ri == 0) ? a->cfg_.button_haptics_enabled : a->cfg_.touch_haptics_enabled;
-            apply_pill_style(a, lv_obj_get_child(r, lv_obj_get_child_count(r) - 1), en, true, en ? "ON" : "OFF");
-        }
-        if (lv_obj_t* sr = lv_obj_get_child(card, 2)) {
-            for (int lv = 1; lv <= 3; ++lv) {
-                apply_pill_style(a, lv_obj_get_child(sr, static_cast<uint32_t>(lv - 1)),
-                                 a->cfg_.haptic_strength == lv, any_on);
-            }
-        }
-    };
-
     auto add_haptic_toggle_row = [&](const char* label_txt, bool on, bool is_button) {
         lv_obj_t* hrow = lv_obj_create(hcard);
         lv_obj_set_size(hrow, kContentW - 36, 40);
@@ -250,7 +216,6 @@ void AvocadoApp::render_keys_haptics_settings() {
 
     add_haptic_toggle_row("Button Haptics", cfg_.button_haptics_enabled, true);
     add_haptic_toggle_row("Screen Click Haptics", cfg_.touch_haptics_enabled, false);
-    (void)sync_hcard_ui;
 
     // Strength Pills: Soft | Medium | Strong | Test Buzz
     lv_obj_t* srow = lv_obj_create(hcard);

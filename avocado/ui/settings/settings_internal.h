@@ -18,7 +18,6 @@ inline constexpr int kBodyTop = ui::kBodyTop;
 inline constexpr int kContentW = ui::kContentW;
 
 inline lv_color_t sc_paper() { return ui::paper(); }
-inline lv_color_t sc_card() { return ui::card(); }
 inline lv_color_t sc_rule() { return ui::rule(); }
 inline lv_color_t sc_muted() { return ui::muted(); }
 inline lv_color_t sc_ink() { return ui::ink(); }

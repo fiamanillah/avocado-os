@@ -96,8 +96,7 @@ public:
 private:
     bool open_epub(const std::string& path, const std::string& cache_dir);
     bool open_txt(const std::string& path);
-    void parse_toc(const std::string& opf_dir, const std::string& ncx_href,
-                   const std::string& nav_href);
+    void parse_toc(const std::string& ncx_href, const std::string& nav_href);
 
     bool open_ = false;
     bool suspended_for_sleep_ = false;

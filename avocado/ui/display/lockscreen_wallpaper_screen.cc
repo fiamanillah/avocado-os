@@ -158,7 +158,6 @@ void AvocadoApp::render_lockscreen_settings() {
             }
         }
     };
-    lv_obj_set_user_data(all_btn, nullptr);
     lv_obj_t* ogrid = lv_obj_create(body);
     lv_obj_set_size(ogrid, kContentW, 146);
     lv_obj_add_style(ogrid, &st_flat_, 0);

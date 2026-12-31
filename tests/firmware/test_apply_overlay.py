@@ -62,6 +62,7 @@ def main() -> int:
         assert 'FirmwareCreateTask(DisplayTickTask, "lv_epdiy_tick", 32 * 1024, nullptr, 7' in lv_epd
         assert "AvocadoOnDisplayTick();" in lv_epd and "AvocadoFlushPendingHaptic();" in lv_epd and "drain_touch();" in lv_epd
         assert "s_wake_refr_timer" in lv_epd and "lv_timer_ready(rt)" in lv_epd
+        assert "s_lv_next_wait_ms" in lv_epd and "lv_timer_handler();" in lv_epd
         assert "DisplayUiCreateStartup(" not in lv_epd
         assert lv_epd.index("AvocadoShouldPreserveSleepOnPowerOff()") < lv_epd.index("DisplayUiPreparePowerOff()")
         disp_cc = (stage / "main" / "ui" / "common" / "drawing" / "display.cc").read_text(encoding="utf-8")
@@ -70,17 +71,26 @@ def main() -> int:
         inp_cc = (stage / "main" / "boards" / "common" / "input" / "input.cc").read_text(encoding="utf-8")
         assert "InputHasPendingEvents" in inp_h and "InputHasPendingEvents" in inp_cc
 
-        # 4. Verify standby touch hibernate & non-blocking BatteryGauge (Items 7 & 14)
+        # 4. Verify standby touch hibernate, power-saving polling, frontlight warmth preservation, & non-blocking BatteryGauge
         ti_c = (stage / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.c").read_text(encoding="utf-8")
         assert "s_hibernated" in ti_c and "FT_REG_PMODE" in ti_c
+        assert "const bool wake_ui = (s_event_count > 0 || overflow);" in ti_c
+        assert "need_rehib = (s_hibernated && s_hibernate_gen == gen);" in ti_c
         pwr_cc = (stage / "main" / "boards" / "common" / "power" / "topology" / "eink4_plus_power_hw.cc").read_text(encoding="utf-8")
         assert "avocado_s31_standby_sleep_once" in pwr_cc and "touch_input_set_hibernate" not in pwr_cc
         bg_cc = (stage / "main" / "boards" / "common" / "power" / "battery_gauge" / "battery_gauge.cc").read_text(encoding="utf-8")
         assert bg_cc.count("std::try_to_lock") == 2
         bt_cc = (stage / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.cc").read_text(encoding="utf-8")
-        assert "kBtDmaDescNum = 8" in bt_cc and "55100" in bt_cc
+        bt_h = (stage / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.h").read_text(encoding="utf-8")
+        assert "kBtDmaDescNum = 8" in bt_cc and "55100" in bt_cc and "read_scratch_" in bt_h and "read_scratch_.resize(" in bt_cc
         aud_cc = (stage / "main" / "boards" / "common" / "audio" / "audio_codec.cc").read_text(encoding="utf-8")
         assert "if (output_volume_.load() == volume)" in aud_cc
+        exp_cc = (stage / "main" / "boards" / "common" / "input" / "buttons" / "io_expander" / "expander_button_input.cc").read_text(encoding="utf-8")
+        assert "needs_fast ? kWaitMs : 1000u" in exp_cc
+        acc_cc = (stage / "main" / "boards" / "common" / "sensor" / "sc7a20h" / "accelerometer.cc").read_text(encoding="utf-8")
+        assert "(notif > 0 && s_subscribe_irq) && accel.ReadAndClearAoi1()" in acc_cc
+        fl_cc = (stage / "main" / "boards" / "common" / "display" / "frontlight.cc").read_text(encoding="utf-8")
+        assert "warmth_ == 0 || warmth_ == 100" in fl_cc and "500000u) / 1000000u" in fl_cc
         ws_h = (stage / "components" / "esp-wifi-connect" / "include" / "wifi_station.h").read_text(encoding="utf-8")
         ws_cc = (stage / "components" / "esp-wifi-connect" / "wifi_station.cc").read_text(encoding="utf-8")
         assert "ConnectDirect(" in ws_h and "WifiStation::ConnectDirect(" in ws_cc

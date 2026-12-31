@@ -51,8 +51,6 @@ void AvocadoApp::start_wifi_connect_async(const std::string& ssid, const std::st
     wifi_connect_job_.from_saved = from_saved;
     wifi_connect_job_.ssid = ssid;
     wifi_connect_job_.pass = pass;
-    wifi_connect_job_.did_scan_after = false;
-    wifi_connect_job_.scan_after.clear();
     wifi_connecting_ = true;
     wifi_status_ = "Connecting to " + ssid + "...";
     wifi_connect_job_.worker = std::thread([this, ssid, pass, from_saved]() {
@@ -255,6 +253,11 @@ void AvocadoApp::start_library_probe_async(bool refresh_dir_scan, bool open_libr
 }
 
 void AvocadoApp::start_plugin_catalog_fetch_async() {
+    if (is_usb_msc_active() || wifi_scan_job_.active.load(std::memory_order_relaxed) ||
+        wifi_connect_job_.active.load(std::memory_order_relaxed)) {
+        plugin_status_ = "Wait for active Wi-Fi or USB task to finish.";
+        return;
+    }
     if (plugin_job_.active.load(std::memory_order_relaxed)) return;
     if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
     if (is_power_saver()) set_power_mode(CpuPowerMode::Normal);
@@ -298,6 +301,11 @@ void AvocadoApp::start_plugin_catalog_fetch_async() {
 }
 
 void AvocadoApp::start_plugin_install_async(const RemotePluginEntry& plugin) {
+    if (is_usb_msc_active() || wifi_scan_job_.active.load(std::memory_order_relaxed) ||
+        wifi_connect_job_.active.load(std::memory_order_relaxed)) {
+        plugin_status_ = "Wait for active Wi-Fi or USB task to finish.";
+        return;
+    }
     if (plugin_job_.active.load(std::memory_order_relaxed)) return;
     if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
     if (is_power_saver()) set_power_mode(CpuPowerMode::Normal);
@@ -336,6 +344,12 @@ void AvocadoApp::start_plugin_install_async(const RemotePluginEntry& plugin) {
         mj += ",\"entry\":\"app.elf\",\"sha256\":\"" + json_escape(plugin.sha256) + "\"}";
         if (!plugin.manifest_url.empty()) {
             auto mr = hal_.http_request("GET", plugin.manifest_url, {{"User-Agent: AvocadoOS"}}, "");
+            if (plugin_job_.cancel.load(std::memory_order_relaxed)) {
+                finish_wifi();
+                plugin_job_.status = "Download cancelled.";
+                plugin_job_.done.store(true, std::memory_order_release);
+                return;
+            }
             if (mr.status_code >= 200 && mr.status_code < 300 && !mr.body.empty()) {
                 std::string m_sha;
                 const bool has_m_sha = json_extract_str(mr.body, "sha256", m_sha) && is_valid_sha256_hex(m_sha);

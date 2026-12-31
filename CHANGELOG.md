@@ -17,6 +17,26 @@
 
 ---
 
+## [v0.8.59] — 2026-12-31
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed all 20 reliability, race-condition, security, memory, performance, and battery/power findings from the second full-codebase audit, completed unused-variable/code cleanup, and added zero-unused-code rules to [`AGENTS.md`](AGENTS.md).
+- **Root Cause**: Thread-safety gaps across companion sync / WebDrop shutdown / font swaps / CoverCache / BT-Audio-UART-plugin mutexes; PNG `tRNS` palette/gray heap overflow in `CoverCache`; O(N^2) JSON/XHTML/sort hot paths and repeated cache wipes across heading/body font changes; touch/key/accelerometer/display-tick idle wakeups and Clobbered frontlight warmth on `SetCct(kBoth)`; `ftoption.h` FreeType bytecode patch running before `managed_components` restoration.
+- **Changes**:
+  - **Core / Security / Storage / Config**:
+    - Added zero-allocation single-pass JSON parser (`json_skip_string_at()`, `json_for_each_kv()`, `json_decode_sv_*()`) in [`avocado_util.h`](avocado/core/avocado_util.h) and switched [`avocado_config.cc`](avocado/core/avocado_config.cc), [`gdrive_client.cc`](avocado/engine/transfer/gdrive_client.cc), and [`plugin_manager.cc`](avocado/engine/plugins/plugin_manager.cc) to single-pass O(N) parsing.
+    - Fixed `sha256_file()` `std::ferror()` check; added query-param `sha256` validation and WebDrop browser `crypto.subtle` SHA-256 attachment on `/api/ota`; guarded `WebDropServer::listen_fd_` with `listen_fd_mu_`.
+    - Added `nvs_set_secret` write-skip cache in `avocado_config.cc`; bounded `StarDict` anchor reserves, handled negative `ftell`, and cached decompressed `.dz` chunks across stem lookups.
+  - **EPUB / CoverCache / Renderer**:
+    - Fixed PNG `tRNS` transparency expansion + interlaced pass handling in `CoverCache::decode_png_gray()`; removed 32 MB cover double-copy; added RGB565 bitshift LUT, dither row tables, contrast-snapshotted cache keys, post-unlock duplicate check, and disk write outside `mu_`.
+    - Replaced O(N*L) XHTML link word-indexing with a single O(N) forward pass and `.clear()` buffer reuse; added 2-slot heading/body ASCII metrics (`ascii_slots[2]`) and word layout banks (`word_banks[2]`) in `PageRenderer`.
+  - **UI / Companion / Power / Audio / Radio HAL & Overlay**:
+    - Synchronized `progress_store_`, `library_index_`, and `clippings_dirty_` with `companion_mu_`; made `last_tick_ms_` atomic; serialized `gdrive_refresh_current()` pending restarts; joined all SD-holding workers in `release_all_sd_handles()`; guarded `plugin_job_` vs USB MSC / Wi-Fi jobs.
+    - Rejected `__*` internal key injection in `POST /api/settings`, synchronized `pair/forget`, moved `detach_all_ui_for_font_swap()` before `reload_icon_fonts()`, widened FT glyph ring to 4 slots, removed per-frame `invalidate_font_cache()`, updated audiobook speed/sleep/output/volume boxes in place, hardened GitHub OTA asset JSON lookup + Wi-Fi restore, and throttled RTC (`500 ms`) & BT (`1000 ms`) polling.
+    - ESP32 HAL & [`apply_overlay.py`](firmware/tools/apply_overlay.py): unlocked `s_plugin_mu` across `esp_elf_request()` and `audio_mu_` before `flush_fade_zero()`, added `bt_mode_mu_` + UART mutex unlock around `700 ms` delay, atomic `rec_active_`, single-reg CX25601N status read + fresh `BatteryState`, cached `rtc_utc`, faster Wi-Fi `60/120 ms` scan with `120/300 ms` fallback, fixed `touch_wake_task` re-hibernate/pause-depth bug & `publish_ui()` 100 Hz idle hold wakeups, adaptive `20 ms / 1000 ms` expander key wait, accelerometer `notif > 0` I2C skip + `80/250 ms` timer, `BTAudioCodec` integer volume scaling & persistent `read_scratch_`, `lv_timer_handler()` idle wait capping, `Frontlight::SetCct(kBoth)` warmth preservation + direct quadratic duty math, and moved `ftoption.h` FreeType bytecode removal after `managed_components` restore with `os.utime()`.
+  - Updated [`AGENTS.md`](AGENTS.md) Rule 7 to forbid keeping unused code/variables and removed all identified unused locals, write-only fields, dead helpers, and unused parameters.
+- **Files Modified**: `VERSION`, `AGENTS.md`, `CHANGELOG.md`, `avocado/core/*`, `avocado/engine/*`, `avocado/hal/avocado_hal.h`, `avocado/ui/*`, `firmware/overlay/*`, `firmware/tools/apply_overlay.py`, `simulator/main_sim.cc`, `tests/*`
+- **Verification**: `make -j$(nproc) test` (13/13 suites PASS), `make -j$(nproc) test-asan` (0 leaks/UB), `python3 tests/firmware/test_apply_overlay.py` (PASS), strict `g++ -Wunused-* -Wunused-parameter` scan (0 warnings), `./build-sim/avocado-sim --headless-test --shot build-sim/home_preview.bmp` (PASS), `./firmware/tools/build_firmware.sh` (`avocado-app-v0.8.59.bin` 3,430,400 B / 65.43%), Keep-Settings flash & hash verification on `/dev/ttyACM0` (ESP32-S31NRV16).
+
 ## [v0.8.58] — 2026-12-31
 - **Agent / Author**: Antigravity
 - **Summary**: Resolved all 18 findings from the full firmware audit: eliminated lock-screen ghosting under cards/wallpapers, fixed Wi-Fi idle timeout & Companion/TOC `chapter_frac` bugs, removed main-thread Drive/Sleep Wi-Fi UI stalls, cut idle wakeups across Audio/WebDrop/Wi-Fi/Sleep, sped up PageRenderer/Library/CoverCache hot paths, and deduplicated filesystem & UI helpers.

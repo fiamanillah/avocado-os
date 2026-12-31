@@ -129,7 +129,6 @@ public:
     bool remove_record(const std::string& book_path) const;
     bool remove_record_and_sdr(const std::string& book_path) const;
     bool rename_record(const std::string& old_path, const std::string& new_path) const;
-    std::vector<ProgressSummaryInfo> list_all_records() const;
 
     // Clippings export/import for KOReader & Kindle compatibility
     bool export_my_clippings(const std::string& out_path) const;

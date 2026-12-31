@@ -407,16 +407,17 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
             if (impl_->slots[0].has_latin && is_pure_ascii_word(*lw.word)) {
                 FontSlot& s0 = impl_->slots[0];
                 impl_->ensure_ascii_metrics(s0, px);
+                const AsciiMetricsSlot& am = s0.active_ascii();
                 bool all_mapped = true;
                 for (unsigned char c : *lw.word) {
-                    if (s0.ascii_gid[c] == 0) { all_mapped = false; break; }
+                    if (am.ascii_gid[c] == 0) { all_mapped = false; break; }
                 }
                 if (all_mapped) {
                     FT_UInt prev_gid = 0;
                     unsigned char prev_c = 0;
                     const int extra_26_6 = style_.letter_spacing_px << 6;
                     for (unsigned char c : *lw.word) {
-                        FT_UInt gid = s0.ascii_gid[c];
+                        FT_UInt gid = am.ascii_gid[c];
                         if (prev_gid && s0.has_kerning) {
                             pen_x_26_6 += impl_->get_ascii_kern_26_6(s0, prev_c, c, prev_gid, gid);
                         }
@@ -426,7 +427,7 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
                             int draw_y = baseline_y - cg->top;
                             blit_glyph(cg, draw_x, draw_y, inv_sel);
                         }
-                        pen_x_26_6 += s0.ascii_adv_26_6[c] + extra_26_6;
+                        pen_x_26_6 += am.ascii_adv_26_6[c] + extra_26_6;
                         prev_gid = gid;
                         prev_c = c;
                     }

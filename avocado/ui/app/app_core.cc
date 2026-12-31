@@ -228,6 +228,7 @@ void AvocadoApp::begin_power_off() {
         sleep_hw_entered_ = false;
         sleep_sd_parked_ = false;
         hal_.set_display_frozen(false);
+        detach_all_ui_for_font_swap();
         reload_icon_fonts();
         reload_ui_fonts();
     }
@@ -287,11 +288,16 @@ void AvocadoApp::flush_pending_saves(bool force) {
     }
     if (clippings_dirty_ &&
         (force || static_cast<int32_t>(last_tick_ms_ - clippings_dirty_ms_) >= 1500)) {
-        clippings_dirty_ = false;
-        clippings_dirty_ms_ = 0;
-        progress_store_.sync_book_clippings_files(hal_.sd_root(),
-                                                  book_.is_open() ? book_.meta().path : std::string(),
-                                                  book_prog_);
+        std::unique_lock<std::mutex> clk(companion_mu_, std::defer_lock);
+        if (force) clk.lock();
+        else (void)clk.try_lock();
+        if (clk.owns_lock()) {
+            clippings_dirty_ = false;
+            clippings_dirty_ms_ = 0;
+            progress_store_.sync_book_clippings_files(hal_.sd_root(),
+                                                      book_.is_open() ? book_.meta().path : std::string(),
+                                                      book_prog_);
+        }
     }
     if (my_clippings_dirty_.load(std::memory_order_acquire) &&
         (force || (last_tick_ms_ >= last_http_burst_ms_ && (last_tick_ms_ - last_http_burst_ms_) >= 1500u &&
@@ -407,7 +413,7 @@ void AvocadoApp::init() {
 void AvocadoApp::tick(uint32_t now_ms) {
     flush_pending_haptic();
     const uint32_t dt_ms = (last_tick_ms_ > 0 && now_ms >= last_tick_ms_) ? (now_ms - last_tick_ms_) : 0;
-    last_tick_ms_ = now_ms;
+    last_tick_ms_.store(now_ms, std::memory_order_relaxed);
     DiagLogger::set_uptime_sec(now_ms / 1000u);
     if (last_activity_ms_ == 0 && now_ms > 0) last_activity_ms_ = now_ms;
 
@@ -606,6 +612,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                 ++sd_park_fail_streak_;
                 const uint32_t shift = std::min<uint32_t>(sd_park_fail_streak_ - 1u, 3u);
                 sd_park_retry_ms_ = now_ms + std::min<uint32_t>(30000u, 5000u << shift);
+                detach_all_ui_for_font_swap();
                 reload_icon_fonts();
                 reload_ui_fonts();
                 dict_attempted_ = false;
@@ -717,9 +724,10 @@ void AvocadoApp::tick(uint32_t now_ms) {
     }
     // Keep LVGL/UiShaper 1-bit glyph thresholding in sync even if keyboard closes itself.
     sync_glyph_aa_mode();
-    // Minute-aligned live clock updates (also refreshes Reader status clock when configured).
-    if (screen_ != ScreenId::Sleep) {
-        last_clock_ms_ = now_ms;
+    // Minute-aligned live clock updates (throttled to >=500 ms so fast wake ticks don't hammer RTC/hal).
+    if (screen_ != ScreenId::Sleep &&
+        (last_clock_poll_ms_ == 0 || now_ms < last_clock_poll_ms_ || (now_ms - last_clock_poll_ms_) >= 500u)) {
+        last_clock_poll_ms_ = now_ms;
         const auto rt = hal_.get_time();
         last_clock_sec_ = rt.second;
         if (rt.minute != last_clock_min_ || rt.hour != last_clock_hour_) {
@@ -837,7 +845,11 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
     // External Bluetooth Audio (UART1) idle release after 180s when disconnected & not playing
-    const bool bt_connected = hal_.bt_audio_is_connected();
+    if (last_bt_poll_ms_ == 0 || now_ms < last_bt_poll_ms_ || (now_ms - last_bt_poll_ms_) >= 1000u) {
+        last_bt_poll_ms_ = now_ms;
+        last_bt_connected_cache_ = hal_.bt_audio_is_connected();
+    }
+    const bool bt_connected = last_bt_connected_cache_;
     const bool bt_in_use = (now_playing || recorder_.state() != RecorderState::Idle ||
                             bt_connected || bt_job_.active.load(std::memory_order_relaxed) ||
                             (screen_ == ScreenId::SettingsDetail && settings_detail_ == 4));
@@ -1055,7 +1067,8 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         bt_job_.active.load(std::memory_order_relaxed) ||
         ntp_job_.active.load(std::memory_order_relaxed) ||
         kosync_pull_job_.active.load(std::memory_order_relaxed) ||
-        kosync_push_job_.active.load(std::memory_order_relaxed);
+        kosync_push_job_.active.load(std::memory_order_relaxed) ||
+        plugin_job_.active.load(std::memory_order_relaxed);
     if (any_net_job) return 80u;
     if (audio_player_.state().playing) return 250u;
     // Wake cleanly at the exact next minute boundary while awake (zero idle 500 ms polling).

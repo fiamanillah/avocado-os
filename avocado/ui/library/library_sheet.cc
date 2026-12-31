@@ -31,7 +31,7 @@ void AvocadoApp::set_library_view(bool grid, LibraryTab tab, LibraryStatusFilter
 
 void AvocadoApp::library_turn_page(int delta) {
     if (!turn_list_page(library_query_.page, library_total_pages_, delta)) return;
-    if (screen_ == ScreenId::Library && library_cards_wrap_ && refresh_library_page_in_place(delta)) {
+    if (screen_ == ScreenId::Library && library_cards_wrap_ && refresh_library_page_in_place()) {
         return;
     }
     show_screen(ScreenId::Library, -1, false);
@@ -69,11 +69,19 @@ AvocadoApp::~AvocadoApp() {
     if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
     plugin_job_.active.store(false, std::memory_order_release);
     plugin_job_.done.store(false, std::memory_order_release);
-    transfer_start_pending_ = false;
+    kosync_pull_job_.cancel.store(true, std::memory_order_relaxed);
+    if (kosync_pull_job_.worker.joinable()) kosync_pull_job_.worker.join();
+    kosync_pull_job_.active.store(false, std::memory_order_release);
+    kosync_pull_job_.done.store(false, std::memory_order_release);
+    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
+    kosync_push_job_.active.store(false, std::memory_order_release);
+    kosync_push_job_.done.store(false, std::memory_order_release);
     transfer_start_job_.cancel.store(true, std::memory_order_relaxed);
     if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
     transfer_start_job_.active.store(false, std::memory_order_release);
     transfer_start_job_.done.store(false, std::memory_order_release);
+    wait_wifi_off_worker();
+    transfer_start_pending_ = false;
     keyboard_.close();
     close_kosync_resume_dialog();
     close_library_sheet(false);
@@ -286,6 +294,18 @@ void AvocadoApp::release_all_sd_handles(bool suspend_book_only) {
     if (plugin_job_.worker.joinable()) plugin_job_.worker.join();
     plugin_job_.active.store(false, std::memory_order_release);
     plugin_job_.done.store(false, std::memory_order_release);
+    kosync_pull_job_.cancel.store(true, std::memory_order_relaxed);
+    if (kosync_pull_job_.worker.joinable()) kosync_pull_job_.worker.join();
+    kosync_pull_job_.active.store(false, std::memory_order_release);
+    kosync_pull_job_.done.store(false, std::memory_order_release);
+    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
+    kosync_push_job_.active.store(false, std::memory_order_release);
+    kosync_push_job_.done.store(false, std::memory_order_release);
+    transfer_start_job_.cancel.store(true, std::memory_order_relaxed);
+    if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
+    transfer_start_job_.active.store(false, std::memory_order_release);
+    transfer_start_job_.done.store(false, std::memory_order_release);
+    wait_wifi_off_worker();
 
     // Detach ALL widgets & reset fonts to built-in flash Montserrat BEFORE deleting any FreeType font (zero UAF)
     detach_all_ui_for_font_swap();

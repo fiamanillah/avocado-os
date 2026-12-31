@@ -22,7 +22,6 @@ extern void AvocadoPostBezelKey(int key_idx, bool long_press);
 extern void AvocadoPostBezelKeyEvent(int key_idx, int press_type);
 extern "C" bool AvocadoBezelHasDoubleBinding(int key_idx);
 extern "C" bool AvocadoBezelHasHoldBinding(int key_idx);
-extern void AvocadoOnTopSwipeDown();
 extern void LvAdapterEpdiy_WakeTick();
 
 namespace {

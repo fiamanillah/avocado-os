@@ -307,7 +307,7 @@ bool BookDocument::open_epub(const std::string& path, const std::string& cache_d
         }
     }
 
-    parse_toc(opf_dir_, ncx_href, nav_href);
+    parse_toc(ncx_href, nav_href);
     if (!cache_dir.empty() && fsize > 0) {
         EpubIndexData idx;
         idx.file_size = fsize;
@@ -336,8 +336,7 @@ bool BookDocument::open_epub(const std::string& path, const std::string& cache_d
     return true;
 }
 
-void BookDocument::parse_toc(const std::string&, const std::string& ncx_href,
-                             const std::string& nav_href) {
+void BookDocument::parse_toc(const std::string& ncx_href, const std::string& nav_href) {
     std::unordered_map<std::string, int> href_to_idx;
     for (int i = 0; i < static_cast<int>(spine_hrefs_.size()); ++i) {
         href_to_idx[spine_hrefs_[i]] = i;

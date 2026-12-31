@@ -3,7 +3,6 @@
 namespace avocado {
 
 void AvocadoApp::render_fonts_settings() {
-    invalidate_font_cache();
     const auto& fonts = get_font_entries();
     fonts_cache_names_.clear();
     fonts_cache_names_.reserve(fonts.size());
@@ -54,13 +53,19 @@ void AvocadoApp::render_fonts_settings() {
             };
             std::vector<RenderedPage> spages;
             font_preview_renderer_.paginate(sample, spages);
-            std::vector<WordBox> unused;
-            font_preview_dsc_ = font_preview_renderer_.render_page(spages[0], unused);
-            font_preview_cache_key_ = pkey;
+            if (!spages.empty()) {
+                std::vector<WordBox> unused;
+                font_preview_dsc_ = font_preview_renderer_.render_page(spages[0], unused);
+                font_preview_cache_key_ = pkey;
+            } else {
+                font_preview_dsc_ = nullptr;
+            }
         }
-        lv_obj_t* im = lv_image_create(pcard);
-        lv_image_set_src(im, font_preview_dsc_);
-        lv_obj_center(im);
+        if (font_preview_dsc_) {
+            lv_obj_t* im = lv_image_create(pcard);
+            lv_image_set_src(im, font_preview_dsc_);
+            lv_obj_center(im);
+        }
     }
 
     // Global Weight + Contrast Controls Card

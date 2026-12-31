@@ -367,12 +367,6 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "static bool pending_turn_wave = false;\n",
             1,
         )
-        # Cut screen-change coalescing delay from 60 ms -> 3 ms (removed below in Worker)
-        txt = txt.replace(
-            "const int64_t remaining_us = 60000 - (esp_timer_get_time() - pending_at);",
-            "const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);",
-            1,
-        )
         # Promote full_gc to full MODE_GC16 when requested
         old_promote = "bool promote = !clean_reveal && (profile_full || full || state_unknown ||"
         new_promote = "bool promote = !clean_reveal && (profile_full || full || full_gc || state_unknown ||"
@@ -380,6 +374,12 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             txt = txt.replace(old_promote, new_promote, 1)
         elif new_promote not in txt:
             raise RuntimeError("apply_overlay: missing epd_refresh promote anchor")
+        txt = replace_req(
+            txt,
+            "static const EpdWaveform* ProfileWaveform(int profile, int mode = MODE_DU, bool reader_aa = false) {\n",
+            "static const EpdWaveform* ProfileWaveform(int profile) {\n",
+            "ProfileWaveform unused params",
+        )
         # Never route Reader AA turns to 30-phase gray8; keep Sharp & Balanced on full untrimmed MY_WAVEFORM
         old_aa_wf = (
             "    if (mode == MODE_GL16 && reader_aa && profile >= 1) {\n"
@@ -452,7 +452,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "    const bool ota_progress = OtaUpgradeScreen::IsActive() && !cleanup;\n"
             "    const EpdWaveform* ordinary = (mode == MODE_DU && (ota_progress || (profile >= 1 && my_waveform_fast_du())))\n"
             "                                      ? (ota_progress ? my_waveform_short_du() : my_waveform_fast_du())\n"
-            "                                      : ProfileWaveform(profile, mode, gray.reader_aa && !cleanup);\n"
+            "                                      : ProfileWaveform(profile);\n"
             "    const EpdWaveform* waveform = complete_waveform ? &MY_WAVEFORM : ordinary;\n"
             "    const char* path = complete_waveform ? \"full\"\n"
             "                                         : (gray.spatial_wave ? \"wave-85hz\"\n"
@@ -1017,6 +1017,18 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     # Audio anti-crack fixes:
     # 1) Double BTAudioCodec I2S TX DMA descriptors (4 -> 8 => 120 ms hardware jitter margin at 16 kHz)
     # 2) Keep ~-1.5 dB ceiling headroom (55100 vs 65536) so 100% volume doesn't overdrive speaker PA / BT DAC
+    bt_codec_h = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.h"
+    if bt_codec_h.exists():
+        htxt = bt_codec_h.read_text(encoding="utf-8")
+        if "read_scratch_" not in htxt:
+            htxt = replace_req(
+                htxt,
+                "    std::vector<int32_t> write_scratch_;       // 复用立体声扩写缓冲，避免每帧分配",
+                "    std::vector<int32_t> write_scratch_;       // 复用立体声扩写缓冲，避免每帧分配\n"
+                "    std::vector<int32_t> read_scratch_;        // Reuse RX capture buffer",
+                "bt_audio_codec.h read_scratch_",
+            )
+            bt_codec_h.write_text(htxt, encoding="utf-8")
     bt_codec_cc = stage_dir / "main" / "boards" / "common" / "audio" / "bluetooth" / "bt_audio_codec.cc"
     if bt_codec_cc.exists():
         txt = bt_codec_cc.read_text(encoding="utf-8")
@@ -1029,8 +1041,28 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = replace_req(
             txt,
             "int32_t volume_factor = static_cast<int32_t>(pow(static_cast<double>(output_volume_.load()) / 100.0, 2) * 65536);",
-            "int32_t volume_factor = static_cast<int32_t>(pow(static_cast<double>(output_volume_.load()) / 100.0, 2) * 55100);",
+            "const uint32_t vol = static_cast<uint32_t>(std::clamp(output_volume_.load(), 0, 100));\n"
+            "    int32_t volume_factor = static_cast<int32_t>((vol * vol * 55100u) / 10000u);",
             "bt_audio_codec peak headroom",
+        )
+        txt = txt.replace(
+            "    std::vector<int32_t>().swap(write_scratch_);",
+            "    std::vector<int32_t>().swap(write_scratch_);\n    std::vector<int32_t>().swap(read_scratch_);",
+            1,
+        )
+        txt = txt.replace(
+            "    std::vector<int32_t> bit32_buffer(static_cast<size_t>(samples));\n"
+            "    const auto err =\n"
+            "        i2s_channel_read(rx_handle_, bit32_buffer.data(), size_t(samples) * sizeof(int32_t), &bytes_read, 250);",
+            "    read_scratch_.resize(static_cast<size_t>(samples));\n"
+            "    const auto err =\n"
+            "        i2s_channel_read(rx_handle_, read_scratch_.data(), size_t(samples) * sizeof(int32_t), &bytes_read, 250);",
+            1,
+        )
+        txt = txt.replace(
+            "int32_t value = bit32_buffer[static_cast<size_t>(i)] >> 12;",
+            "int32_t value = read_scratch_[static_cast<size_t>(i)] >> 12;",
+            1,
         )
         bt_codec_cc.write_text(txt, encoding="utf-8")
 
@@ -1101,7 +1133,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         )
         new_tick_task = (
             "static TaskHandle_t s_tick_task = nullptr;\n"
-            "static std::atomic<bool> s_wake_refr_timer{false};\n\n"
+            "static std::atomic<bool> s_wake_refr_timer{false};\n"
+            "static std::atomic<uint32_t> s_lv_next_wait_ms{10};\n\n"
             "void LvAdapterEpdiy_WakeTick() {\n"
             "    s_wake_refr_timer.store(true, std::memory_order_release);\n"
             "    if (s_tick_task != nullptr) {\n"
@@ -1120,8 +1153,10 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "            taskYIELD();\n"
             "            continue;\n"
             "        }\n"
-            "        const uint32_t wait_ms = AvocadoSuggestedIdleMs();\n"
-            "        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms > 0 ? wait_ms : 10));\n"
+            "        const uint32_t app_wait = AvocadoSuggestedIdleMs();\n"
+            "        const uint32_t lv_wait = s_lv_next_wait_ms.load(std::memory_order_relaxed);\n"
+            "        const uint32_t wait_ms = std::max<uint32_t>(10, std::min(app_wait > 0 ? app_wait : 10, lv_wait));\n"
+            "        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));\n"
             "    }\n"
             "}"
         )
@@ -1212,7 +1247,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "                lv_timer_ready(rt);\n"
             "            }\n"
             "        }\n"
-            "        const int64_t t0 = esp_timer_get_time();\n        lv_timer_handler();\n"
+            "        const int64_t t0 = esp_timer_get_time();\n"
+            "        const uint32_t lv_wait = lv_timer_handler();\n"
+            "        s_lv_next_wait_ms.store(lv_wait, std::memory_order_relaxed);\n"
             "        extern void AvocadoFlushPendingHaptic();\n"
             "        AvocadoFlushPendingHaptic();",
             "lv_adapter_epdiy Tick wake refr",
@@ -1392,9 +1429,13 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "            xSemaphoreGive(s_irq_sem);\n"
                 "        }\n"
                 "    } else {\n"
-                "        // Slept again while tp_reset was in progress: keep touch paused and re-assert hibernate.\n"
-                "        touch_input_set_feed_paused(true);\n"
-                "        ft_write(FT_REG_PMODE, 0x03);\n"
+                "        bool need_rehib = false;\n"
+                "        portENTER_CRITICAL(&s_mux);\n"
+                "        need_rehib = (s_hibernated && s_hibernate_gen == gen);\n"
+                "        portEXIT_CRITICAL(&s_mux);\n"
+                "        if (need_rehib) {\n"
+                "            ft_write(FT_REG_PMODE, 0x03);\n"
+                "        }\n"
                 "    }\n"
                 "    vTaskDelete(NULL);\n"
                 "}\n\n"
@@ -1474,6 +1515,22 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "static constexpr uint32_t kWaitMs = 20;",
             1,
         )
+        old_keys_wait = "        const bool irq = epd_board_adapter_ioexp_irq_wait(kWaitMs);"
+        new_keys_wait = (
+            "        bool needs_fast = false;\n"
+            "        {\n"
+            "            std::lock_guard<std::mutex> lock(g_sample_mu);\n"
+            "            for (const auto& k : g_keys) {\n"
+            "                if (k.prev_down || k.clicks > 0) {\n"
+            "                    needs_fast = true;\n"
+            "                    break;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        const bool irq = epd_board_adapter_ioexp_irq_wait(needs_fast ? kWaitMs : 1000u);"
+        )
+        if old_keys_wait in txt:
+            txt = txt.replace(old_keys_wait, new_keys_wait, 1)
         old_down = (
             "    if (down) {\n"
             "        k.down_us = now;\n"
@@ -1579,6 +1636,22 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 1,
             )
         exp_btn.write_text(txt, encoding="utf-8")
+
+    # Throttle SC7A20H accelerometer timer polling & skip unneeded ReadAndClearAoi1() on pure timer wakeups
+    accel_cc = stage_dir / "main" / "boards" / "common" / "sensor" / "sc7a20h" / "accelerometer.cc"
+    if accel_cc.exists():
+        atxt = accel_cc.read_text(encoding="utf-8")
+        atxt = atxt.replace(
+            "        ulTaskNotifyTake(pdTRUE, Tracking() ? pdMS_TO_TICKS(rapid ? 50 : 200) : portMAX_DELAY);",
+            "        const uint32_t notif = ulTaskNotifyTake(pdTRUE, Tracking() ? pdMS_TO_TICKS(rapid ? 80 : 250) : portMAX_DELAY);",
+            1,
+        )
+        atxt = atxt.replace(
+            "        const bool motion = s_subscribe_irq && accel.ReadAndClearAoi1();",
+            "        const bool motion = (notif > 0 && s_subscribe_irq) && accel.ReadAndClearAoi1();",
+            1,
+        )
+        accel_cc.write_text(atxt, encoding="utf-8")
 
     # Wake DisplayTickTask immediately on ANY InputPostEvent & expose InputHasPendingEvents() for pagination yield.
     inp_h = stage_dir / "main" / "boards" / "common" / "input" / "input.h"
@@ -2060,11 +2133,12 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "    if (drive_mode_ == FrontlightDriveMode::kPwm) {\n"
             "        const uint32_t max_duty = (FL_DUTY_MAX * BOARD_FRONTLIGHT_MAX_OUTPUT_PERCENT) / 100;\n"
             "        const uint32_t b = brightness;\n"
-            "        const uint32_t duty = (b == 0) ? 0 : std::max<uint32_t>(1, (max_duty * b * b + 5000) / 10000);\n"
             "        const uint32_t cool_mix = std::min<unsigned>(100, 2 * (100 - warmth_));\n"
             "        const uint32_t warm_mix = std::min<unsigned>(100, 2 * warmth_);\n"
-            "        const uint32_t cool_duty = (cool_on && duty > 0) ? (duty * cool_mix / 100) : 0;\n"
-            "        const uint32_t warm_duty = (warm_on && duty > 0) ? (duty * warm_mix / 100) : 0;\n"
+            "        const uint32_t cool_duty = (cool_on && b > 0 && cool_mix > 0)\n"
+            "            ? std::max<uint32_t>(1, (max_duty * b * b * cool_mix + 500000u) / 1000000u) : 0;\n"
+            "        const uint32_t warm_duty = (warm_on && b > 0 && warm_mix > 0)\n"
+            "            ? std::max<uint32_t>(1, (max_duty * b * b * warm_mix + 500000u) / 1000000u) : 0;\n"
             "        if (cool_duty == 0) {\n"
             "            ledc_stop(FL_LEDC_MODE, FL_CH_COOL, 0);\n"
             "            gpio_set_level(cool_pin_, 0);\n"
@@ -2084,6 +2158,18 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         )
         if old_fl_apply in txt:
             txt = txt.replace(old_fl_apply, new_fl_apply, 1)
+        old_cct = (
+            "    } else if (cct == FrontlightCct::kBoth) {\n"
+            "        warmth_ = 50;\n"
+            "    }"
+        )
+        new_cct = (
+            "    } else if (cct == FrontlightCct::kBoth && (warmth_ == 0 || warmth_ == 100)) {\n"
+            "        warmth_ = 50;\n"
+            "    }"
+        )
+        if old_cct in txt:
+            txt = txt.replace(old_cct, new_cct, 1)
         old_fl_low = (
             "    brightness_ = 0;\n"
             "    target_brightness_ = 0;\n"
@@ -3038,17 +3124,6 @@ add_dependencies(${COMPONENT_LIB} language_literals)
         )
         ui_cm.write_text(utxt, encoding="utf-8")
 
-    # Disable FreeType TrueType bytecode interpreter VM (~25 KB flash saved; crisp light auto-hinter used for EN/BN/AR)
-    ft_opt = STAGE_DIR / "managed_components" / "espressif__freetype" / "freetype" / "include" / "freetype" / "config" / "ftoption.h"
-    if ft_opt.exists():
-        fto = ft_opt.read_text(encoding="utf-8")
-        fto = fto.replace(
-            "#define TT_CONFIG_OPTION_BYTECODE_INTERPRETER",
-            "/* #undef TT_CONFIG_OPTION_BYTECODE_INTERPRETER */",
-            1,
-        )
-        ft_opt.write_text(fto, encoding="utf-8")
-
     print("4/6 Copying portable avocado/ modules & compressed icon + web assets...")
     copy_tree(AVOCADO_SRC, STAGE_DIR / "main" / "avocado")
     icon_dst = STAGE_DIR / "main" / "assets" / "icons"
@@ -3082,16 +3157,7 @@ add_dependencies(${COMPONENT_LIB} language_literals)
         ):
             ft_txt = ft_txt.replace(line, "")
         ft_mods.write_text(ft_txt, encoding="utf-8")
-    # Cut screen-change coalesce delay from 15 ms -> 3 ms for snappier taps
-    epd_ref = STAGE_DIR / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "epd_refresh.cc"
-    if epd_ref.exists():
-        er_txt = epd_ref.read_text(encoding="utf-8")
-        er_old = "const int64_t remaining_us = 15000 - (esp_timer_get_time() - pending_at);"
-        er_new = "const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);"
-        if er_old in er_txt:
-            epd_ref.write_text(er_txt.replace(er_old, er_new, 1), encoding="utf-8")
     # Skip embedded FT6336U V04 touch updater blob (~46 KB) unless AVOCADO_TOUCH_FW_UPGRADE=1
-    import os
     if os.environ.get("AVOCADO_TOUCH_FW_UPGRADE") != "1":
         board_cfg = STAGE_DIR / "main" / "boards" / "metalio-e-ink4-plus" / "config.h"
         if board_cfg.exists():
@@ -3156,8 +3222,12 @@ add_dependencies(${COMPONENT_LIB} language_literals)
         ti_txt = ti_c.read_text(encoding="utf-8")
         ti_old = "    portEXIT_CRITICAL(&s_mux);\n    if (overflow && s_sample_cb != NULL) {"
         ti_new = (
+            "    const bool wake_ui = (s_event_count > 0 || overflow);\n"
             "    portEXIT_CRITICAL(&s_mux);\n"
-            "    { extern void LvAdapterEpdiy_WakeTickC(void); LvAdapterEpdiy_WakeTickC(); }\n"
+            "    if (wake_ui) {\n"
+            "        extern void LvAdapterEpdiy_WakeTickC(void);\n"
+            "        LvAdapterEpdiy_WakeTickC();\n"
+            "    }\n"
             "    if (overflow && s_sample_cb != NULL) {"
         )
         if ti_old in ti_txt:
@@ -3187,6 +3257,20 @@ add_dependencies(${COMPONENT_LIB} language_literals)
             if p.exists() and name != ".stage_hashes.json":
                 shutil.move(str(p), str(STAGE_DIR / name))
         shutil.rmtree(tmp_keep)
+
+    # Disable FreeType TrueType bytecode interpreter VM (~25 KB flash saved; crisp light auto-hinter used for EN/BN/AR).
+    # Must run AFTER managed_components move-back so cached incremental builds also pick up the change via os.utime().
+    ft_opt = STAGE_DIR / "managed_components" / "espressif__freetype" / "freetype" / "include" / "freetype" / "config" / "ftoption.h"
+    if ft_opt.exists():
+        orig_fto = ft_opt.read_text(encoding="utf-8")
+        patched_fto = orig_fto.replace(
+            "#define TT_CONFIG_OPTION_BYTECODE_INTERPRETER",
+            "/* #undef TT_CONFIG_OPTION_BYTECODE_INTERPRETER */",
+            1,
+        )
+        if patched_fto != orig_fto:
+            ft_opt.write_text(patched_fto, encoding="utf-8")
+            os.utime(ft_opt, None)
 
     if (STAGE_DIR / "build").exists() or not os.environ.get("AVOCADO_STAGE_DIR"):
         (STAGE_DIR / ".stage_hashes.json").write_text(json.dumps(new_hashes), encoding="utf-8")

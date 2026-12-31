@@ -383,12 +383,21 @@ async function addDriveFolder(){
 function saveDriveKey(){postPairs([['gdrive_api_key','gd_key']],'gd_msg');}
 function saveSync(){postPairs([['kosync_url','ko_url'],['kosync_user','ko_user'],['kosync_pass','ko_pass'],['kosync_enabled','ko_en']],'ko_msg');}
 function saveDevice(){postPairs([['daily_goal_min','g_daily'],['yearly_book_goal','g_yearly'],['standby_min','p_sleep'],['poweroff_min','p_off'],['owner_name','o_name'],['owner_contact','o_contact'],['owner_message','o_msg']],'dev_msg');}
-function pushOta(){
+async function pushOta(){
   const inp=document.getElementById('ota_file'), m=document.getElementById('ota_msg');
   if(!inp.files.length){m.textContent='Select an Avocado OS .bin firmware file first.';return;}
   const f=inp.files[0];
+  let q='/api/ota?name='+encodeURIComponent(f.name);
+  if(window.crypto&&window.crypto.subtle&&f.arrayBuffer){
+    try{
+      const buf=await f.arrayBuffer();
+      const dig=await crypto.subtle.digest('SHA-256',buf);
+      const hex=Array.from(new Uint8Array(dig)).map(b=>b.toString(16).padStart(2,'0')).join('');
+      q+='&sha256='+hex;
+    }catch(_){}
+  }
   const xhr=new XMLHttpRequest();
-  xhr.open('POST','/api/ota?name='+encodeURIComponent(f.name));
+  xhr.open('POST',q);
   xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round((e.loaded*100)/e.total);m.textContent='Uploading firmware: '+p+'% ('+Math.round(e.loaded/1024)+' KB)...';}};
   xhr.onload=()=>{m.textContent=(xhr.status===200?'OK: ':'ERR: ')+xhr.responseText;};
   xhr.onerror=()=>{m.textContent='ERR: Connection lost during firmware upload.';};

@@ -133,9 +133,12 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     cfg_.current_book_title = book_.meta().title;
     cfg_.current_book_author = book_.meta().author;
 
-    progress_store_.load(path, book_prog_);
-    if (book_prog_.highlights.empty() && BookProgressStore::import_koreader_sdr(path, book_prog_)) {
-        progress_store_.save(path, book_prog_);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.load(path, book_prog_);
+        if (book_prog_.highlights.empty() && BookProgressStore::import_koreader_sdr(path, book_prog_)) {
+            progress_store_.save(path, book_prog_);
+        }
     }
     reader_scope_per_book_ = book_prog_.fmt.enabled;
     cfg_.current_book_progress = book_prog_.progress_pct;
@@ -543,8 +546,6 @@ void AvocadoApp::update_current_progress_in_memory() {
     const BookPageEstimate est = estimate_book_page_progress(
         book_.chapter_byte_sizes(), chapter_page_counts_,
         cur_chapter_, cur_page_, static_cast<int>(cur_pages_.size()));
-    book_cur_est_page_ = est.current_page;
-    book_total_est_pages_ = est.total_pages;
 
     // While peeking at a clipping or reading a footnote/back-link jump, preserve real reading progress!
     if (clipping_peek_active_ || !reader_link_back_stack_.empty()) {
@@ -568,7 +569,10 @@ void AvocadoApp::save_current_progress() {
     if (!book_.is_open() || is_usb_msc_active()) return;
     progress_dirty_ = false;
     update_current_progress_in_memory();
-    progress_store_.save(book_.meta().path, book_prog_);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.save(book_.meta().path, book_prog_);
+    }
     sync_rev_.fetch_add(1, std::memory_order_relaxed);
     if (pidx_dirty_) persist_pagination_cache();
     if (!clipping_peek_active_ && reader_link_back_stack_.empty() &&

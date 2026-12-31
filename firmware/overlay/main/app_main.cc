@@ -54,7 +54,6 @@ struct PendingKeyEvent {
 
 QueueHandle_t g_key_queue = nullptr;
 std::atomic<bool> g_boot_ready{false};
-std::atomic<bool> g_top_swipe_pending{false};
 std::atomic<bool> g_ble_pager_inited{false};
 std::atomic<bool> g_ble_pager_active{false};
 avocado::AvocadoApp* g_app = nullptr;
@@ -183,12 +182,6 @@ void poll_hardware_buttons(avocado::AvocadoApp& app) {
 
 }  // namespace
 
-// Direct hook from lv_adapter_epdiy_touch.cc for top-edge swipe-down gesture
-void AvocadoOnTopSwipeDown() {
-    g_top_swipe_pending.store(true, std::memory_order_release);
-    LvAdapterEpdiy_WakeTick();
-}
-
 // Adaptive tick delay (called on DisplayTickTask itself, zero race)
 uint32_t AvocadoSuggestedIdleMs() {
     if (!g_app) return 10u;
@@ -280,7 +273,6 @@ void AvocadoOnDisplayTick() {
 
     static bool s_inited = false;
     static avocado::EspHal* s_hal = nullptr;
-    static avocado::AvocadoApp* s_app = nullptr;
 
     if (!s_inited) {
         s_inited = true;
@@ -291,9 +283,8 @@ void AvocadoOnDisplayTick() {
             lv_obj_clean(scr);
         }
         s_hal = new avocado::EspHal();
-        s_app = new avocado::AvocadoApp(*s_hal);
-        g_app = s_app;
-        s_app->init();
+        g_app = new avocado::AvocadoApp(*s_hal);
+        g_app->init();
         if (auto* epd = LvAdapterEpdiy::Instance()) {
             epd->RequestFullOnNextCommit();
         }
@@ -307,12 +298,9 @@ void AvocadoOnDisplayTick() {
     if (AvocadoIsBlePagerActive()) {
         BlePageTurnerPoll();
     }
-    if (g_top_swipe_pending.exchange(false, std::memory_order_acq_rel)) {
-        s_app->on_top_swipe_down();
-    }
-    poll_hardware_buttons(*s_app);
+    poll_hardware_buttons(*g_app);
     const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-    s_app->tick(now_ms);
+    g_app->tick(now_ms);
 }
 
 extern "C" void app_main(void) {

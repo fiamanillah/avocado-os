@@ -90,11 +90,11 @@ private:
     std::string cached_signature_locked(const std::string& book_path) const;
     static std::string file_signature(const std::string& book_path);
     std::string make_mem_key(const std::string& book_path, const std::string& sig, int w, int h,
-                             bool preserve_aspect = false) const;
+                             bool preserve_aspect, uint8_t contrast_level) const;
     std::string disk_name(const std::string& book_path, const std::string& sig, int w, int h,
-                          bool preserve_aspect = false) const;
+                          bool preserve_aspect, uint8_t contrast_level) const;
     std::string disk_path(const std::string& book_path, const std::string& sig, int w, int h,
-                          bool preserve_aspect = false) const;
+                          bool preserve_aspect, uint8_t contrast_level) const;
     std::string nocov_name(const std::string& book_path, const std::string& sig) const;
     void ensure_disk_index_locked() const;
     void record_nocov_locked(const std::string& book_path, const std::string& sig);

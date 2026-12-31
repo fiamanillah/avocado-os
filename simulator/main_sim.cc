@@ -112,7 +112,6 @@ public:
         log("epd", "TPS65185 full refresh wave + rail cut");
     }
     void set_refresh_mode(RefreshMode mode) override {
-        refresh_mode_ = mode;
         log("epd", "refresh mode=" + std::to_string(static_cast<int>(mode)));
     }
     void set_vcom_mv(int16_t mv) override {
@@ -121,7 +120,6 @@ public:
     }
     int16_t get_vcom_mv() const override { return vcom_mv_; }
     void set_epd_rail_autocut(bool enabled) override {
-        epd_rail_autocut_ = enabled;
         log("epd", std::string("TPS65185 rail auto-cut=") + (enabled ? "ON (power save)" : "OFF"));
     }
 
@@ -626,9 +624,7 @@ private:
     int audio_ch_ = 1;
     uint8_t audio_vol_ = 80;
     FrontlightState fl_{};
-    RefreshMode refresh_mode_ = RefreshMode::Balanced;
     int16_t vcom_mv_ = -1600;
-    bool epd_rail_autocut_ = true;
     bool wifi_on_ = false;
     bool ap_on_ = false;
     std::string ap_ssid_ = "Avocado-EInk4";

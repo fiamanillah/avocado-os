@@ -192,9 +192,7 @@ private:
     static EspHal* s_instance_;
 
     FrontlightState fl_{};
-    RefreshMode refresh_mode_ = RefreshMode::Balanced;
     int16_t vcom_mv_ = -1600;
-    bool epd_rail_autocut_ = true;
     std::atomic<bool> plugin_exit_requested_{false};
 
     struct WifiApCacheEntry {
@@ -224,6 +222,7 @@ private:
     std::atomic<bool> bt_inq_started_{false};
     std::atomic<bool> bt_scan_done_{false};
     mutable std::mutex bt_rx_mu_;
+    mutable std::recursive_mutex bt_mode_mu_;
     std::string bt_rx_line_;
     std::vector<BtDevice> bt_scan_results_;
     std::atomic<BtAudioMode> bt_mode_{BtAudioMode::Off};
@@ -237,14 +236,12 @@ private:
     std::atomic<bool> ntp_sync_in_flight_{false};
     std::atomic<int64_t> last_ntp_sync_us_{0};
     std::atomic<int64_t> last_ntp_attempt_us_{0};
-    bool display_inverted_ = false;
     int display_orient_ = 0;  // 0=Portrait, 1=LandLeft, 2=LandRight
     bool orient_auto_ = false;
     bool face_down_sleep_ = false;
     bool touch_locked_ = false;
     int orient_pending_state_ = -1;
     int64_t orient_pending_since_us_ = 0;
-    std::atomic<bool> rtc_alarm_armed_{false};
     std::atomic<bool> rtc_alarm_fired_{false};
     AccelMode accel_mode_ = AccelMode::Off;
     int64_t last_accel_gesture_us_ = 0;
@@ -287,7 +284,7 @@ private:
     std::atomic<bool> rec_running_{false};
     std::atomic<TaskHandle_t> rec_task_{nullptr};
     SemaphoreHandle_t rec_done_sem_ = nullptr;
-    bool rec_active_ = false;
+    std::atomic<bool> rec_active_{false};
     bool rec_local_mic_held_ = false;
     bool rec_was_tx_ = false;
     bool in_sleep_standby_ = false;

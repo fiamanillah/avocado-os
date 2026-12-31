@@ -511,7 +511,12 @@ void AvocadoApp::render_audiobook_player() {
     pill(nullptr, std::string("Speed ") + spd, [](lv_event_t* e) {
         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
         a->audio_player_.cycle_speed();
-        a->show_screen(ScreenId::AudiobookPlayer, -1, false);
+        lv_obj_t* trig = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+        if (lv_obj_t* lbl = trig ? lv_obj_get_child(trig, lv_obj_get_child_count(trig) - 1) : nullptr) {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), "Speed %.2gx", a->audio_player_.state().speed_x100 / 100.0);
+            lv_label_set_text(lbl, buf);
+        }
     });
 
     std::string tmr = (st.sleep_timer_sec > 0)
@@ -520,12 +525,18 @@ void AvocadoApp::render_audiobook_player() {
     pill(icons::ICON_TIMER, tmr, [](lv_event_t* e) {
         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
         a->audio_player_.cycle_sleep_timer();
-        a->show_screen(ScreenId::AudiobookPlayer, -1, false);
+        lv_obj_t* trig = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+        if (lv_obj_t* lbl = trig ? lv_obj_get_child(trig, lv_obj_get_child_count(trig) - 1) : nullptr) {
+            const int rem = a->audio_player_.state().sleep_timer_sec;
+            std::string nt = (rem > 0) ? ("Sleep " + std::to_string((rem + 59) / 60) + "m") : "Sleep Off";
+            lv_label_set_text(lbl, nt.c_str());
+        }
     });
 
     pill(icons::ICON_HEADPHONES, hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx ? "BT Audio" : "Speaker",
          [](lv_event_t* e) {
              auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+             if (a->is_power_saver() && a->hal_.bt_audio_mode() != BtAudioMode::HeadphonesTx) return;
              auto next = (a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx)
                              ? BtAudioMode::Speaker
                              : BtAudioMode::HeadphonesTx;
@@ -535,10 +546,13 @@ void AvocadoApp::render_audiobook_player() {
                  a->hal_.connect_bt_audio(a->cfg_.bt_audio_paired_addr);
              }
              a->refresh_status_bar();
-             a->show_screen(ScreenId::AudiobookPlayer, -1, false);
+             lv_obj_t* trig = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+             if (lv_obj_t* lbl = trig ? lv_obj_get_child(trig, lv_obj_get_child_count(trig) - 1) : nullptr) {
+                 lv_label_set_text(lbl, a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx ? "BT Audio" : "Speaker");
+             }
          });
 
-    // 7. Volume 10-Box Stepper
+    // 7. Volume 10-Box Stepper (updated in place so dragging LV_EVENT_PRESSING never destroys target)
     lv_obj_t* vol_wrap = lv_obj_create(body);
     lv_obj_set_size(vol_wrap, content_w, 54);
     lv_obj_add_style(vol_wrap, &st_flat_, 0);
@@ -549,8 +563,8 @@ void AvocadoApp::render_audiobook_player() {
                       std::to_string(cfg_.audio_volume) + "%", 2,
                       [](lv_event_t* e) {
                           auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                          uintptr_t pk = reinterpret_cast<uintptr_t>(
-                              lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                          lv_obj_t* trig = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+                          uintptr_t pk = reinterpret_cast<uintptr_t>(lv_obj_get_user_data(trig));
                           uint8_t code = static_cast<uint8_t>(pk & 0xFF);
                           int v = a->cfg_.audio_volume;
                           if (code == 2) {
@@ -566,8 +580,24 @@ void AvocadoApp::render_audiobook_player() {
                               else v = (code - 10) * 10;
                               if (v > 0) a->prev_volume_ = static_cast<uint8_t>(v);
                           }
-                          a->set_audio_volume(static_cast<uint8_t>(v));
-                          a->show_screen(ScreenId::AudiobookPlayer, -1, false);
+                          const uint8_t new_vol = static_cast<uint8_t>(v);
+                          if (new_vol != a->cfg_.audio_volume) {
+                              a->set_audio_volume(new_vol);
+                              lv_obj_t* row = trig ? lv_obj_get_parent(trig) : nullptr;
+                              if (row) {
+                                  const int boxes = std::clamp((static_cast<int>(new_vol) + 5) / 10, 0, 10);
+                                  if (lv_obj_t* segs = lv_obj_get_child(row, 2)) {
+                                      for (int bi = 0; bi < 10; ++bi) {
+                                          if (lv_obj_t* bx = lv_obj_get_child(segs, static_cast<uint32_t>(bi))) {
+                                              lv_obj_set_style_bg_color(bx, (bi < boxes) ? ui::ink() : ui::paper(), 0);
+                                          }
+                                      }
+                                  }
+                                  if (lv_obj_t* vl = lv_obj_get_child(row, 4)) {
+                                      lv_label_set_text(vl, (std::to_string(new_vol) + "%").c_str());
+                                  }
+                              }
+                          }
                       },
                       content_w);
 }

@@ -14,14 +14,6 @@ namespace avocado {
 
 namespace {
 
-bool extract_str(const std::string& json, const char* key, std::string& out) {
-    return json_extract_str(json, key, out);
-}
-
-bool extract_int(const std::string& json, const char* key, int& out) {
-    return json_extract_int(json, key, out);
-}
-
 std::string serialize_paired_devices(const DeviceConfig& c) {
     std::string out;
     for (size_t i = 0; i < c.paired_devices.size(); ++i) {
@@ -82,13 +74,29 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
     std::string dst = settings_dir + "/sys_config.json";
     std::string tmp = dst + ".tmp";
 #ifdef AVOCADO_TARGET_ESP32S31
+    auto write_secret_cached = [](const char* key, const std::string& val) -> bool {
+        static std::string s_last_val[5];
+        static bool s_have[5] = {};
+        int idx = 0;
+        if (std::strcmp(key, "kosync_pass") == 0) idx = 1;
+        else if (std::strcmp(key, "gdrive_rtok") == 0) idx = 2;
+        else if (std::strcmp(key, "gdrive_akey") == 0) idx = 3;
+        else if (std::strcmp(key, "paired_dev") == 0) idx = 4;
+        if (s_have[idx] && s_last_val[idx] == val) return true;
+        if (nvs_set_secret(key, val)) {
+            s_last_val[idx] = val;
+            s_have[idx] = true;
+            return true;
+        }
+        return false;
+    };
     const std::string paired_ser = serialize_paired_devices(c);
-    const std::string json_wifi_pass = nvs_set_secret("wifi_pass", c.wifi_pass) ? "" : c.wifi_pass;
-    const std::string json_kosync_pass = nvs_set_secret("kosync_pass", c.kosync_pass) ? "" : c.kosync_pass;
+    const std::string json_wifi_pass = write_secret_cached("wifi_pass", c.wifi_pass) ? "" : c.wifi_pass;
+    const std::string json_kosync_pass = write_secret_cached("kosync_pass", c.kosync_pass) ? "" : c.kosync_pass;
     const std::string json_gdrive_rtok =
-        nvs_set_secret("gdrive_rtok", c.gdrive_refresh_token) ? "" : c.gdrive_refresh_token;
-    const std::string json_gdrive_akey = nvs_set_secret("gdrive_akey", c.gdrive_api_key) ? "" : c.gdrive_api_key;
-    const std::string json_paired = nvs_set_secret("paired_dev", paired_ser) ? "" : paired_ser;
+        write_secret_cached("gdrive_rtok", c.gdrive_refresh_token) ? "" : c.gdrive_refresh_token;
+    const std::string json_gdrive_akey = write_secret_cached("gdrive_akey", c.gdrive_api_key) ? "" : c.gdrive_api_key;
+    const std::string json_paired = write_secret_cached("paired_dev", paired_ser) ? "" : paired_ser;
 #else
     const std::string& json_wifi_pass = c.wifi_pass;
     const std::string& json_kosync_pass = c.kosync_pass;
@@ -243,122 +251,155 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     }
     if (j.empty()) return false;
 
-    int v = 0;
     int cfg_ver = 1;
-    extract_int(j, "version", cfg_ver);
-    if (extract_int(j, "fl_enabled", v)) c.frontlight.enabled = (v != 0);
-    if (extract_int(j, "fl_brightness", v)) c.frontlight.brightness = static_cast<uint8_t>(std::clamp(v, 0, 100));
-    if (extract_int(j, "fl_warmth", v)) c.frontlight.warmth = static_cast<uint8_t>(std::clamp(v, 0, 100));
-    if (extract_int(j, "refresh_mode", v)) c.refresh_mode = static_cast<RefreshMode>(std::clamp(v, 0, 2));
-    if (extract_int(j, "full_refresh_interval", v)) c.full_refresh_interval = static_cast<uint8_t>(std::clamp(v, 0, 30));
-    if (extract_int(j, "aa_scope", v)) c.aa_scope = static_cast<uint8_t>(std::clamp(v, 0, 3));
+    bool one_flash_raw = c.one_flash_nav;
+    bool has_one_flash = false;
+    bool has_text_align = false;
+    int justified_val = -1;
+    bool has_haptics_legacy = false;
+    bool haptics_legacy_val = false;
+    bool has_btn_haptics = false;
+    bool has_touch_haptics = false;
+    std::string st_top_csv, st_foot_csv;
+    bool has_st_top = false, has_st_foot = false;
+    std::string gdf_ser, paired_ser, csv_order, csv_hidden;
+    bool has_gdf_ser = false, has_paired_ser = false, has_order = false, has_hidden = false;
+
+    json_for_each_kv(j, [&](std::string_view key, std::string_view val) {
+        int v = 0;
+        if (key == "version") { json_decode_sv_int(val, cfg_ver); return; }
+        if (key == "fl_enabled") { if (json_decode_sv_int(val, v)) c.frontlight.enabled = (v != 0); return; }
+        if (key == "fl_brightness") { if (json_decode_sv_int(val, v)) c.frontlight.brightness = static_cast<uint8_t>(std::clamp(v, 0, 100)); return; }
+        if (key == "fl_warmth") { if (json_decode_sv_int(val, v)) c.frontlight.warmth = static_cast<uint8_t>(std::clamp(v, 0, 100)); return; }
+        if (key == "refresh_mode") { if (json_decode_sv_int(val, v)) c.refresh_mode = static_cast<RefreshMode>(std::clamp(v, 0, 2)); return; }
+        if (key == "full_refresh_interval") { if (json_decode_sv_int(val, v)) c.full_refresh_interval = static_cast<uint8_t>(std::clamp(v, 0, 30)); return; }
+        if (key == "aa_scope") { if (json_decode_sv_int(val, v)) c.aa_scope = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "one_flash_nav") { if (json_decode_sv_int(val, v)) { has_one_flash = true; one_flash_raw = (v != 0); } return; }
+        if (key == "ui_wave_anim") { if (json_decode_sv_int(val, v)) c.ui_wave_anim = (v != 0); return; }
+        if (key == "reader_wave_anim") { if (json_decode_sv_int(val, v)) c.reader_wave_anim = (v != 0); return; }
+        if (key == "image_contrast") { if (json_decode_sv_int(val, v)) c.image_contrast = static_cast<uint8_t>(std::clamp(v, 0, 10)); return; }
+        if (key == "vcom_auto") { if (json_decode_sv_int(val, v)) c.vcom_auto = (v != 0); return; }
+        if (key == "vcom_mv") { if (json_decode_sv_int(val, v)) c.vcom_mv = static_cast<int16_t>(std::clamp(v, -2400, -1200)); return; }
+        if (key == "epd_rail_autocut") { if (json_decode_sv_int(val, v)) c.epd_rail_autocut = (v != 0); return; }
+        if (key == "sleep_style") { if (json_decode_sv_int(val, v)) c.sleep_style = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "lock_show_clock") { if (json_decode_sv_int(val, v)) c.lock_show_clock = (v != 0); return; }
+        if (key == "lock_show_progress") { if (json_decode_sv_int(val, v)) c.lock_show_progress = (v != 0); return; }
+        if (key == "lock_show_owner") { if (json_decode_sv_int(val, v)) c.lock_show_owner = (v != 0); return; }
+        if (key == "lock_show_battery") { if (json_decode_sv_int(val, v)) c.lock_show_battery = (v != 0); return; }
+        if (key == "owner_info") { json_decode_sv_str(val, c.owner_info); return; }
+        if (key == "owner_name") { json_decode_sv_str(val, c.owner_name); return; }
+        if (key == "owner_contact") { json_decode_sv_str(val, c.owner_contact); return; }
+        if (key == "owner_message") { json_decode_sv_str(val, c.owner_message); return; }
+        if (key == "wallpaper_grid_view") { if (json_decode_sv_int(val, v)) c.wallpaper_grid_view = (v != 0); return; }
+        if (key == "ui_font") { json_decode_sv_str(val, c.ui_font); return; }
+        if (key == "system_font_weight") { if (json_decode_sv_int(val, v)) c.system_font_weight = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "system_font_contrast") { if (json_decode_sv_int(val, v)) c.system_font_contrast = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "reading_font") { json_decode_sv_str(val, c.reading_font); return; }
+        if (key == "reading_font_size") { if (json_decode_sv_int(val, v)) c.reading_font_size = static_cast<uint8_t>(std::clamp(v, 18, 44)); return; }
+        if (key == "line_spacing_pct") { if (json_decode_sv_int(val, v)) c.line_spacing_pct = static_cast<uint8_t>(std::clamp(v, 100, 180)); return; }
+        if (key == "letter_spacing_px") { if (json_decode_sv_int(val, v)) c.letter_spacing_px = static_cast<uint8_t>(std::clamp(v, 0, 4)); return; }
+        if (key == "word_spacing") { if (json_decode_sv_int(val, v)) c.word_spacing = static_cast<uint8_t>(std::clamp(v, 0, 2)); return; }
+        if (key == "margin_px") { if (json_decode_sv_int(val, v)) c.margin_px = static_cast<uint8_t>(std::clamp(v, 12, 68)); return; }
+        if (key == "margin_y_px") { if (json_decode_sv_int(val, v)) c.margin_y_px = static_cast<uint8_t>(std::clamp(v, 8, 48)); return; }
+        if (key == "weight_boost") {
+            if (json_decode_sv_int(val, v)) {
+                c.weight_boost = static_cast<uint8_t>((v > 5) ? std::clamp(v / 9, 0, 5) : std::clamp(v, 0, 5));
+            }
+            return;
+        }
+        if (key == "anti_aliasing") { if (json_decode_sv_int(val, v)) c.anti_aliasing = (v != 0); return; }
+        if (key == "contrast") { if (json_decode_sv_int(val, v)) c.contrast = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "text_align") { if (json_decode_sv_int(val, v)) { has_text_align = true; c.text_align = static_cast<uint8_t>(std::clamp(v, 0, 3)); } return; }
+        if (key == "justified") { if (json_decode_sv_int(val, v)) justified_val = (v != 0) ? 1 : 0; return; }
+        if (key == "first_line_indent") { if (json_decode_sv_int(val, v)) c.first_line_indent = (v != 0); return; }
+        if (key == "paragraph_spacing") { if (json_decode_sv_int(val, v)) c.paragraph_spacing = (v != 0); return; }
+        if (key == "para_spacing_px") { if (json_decode_sv_int(val, v)) c.para_spacing_px = static_cast<uint8_t>(std::clamp(v, 0, 36)); return; }
+        if (key == "dark_mode") { if (json_decode_sv_int(val, v)) c.dark_mode = (v != 0); return; }
+        if (key == "ruled_lines") { if (json_decode_sv_int(val, v)) c.ruled_lines = static_cast<uint8_t>(std::clamp(v, 0, 2)); return; }
+        if (key == "page_frame") { if (json_decode_sv_int(val, v)) c.page_frame = static_cast<uint8_t>(std::clamp(v, 0, 2)); return; }
+        if (key == "landscape_mode") { if (json_decode_sv_int(val, v)) c.landscape_mode = (v != 0); return; }
+        if (key == "touch_zone_mode") { if (json_decode_sv_int(val, v)) c.touch_zone_mode = static_cast<uint8_t>(std::clamp(v, 0, 2)); return; }
+        if (key == "next_on_left") { if (json_decode_sv_int(val, v)) c.next_on_left = (v != 0); return; }
+        if (key == "volume_keys_turn") { if (json_decode_sv_int(val, v)) c.volume_keys_turn = (v != 0); return; }
+        if (key == "hold_keep_turning") { if (json_decode_sv_int(val, v)) c.hold_keep_turning = (v != 0); return; }
+        if (key == "auto_turn_sec") { if (json_decode_sv_int(val, v)) c.auto_turn_sec = static_cast<uint8_t>(std::clamp(v, 0, 120)); return; }
+        if (key == "page_peek_enabled") { if (json_decode_sv_int(val, v)) c.page_peek_enabled = (v != 0); return; }
+        if (key == "page_peek_target") { if (json_decode_sv_int(val, v)) c.page_peek_target = static_cast<uint8_t>(std::clamp(v, 0, 1)); return; }
+        if (key == "auto_move_finished") { if (json_decode_sv_int(val, v)) c.auto_move_finished = (v != 0); return; }
+        if (key == "orientation_auto") { if (json_decode_sv_int(val, v)) c.orientation_auto = (v != 0); return; }
+        if (key == "scheduled_sync_enabled") { if (json_decode_sv_int(val, v)) c.scheduled_sync_enabled = (v != 0); return; }
+        if (key == "scheduled_sync_hour") { if (json_decode_sv_int(val, v)) c.scheduled_sync_hour = static_cast<uint8_t>(std::clamp(v, 0, 23)); return; }
+        if (key == "scheduled_sync_min") { if (json_decode_sv_int(val, v)) c.scheduled_sync_min = static_cast<uint8_t>(std::clamp(v, 0, 59)); return; }
+        if (key == "status_show_all") { if (json_decode_sv_int(val, v)) c.reader_status.show_all = (v != 0); return; }
+        if (key == "status_top_z") { if (json_decode_sv_str(val, st_top_csv)) has_st_top = true; return; }
+        if (key == "status_footer_z") { if (json_decode_sv_str(val, st_foot_csv)) has_st_foot = true; return; }
+        if (key == "status_progress_line") { if (json_decode_sv_int(val, v)) c.reader_status.progress_line = (v != 0); return; }
+        if (key == "status_style") { if (json_decode_sv_int(val, v)) c.reader_status.style = static_cast<uint8_t>(std::clamp(v, 0, 2)); return; }
+        if (key == "status_font_size") { if (json_decode_sv_int(val, v)) c.reader_status.font_size = static_cast<uint8_t>(std::clamp(v, 0, 1)); return; }
+        if (key == "library_grid_view") { if (json_decode_sv_int(val, v)) c.library_grid_view = (v != 0); return; }
+        if (key == "audio_grid_view") { if (json_decode_sv_int(val, v)) c.audio_grid_view = (v != 0); return; }
+        if (key == "audio_volume") { if (json_decode_sv_int(val, v)) c.audio_volume = static_cast<uint8_t>(std::clamp(v, 0, 100)); return; }
+        if (key == "swipe_gestures") { if (json_decode_sv_int(val, v)) c.swipe_gestures = (v != 0); return; }
+        if (key == "haptics_enabled") { if (json_decode_sv_int(val, v)) { has_haptics_legacy = true; haptics_legacy_val = (v != 0); } return; }
+        if (key == "button_haptics_enabled") { if (json_decode_sv_int(val, v)) { has_btn_haptics = true; c.button_haptics_enabled = (v != 0); } return; }
+        if (key == "touch_haptics_enabled") { if (json_decode_sv_int(val, v)) { has_touch_haptics = true; c.touch_haptics_enabled = (v != 0); } return; }
+        if (key == "haptic_strength") { if (json_decode_sv_int(val, v)) c.haptic_strength = static_cast<uint8_t>(std::clamp(v, 0, 3)); return; }
+        if (key == "shake_to_turn") { if (json_decode_sv_int(val, v)) c.shake_to_turn = (v != 0); return; }
+        if (key == "wifi_ssid") { json_decode_sv_str(val, c.wifi_ssid); return; }
+        if (key == "wifi_pass") { json_decode_sv_str(val, c.wifi_pass); return; }
+        if (key == "wifi_auto_off_sleep") { if (json_decode_sv_int(val, v)) c.wifi_auto_off_sleep = (v != 0); return; }
+        if (key == "bt_audio_paired_addr") { json_decode_sv_str(val, c.bt_audio_paired_addr); return; }
+        if (key == "bt_audio_paired_name") { json_decode_sv_str(val, c.bt_audio_paired_name); return; }
+        if (key == "ble_pager_paired_addr") { json_decode_sv_str(val, c.ble_pager_paired_addr); return; }
+        if (key == "ble_pager_paired_name") { json_decode_sv_str(val, c.ble_pager_paired_name); return; }
+        if (key == "ntp_auto_sync") { if (json_decode_sv_int(val, v)) c.ntp_auto_sync = (v != 0); return; }
+        if (key == "timezone_offset_hours") { if (json_decode_sv_int(val, v)) c.timezone_offset_hours = static_cast<int8_t>(std::clamp(v, -12, 14)); return; }
+        if (key == "clock_24h") { if (json_decode_sv_int(val, v)) c.clock_24h = (v != 0); return; }
+        if (key == "kosync_enabled") { if (json_decode_sv_int(val, v)) c.kosync_enabled = (v != 0); return; }
+        if (key == "kosync_url") { json_decode_sv_str(val, c.kosync_url); return; }
+        if (key == "kosync_user") { json_decode_sv_str(val, c.kosync_user); return; }
+        if (key == "kosync_pass") { json_decode_sv_str(val, c.kosync_pass); return; }
+        if (key == "kosync_match_filename") { if (json_decode_sv_int(val, v)) c.kosync_match_filename = (v != 0); return; }
+        if (key == "gdrive_folder_id") { json_decode_sv_str(val, c.gdrive_folder_id); return; }
+        if (key == "gdrive_folders") { if (json_decode_sv_str(val, gdf_ser)) has_gdf_ser = true; return; }
+        if (key == "gdrive_api_key") { json_decode_sv_str(val, c.gdrive_api_key); return; }
+        if (key == "gdrive_client_id") { json_decode_sv_str(val, c.gdrive_client_id); return; }
+        if (key == "gdrive_refresh_token") { json_decode_sv_str(val, c.gdrive_refresh_token); return; }
+        if (key == "paired_devices") { if (json_decode_sv_str(val, paired_ser)) has_paired_ser = true; return; }
+        if (key == "selected_wallpaper") { json_decode_sv_str(val, c.selected_wallpaper); return; }
+        if (key == "standby_timeout_sec") { if (json_decode_sv_int(val, v)) c.standby_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 3600)); return; }
+        if (key == "poweroff_timeout_min") { if (json_decode_sv_int(val, v)) c.poweroff_timeout_min = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 5, 1440)); return; }
+        if (key == "face_down_sleep") { if (json_decode_sv_int(val, v)) c.face_down_sleep = (v != 0); return; }
+        if (key == "fl_auto_off") { if (json_decode_sv_int(val, v)) c.fl_auto_off = (v != 0); return; }
+        if (key == "fl_timeout_sec") { if (json_decode_sv_int(val, v)) c.fl_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 1800)); return; }
+        if (key == "fl_keep_on_reading") { if (json_decode_sv_int(val, v)) c.fl_keep_on_reading = (v != 0); return; }
+        if (key == "cpu_mode") { if (json_decode_sv_int(val, v)) c.cpu_mode = static_cast<CpuPowerMode>(std::clamp(v, 0, 1)); return; }
+        if (key == "charge_limit_ma") { if (json_decode_sv_int(val, v)) c.charge_limit_ma = (v <= 500) ? 500 : 1000; return; }
+        if (key == "daily_goal_min") { if (json_decode_sv_int(val, v)) c.daily_goal_min = static_cast<uint16_t>(std::clamp(v, 5, 240)); return; }
+        if (key == "yearly_book_goal") { if (json_decode_sv_int(val, v)) c.yearly_book_goal = static_cast<uint16_t>(std::clamp(v, 1, 365)); return; }
+        if (key == "drawer_order") { if (json_decode_sv_str(val, csv_order)) has_order = true; return; }
+        if (key == "drawer_hidden") { if (json_decode_sv_str(val, csv_hidden)) has_hidden = true; return; }
+        if (key == "current_book_path") { json_decode_sv_str(val, c.current_book_path); return; }
+    });
+
     if (cfg_ver < 3) {
         c.one_flash_nav = false;
-    } else if (extract_int(j, "one_flash_nav", v)) {
-        c.one_flash_nav = (v != 0);
+    } else if (has_one_flash) {
+        c.one_flash_nav = one_flash_raw;
     }
-    if (extract_int(j, "ui_wave_anim", v)) c.ui_wave_anim = (v != 0);
-    if (extract_int(j, "reader_wave_anim", v)) c.reader_wave_anim = (v != 0);
-    if (extract_int(j, "image_contrast", v)) c.image_contrast = static_cast<uint8_t>(std::clamp(v, 0, 10));
-    if (extract_int(j, "vcom_auto", v)) c.vcom_auto = (v != 0);
-    if (extract_int(j, "vcom_mv", v)) c.vcom_mv = static_cast<int16_t>(std::clamp(v, -2400, -1200));
-    if (extract_int(j, "epd_rail_autocut", v)) c.epd_rail_autocut = (v != 0);
-    if (extract_int(j, "sleep_style", v)) c.sleep_style = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    if (extract_int(j, "lock_show_clock", v)) c.lock_show_clock = (v != 0);
-    if (extract_int(j, "lock_show_progress", v)) c.lock_show_progress = (v != 0);
-    if (extract_int(j, "lock_show_owner", v)) c.lock_show_owner = (v != 0);
-    if (extract_int(j, "lock_show_battery", v)) c.lock_show_battery = (v != 0);
-    extract_str(j, "owner_info", c.owner_info);
-    extract_str(j, "owner_name", c.owner_name);
-    extract_str(j, "owner_contact", c.owner_contact);
-    extract_str(j, "owner_message", c.owner_message);
-    if (extract_int(j, "wallpaper_grid_view", v)) c.wallpaper_grid_view = (v != 0);
-    extract_str(j, "ui_font", c.ui_font);
-    if (extract_int(j, "system_font_weight", v)) c.system_font_weight = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    if (extract_int(j, "system_font_contrast", v)) c.system_font_contrast = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    extract_str(j, "reading_font", c.reading_font);
-    if (extract_int(j, "reading_font_size", v)) c.reading_font_size = static_cast<uint8_t>(std::clamp(v, 18, 44));
-    if (extract_int(j, "line_spacing_pct", v)) c.line_spacing_pct = static_cast<uint8_t>(std::clamp(v, 100, 180));
-    if (extract_int(j, "letter_spacing_px", v)) c.letter_spacing_px = static_cast<uint8_t>(std::clamp(v, 0, 4));
-    if (extract_int(j, "word_spacing", v)) c.word_spacing = static_cast<uint8_t>(std::clamp(v, 0, 2));
-    if (extract_int(j, "margin_px", v)) c.margin_px = static_cast<uint8_t>(std::clamp(v, 12, 68));
-    if (extract_int(j, "margin_y_px", v)) c.margin_y_px = static_cast<uint8_t>(std::clamp(v, 8, 48));
-    if (extract_int(j, "weight_boost", v)) {
-        // Backwards-compatible migration from old 0..45 scale to 0..5 weight level
-        c.weight_boost = static_cast<uint8_t>((v > 5) ? std::clamp(v / 9, 0, 5) : std::clamp(v, 0, 5));
+    if (!has_text_align && justified_val >= 0) {
+        c.text_align = static_cast<uint8_t>(justified_val);
     }
-    if (extract_int(j, "anti_aliasing", v)) c.anti_aliasing = (v != 0);
-    if (extract_int(j, "contrast", v)) c.contrast = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    if (extract_int(j, "text_align", v)) {
-        c.text_align = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    } else if (extract_int(j, "justified", v)) {
-        c.text_align = (v != 0) ? 1 : 0;
+    if (has_st_top) c.reader_status.top = StatusBarConfig::parse_zones(st_top_csv, c.reader_status.top);
+    if (has_st_foot) c.reader_status.footer = StatusBarConfig::parse_zones(st_foot_csv, c.reader_status.footer);
+    if (has_haptics_legacy) {
+        if (!has_btn_haptics) c.button_haptics_enabled = haptics_legacy_val;
+        if (!has_touch_haptics) c.touch_haptics_enabled = haptics_legacy_val;
     }
-    if (extract_int(j, "first_line_indent", v)) c.first_line_indent = (v != 0);
-    if (extract_int(j, "paragraph_spacing", v)) c.paragraph_spacing = (v != 0);
-    if (extract_int(j, "para_spacing_px", v)) c.para_spacing_px = static_cast<uint8_t>(std::clamp(v, 0, 36));
-    if (extract_int(j, "dark_mode", v)) c.dark_mode = (v != 0);
-    if (extract_int(j, "ruled_lines", v)) c.ruled_lines = static_cast<uint8_t>(std::clamp(v, 0, 2));
-    if (extract_int(j, "page_frame", v)) c.page_frame = static_cast<uint8_t>(std::clamp(v, 0, 2));
-    if (extract_int(j, "landscape_mode", v)) c.landscape_mode = (v != 0);
-    if (extract_int(j, "touch_zone_mode", v)) c.touch_zone_mode = static_cast<uint8_t>(std::clamp(v, 0, 2));
-    if (extract_int(j, "next_on_left", v)) c.next_on_left = (v != 0);
-    if (extract_int(j, "volume_keys_turn", v)) c.volume_keys_turn = (v != 0);
-    if (extract_int(j, "hold_keep_turning", v)) c.hold_keep_turning = (v != 0);
-    if (extract_int(j, "auto_turn_sec", v)) c.auto_turn_sec = static_cast<uint8_t>(std::clamp(v, 0, 120));
-    if (extract_int(j, "page_peek_enabled", v)) c.page_peek_enabled = (v != 0);
-    if (extract_int(j, "page_peek_target", v)) c.page_peek_target = static_cast<uint8_t>(std::clamp(v, 0, 1));
-    if (extract_int(j, "auto_move_finished", v)) c.auto_move_finished = (v != 0);
-    if (extract_int(j, "orientation_auto", v)) c.orientation_auto = (v != 0);
-    if (extract_int(j, "scheduled_sync_enabled", v)) c.scheduled_sync_enabled = (v != 0);
-    if (extract_int(j, "scheduled_sync_hour", v)) c.scheduled_sync_hour = static_cast<uint8_t>(std::clamp(v, 0, 23));
-    if (extract_int(j, "scheduled_sync_min", v)) c.scheduled_sync_min = static_cast<uint8_t>(std::clamp(v, 0, 59));
-    if (extract_int(j, "status_show_all", v)) c.reader_status.show_all = (v != 0);
-    std::string st_csv;
-    if (extract_str(j, "status_top_z", st_csv)) {
-        c.reader_status.top = StatusBarConfig::parse_zones(st_csv, c.reader_status.top);
-    }
-    if (extract_str(j, "status_footer_z", st_csv)) {
-        c.reader_status.footer = StatusBarConfig::parse_zones(st_csv, c.reader_status.footer);
-    }
-    if (extract_int(j, "status_progress_line", v)) c.reader_status.progress_line = (v != 0);
-    if (extract_int(j, "status_style", v)) c.reader_status.style = static_cast<uint8_t>(std::clamp(v, 0, 2));
-    if (extract_int(j, "status_font_size", v)) c.reader_status.font_size = static_cast<uint8_t>(std::clamp(v, 0, 1));
-    if (extract_int(j, "library_grid_view", v)) c.library_grid_view = (v != 0);
-    if (extract_int(j, "audio_grid_view", v)) c.audio_grid_view = (v != 0);
-    if (extract_int(j, "audio_volume", v)) c.audio_volume = static_cast<uint8_t>(std::clamp(v, 0, 100));
-    if (extract_int(j, "swipe_gestures", v)) c.swipe_gestures = (v != 0);
-    if (extract_int(j, "haptics_enabled", v)) {
-        const bool en = (v != 0);
-        c.haptics_enabled = en;
-        c.button_haptics_enabled = en;
-        c.touch_haptics_enabled = en;
-    }
-    if (extract_int(j, "button_haptics_enabled", v)) c.button_haptics_enabled = (v != 0);
-    if (extract_int(j, "touch_haptics_enabled", v)) c.touch_haptics_enabled = (v != 0);
     c.haptics_enabled = (c.button_haptics_enabled || c.touch_haptics_enabled);
-    if (extract_int(j, "haptic_strength", v)) c.haptic_strength = static_cast<uint8_t>(std::clamp(v, 0, 3));
-    if (extract_int(j, "shake_to_turn", v)) c.shake_to_turn = (v != 0);
-    extract_str(j, "wifi_ssid", c.wifi_ssid);
-    extract_str(j, "wifi_pass", c.wifi_pass);
     if (c.wifi_ssid.size() > 32) c.wifi_ssid.resize(32);
     if (c.wifi_pass.size() > 63) c.wifi_pass.resize(63);
-    if (extract_int(j, "wifi_auto_off_sleep", v)) c.wifi_auto_off_sleep = (v != 0);
-    extract_str(j, "bt_audio_paired_addr", c.bt_audio_paired_addr);
-    extract_str(j, "bt_audio_paired_name", c.bt_audio_paired_name);
-    extract_str(j, "ble_pager_paired_addr", c.ble_pager_paired_addr);
-    extract_str(j, "ble_pager_paired_name", c.ble_pager_paired_name);
-    if (extract_int(j, "ntp_auto_sync", v)) c.ntp_auto_sync = (v != 0);
-    if (extract_int(j, "timezone_offset_hours", v)) c.timezone_offset_hours = static_cast<int8_t>(std::clamp(v, -12, 14));
-    if (extract_int(j, "clock_24h", v)) c.clock_24h = (v != 0);
-    if (extract_int(j, "kosync_enabled", v)) c.kosync_enabled = (v != 0);
-    extract_str(j, "kosync_url", c.kosync_url);
-    extract_str(j, "kosync_user", c.kosync_user);
-    extract_str(j, "kosync_pass", c.kosync_pass);
-    if (extract_int(j, "kosync_match_filename", v)) c.kosync_match_filename = (v != 0);
-    extract_str(j, "gdrive_folder_id", c.gdrive_folder_id);
-    std::string gdf_ser;
-    if (extract_str(j, "gdrive_folders", gdf_ser)) {
+    if (has_gdf_ser) {
         c.gdrive_folders.clear();
         size_t pos = 0;
         while (!gdf_ser.empty() && pos < gdf_ser.size()) {
@@ -377,11 +418,7 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     if (c.gdrive_folders.empty() && !c.gdrive_folder_id.empty()) {
         c.add_gdrive_folder("Google Drive", c.gdrive_folder_id);
     }
-    extract_str(j, "gdrive_api_key", c.gdrive_api_key);
-    extract_str(j, "gdrive_client_id", c.gdrive_client_id);
-    extract_str(j, "gdrive_refresh_token", c.gdrive_refresh_token);
-    std::string paired_ser;
-    if (extract_str(j, "paired_devices", paired_ser)) {
+    if (has_paired_ser) {
         parse_paired_devices(paired_ser, c);
     }
     bool migrated_secrets = false;
@@ -407,27 +444,8 @@ bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     }
     if (c.wifi_pass.size() > 63) c.wifi_pass.resize(63);
 #endif
-    extract_str(j, "selected_wallpaper", c.selected_wallpaper);
-    if (extract_int(j, "standby_timeout_sec", v)) {
-        c.standby_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 3600));
-    }
-    if (extract_int(j, "poweroff_timeout_min", v)) {
-        c.poweroff_timeout_min = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 5, 1440));
-    }
-    if (extract_int(j, "face_down_sleep", v)) c.face_down_sleep = (v != 0);
-    if (extract_int(j, "fl_auto_off", v)) c.fl_auto_off = (v != 0);
-    if (extract_int(j, "fl_timeout_sec", v)) {
-        c.fl_timeout_sec = (v <= 0) ? 0 : static_cast<uint16_t>(std::clamp(v, 30, 1800));
-    }
-    if (extract_int(j, "fl_keep_on_reading", v)) c.fl_keep_on_reading = (v != 0);
-    if (extract_int(j, "cpu_mode", v)) c.cpu_mode = static_cast<CpuPowerMode>(std::clamp(v, 0, 1));
-    if (extract_int(j, "charge_limit_ma", v)) c.charge_limit_ma = (v <= 500) ? 500 : 1000;
-    if (extract_int(j, "daily_goal_min", v)) c.daily_goal_min = static_cast<uint16_t>(std::clamp(v, 5, 240));
-    if (extract_int(j, "yearly_book_goal", v)) c.yearly_book_goal = static_cast<uint16_t>(std::clamp(v, 1, 365));
-    std::string csv_tmp;
-    if (extract_str(j, "drawer_order", csv_tmp)) split_csv(csv_tmp, c.drawer_order);
-    if (extract_str(j, "drawer_hidden", csv_tmp)) split_csv(csv_tmp, c.drawer_hidden);
-    extract_str(j, "current_book_path", c.current_book_path);
+    if (has_order) split_csv(csv_order, c.drawer_order);
+    if (has_hidden) split_csv(csv_hidden, c.drawer_hidden);
     if (cfg_ver < 4 || migrated_secrets) {
         save_device_config(settings_dir, c);
     }

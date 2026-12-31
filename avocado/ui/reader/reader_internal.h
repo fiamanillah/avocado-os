@@ -17,7 +17,6 @@ namespace fs = std::filesystem;
 namespace avocado {
 
 inline lv_color_t rc_paper(bool dark = false) { return ui::paper(dark); }
-inline lv_color_t rc_card(bool dark = false) { return ui::card(dark); }
 inline lv_color_t rc_rule(bool dark = false) { return ui::rule(dark); }
 inline lv_color_t rc_muted(bool dark = false) { return ui::muted(dark); }
 inline lv_color_t rc_ink(bool dark = false) { return ui::ink(dark); }

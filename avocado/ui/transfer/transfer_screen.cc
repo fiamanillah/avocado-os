@@ -255,9 +255,16 @@ void AvocadoApp::render_transfer() {
                         std::lock_guard<std::mutex> lk(a->cfg_snap_mu_);
                         a->companion_cfg_snapshot_.paired_devices.clear();
                         a->companion_forget_pending_ = false;
+                        a->web_drop_.set_trusted_tokens({});
+                    }
+                    {
+                        std::lock_guard<std::mutex> ilk(a->incoming_mu_);
+                        a->incoming_cfg_.erase(
+                            std::remove_if(a->incoming_cfg_.begin(), a->incoming_cfg_.end(),
+                                           [](const auto& kv) { return kv.first == "__pair_device__"; }),
+                            a->incoming_cfg_.end());
                     }
                     a->cfg_.paired_devices.clear();
-                    a->web_drop_.set_trusted_tokens({});
                     a->mark_config_dirty();
                     a->save_config_now();
                     a->show_screen(ScreenId::Transfer, -1, false);

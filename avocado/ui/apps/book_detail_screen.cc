@@ -90,9 +90,13 @@ void AvocadoApp::book_detail_open_rename() {
 
         const std::string old_str = old_path.string();
         const std::string new_str = new_path.string();
-        progress_store_.rename_record(old_str, new_str);
-        library_index_.remove_entry(old_str);
-        BookMeta nm = library_index_.refresh_file(new_str);
+        BookMeta nm;
+        {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            progress_store_.rename_record(old_str, new_str);
+            library_index_.remove_entry(old_str);
+            nm = library_index_.refresh_file(new_str);
+        }
         library_cache_valid_ = false;
         if (cfg_.current_book_path == old_str) {
             cfg_.current_book_path = new_str;
@@ -228,7 +232,10 @@ void AvocadoApp::book_detail_toggle_finished() {
         stats_store_.save();
         detail_status_ = "Marked as Finished (100%).";
     }
-    progress_store_.save(detail_book_path_, bp);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.save(detail_book_path_, bp);
+    }
     BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
@@ -252,7 +259,10 @@ void AvocadoApp::book_detail_toggle_finished() {
 void AvocadoApp::book_detail_reset_progress() {
     if (detail_book_path_.empty()) return;
     BookProgress bp;
-    progress_store_.load(detail_book_path_, bp);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.load(detail_book_path_, bp);
+    }
     bp.book_path = detail_book_path_;
     bp.chapter_idx = 0;
     bp.page_idx = 0;
@@ -261,7 +271,10 @@ void AvocadoApp::book_detail_reset_progress() {
     bp.finish_prompted = false;
     bp.reading_seconds = 0;
     bp.updated_ts = 0;
-    progress_store_.save(detail_book_path_, bp);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.save(detail_book_path_, bp);
+    }
     BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
@@ -298,8 +311,11 @@ void AvocadoApp::book_detail_delete() {
         show_screen(ScreenId::BookDetail, -1, false);
         return;
     }
-    progress_store_.remove_record_and_sdr(target);
-    library_index_.remove_entry(target);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.remove_record_and_sdr(target);
+        library_index_.remove_entry(target);
+    }
     library_cache_valid_ = false;
     sync_rev_.fetch_add(1, std::memory_order_relaxed);
     if (cfg_.current_book_path == target ||
@@ -440,8 +456,7 @@ void AvocadoApp::render_book_detail() {
     lv_obj_t* tl = make_ui_text(tbox, title.c_str(), f_title(), ac_ink(), kContentW - 228, 2, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_style_max_height(tl, 92, 0);
 
-    lv_obj_t* al = make_ui_text(tbox, author.c_str(), f_sm(), ac_muted(), kContentW - 228, 1, LV_TEXT_ALIGN_LEFT);
-    (void)al;
+    make_ui_text(tbox, author.c_str(), f_sm(), ac_muted(), kContentW - 228, 1, LV_TEXT_ALIGN_LEFT);
 
     // Bottom progress info + bar (includes total page count inline cleanly!)
     char ch_prog[64];

@@ -17,17 +17,23 @@ std::vector<GDriveFile> GDriveClient::parse_files_json(const std::string& json) 
     if (lb == std::string::npos || lb >= json.size() || json[lb] != '[') return out;
 
     json_for_each_object(json, lb + 1, [&](std::string_view sv) {
-        std::string item(sv);
         GDriveFile f;
-        json_extract_str(item, "id", f.id);
-        json_extract_str(item, "name", f.name);
-        json_extract_str(item, "mimeType", f.mime_type);
-        std::string sz_str;
-        if (json_extract_str(item, "size", sz_str)) {
-            f.size_bytes = std::strtoull(sz_str.c_str(), nullptr, 10);
-        } else {
-            json_extract_u64(item, "size", f.size_bytes);
-        }
+        json_for_each_kv(sv, [&](std::string_view k, std::string_view v) {
+            if (k == "id") {
+                json_decode_sv_str(v, f.id);
+            } else if (k == "name") {
+                json_decode_sv_str(v, f.name);
+            } else if (k == "mimeType") {
+                json_decode_sv_str(v, f.mime_type);
+            } else if (k == "size") {
+                std::string sz_str;
+                if (json_decode_sv_str(v, sz_str)) {
+                    f.size_bytes = std::strtoull(sz_str.c_str(), nullptr, 10);
+                } else {
+                    json_decode_sv_u64(v, f.size_bytes);
+                }
+            }
+        });
         if (!f.id.empty() && !f.name.empty()) out.push_back(std::move(f));
     });
     return out;
@@ -154,10 +160,13 @@ bool GDriveClient::list_folder(Hal& hal, const std::string& folder_id,
     }
     std::sort(out.begin(), out.end(), [](const GDriveFile& a, const GDriveFile& b) {
         if (a.is_folder() != b.is_folder()) return a.is_folder() > b.is_folder();
-        std::string al = a.name, bl = b.name;
-        std::transform(al.begin(), al.end(), al.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::transform(bl.begin(), bl.end(), bl.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return al < bl;
+        const size_t n = std::min(a.name.size(), b.name.size());
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a.name[i])));
+            const unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b.name[i])));
+            if (ca != cb) return ca < cb;
+        }
+        return a.name.size() < b.name.size();
     });
     return true;
 }

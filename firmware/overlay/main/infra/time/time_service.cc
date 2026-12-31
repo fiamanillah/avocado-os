@@ -12,6 +12,7 @@ static const char* TAG = "TimeService";
 static std::mutex s_clock_mutex;
 static bool s_clock_ready = false;
 static bool s_auto_time = true;
+static int8_t s_rtc_utc_cached = -1;
 static uint64_t s_clock_revision = 0;
 
 // 将公历 UTC 日历换算为 Unix 秒，避免临时改写 TZ 环境。
@@ -60,9 +61,12 @@ static bool StoreRtcLocked() {
         ESP_LOGW(TAG, "system -> RTC calendar write failed (ready=%d)", rtc.IsReady());
         return false;
     }
-    Settings settings("clock", true);
-    if (!settings.GetBool("rtc_utc") && (!settings.SetBool("rtc_utc", true) || !settings.Commit())) {
-        return false;
+    if (s_rtc_utc_cached != 1) {
+        Settings settings("clock", true);
+        if (!settings.GetBool("rtc_utc") && (!settings.SetBool("rtc_utc", true) || !settings.Commit())) {
+            return false;
+        }
+        s_rtc_utc_cached = 1;
     }
     ESP_LOGI(TAG, "RTC <- system UTC %04d-%02d-%02d %02d:%02d:%02d", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
              utc.tm_hour, utc.tm_min, utc.tm_sec);
@@ -98,8 +102,14 @@ bool TimeServiceRestoreRtc() {
     const time_t civil_as_utc = CivilUtcToUnix(year, static_cast<unsigned>(month),
                                                static_cast<unsigned>(rtc_tm.tm_mday),
                                                rtc_tm.tm_hour, rtc_tm.tm_min, rtc_tm.tm_sec);
-    Settings clock_settings("clock");
-    const bool rtc_is_utc = clock_settings.GetBool("rtc_utc");
+    bool rtc_is_utc = false;
+    if (s_rtc_utc_cached >= 0) {
+        rtc_is_utc = (s_rtc_utc_cached == 1);
+    } else {
+        Settings clock_settings("clock");
+        rtc_is_utc = clock_settings.GetBool("rtc_utc");
+        s_rtc_utc_cached = rtc_is_utc ? 1 : 0;
+    }
     const time_t ts = rtc_is_utc ? civil_as_utc : (civil_as_utc - NtpServer::GetInstance().UtcOffset());
     if (ts < 0) {
         ESP_LOGW(TAG, "RTC -> system conversion failed epoch=%lld", static_cast<long long>(ts));

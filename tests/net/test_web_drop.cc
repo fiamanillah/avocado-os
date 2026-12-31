@@ -338,6 +338,14 @@ static void test_live_web_drop_api_and_security() {
         "\r\nContent-Length: " + std::to_string(sha_ota.size()) + "\r\n\r\n" + sha_ota);
     TEST_CHECK(bad_sha_resp.find("422") != std::string::npos);
 
+    // Malformed sha256 query param must also be rejected cleanly
+    std::string bad_qsha_resp = raw_http_send(
+        srv.port(),
+        "POST /api/ota?name=badq.bin&sha256=not_hex HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "X-Avocado-Token: " + srv.auth_token() +
+        "\r\nContent-Length: " + std::to_string(sha_ota.size()) + "\r\n\r\n" + sha_ota);
+    TEST_CHECK(bad_qsha_resp.find("400") != std::string::npos || bad_qsha_resp.find("422") != std::string::npos);
+
     // Traversal attempts (encoded slash & backslash) must be rejected
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     for (const char* bad_p : {"..%2F..%2Fetc%2Fpasswd", "..%5C..%5Cetc%5Cpasswd"}) {

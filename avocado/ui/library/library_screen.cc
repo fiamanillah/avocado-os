@@ -411,7 +411,7 @@ void AvocadoApp::update_library_footer_ui(const LibraryPageResult& page_res) {
     style_btn(library_next_btn_, page_res.has_next);
 }
 
-bool AvocadoApp::refresh_library_page_in_place(int /*delta*/) {
+bool AvocadoApp::refresh_library_page_in_place() {
     if (!library_cards_wrap_ || !library_sorted_valid_ || !library_query_matches_cache(library_query_)) {
         return false;
     }

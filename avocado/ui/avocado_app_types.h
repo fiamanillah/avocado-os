@@ -187,8 +187,6 @@ struct AsyncWifiConnectJob {
     bool from_saved = false;
     std::string ssid;
     std::string pass;
-    std::vector<WifiNetwork> scan_after;
-    bool did_scan_after = false;
     std::thread worker;
 };
 

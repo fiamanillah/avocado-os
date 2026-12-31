@@ -119,8 +119,7 @@ void apply_pill_btn_active(lv_obj_t* btn, bool active) {
     }
 }
 
-void AvocadoApp::update_reader_hub_stepper_in_place(uint8_t k, int filled_boxes, const std::string& val_txt) {
-    (void)filled_boxes;
+void AvocadoApp::update_reader_hub_stepper_in_place(uint8_t k, const std::string& val_txt) {
     if (k >= 3 || !reader_modal_backdrop_) return;
     if (reader_hub_vals_[k]) {
         lv_label_set_text(reader_hub_vals_[k], val_txt.c_str());
@@ -175,57 +174,6 @@ void AvocadoApp::update_reader_hub_dark_btn_in_place() {
             lv_obj_set_style_text_color(lb, fg, 0);
         }
     }
-}
-
-void AvocadoApp::reader_toggle_highlight_line(int line_idx) {
-    if (cur_page_ < 0 || cur_page_ >= static_cast<int>(cur_pages_.size())) return;
-    const auto& page = cur_pages_[static_cast<size_t>(cur_page_)];
-    if (line_idx < 0 || line_idx >= static_cast<int>(page.lines.size())) return;
-
-    auto& hls = book_prog_.highlights;
-    for (auto it = hls.begin(); it != hls.end(); ++it) {
-        if (it->chapter_idx == cur_chapter_ && it->page_idx == cur_page_ && it->line_idx == line_idx) {
-            hls.erase(it);
-            for (auto& slot : page_cache_) {
-                if (slot.chapter == cur_chapter_) {
-                    slot.chapter = -1;
-                    slot.page = -1;
-                    slot.pixels.clear();
-                    slot.words.clear();
-                }
-            }
-            clippings_dirty_ = true;
-            clippings_dirty_ms_ = last_tick_ms_;
-            save_current_progress();
-            BookProgressStore::export_koreader_sdr(book_.meta().path, book_prog_);
-            reader_toast_ = "Highlight removed";
-            if (!update_reader_in_place()) {
-                lv_obj_clean(root_);
-                render_reader();
-            }
-            return;
-        }
-    }
-
-    std::string text;
-    for (size_t i = 0; i < page.lines[static_cast<size_t>(line_idx)].words.size(); ++i) {
-        if (i) text.push_back(' ');
-        text += page.lines[static_cast<size_t>(line_idx)].words[i];
-    }
-    Highlight hl;
-    hl.chapter_idx = cur_chapter_;
-    hl.page_idx = cur_page_;
-    hl.line_idx = line_idx;
-    hl.text = std::move(text);
-    hl.created_ts = rtc_epoch_sec();
-    hls.push_back(std::move(hl));
-    clippings_dirty_ = true;
-    clippings_dirty_ms_ = last_tick_ms_;
-    progress_dirty_ms_ = last_tick_ms_;
-    save_current_progress();
-    reader_toast_ = "Highlight saved";
-    lv_obj_clean(root_);
-    render_reader();
 }
 
 void AvocadoApp::reader_run_kosync() {

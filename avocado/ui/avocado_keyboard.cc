@@ -10,7 +10,6 @@ namespace {
 inline constexpr int kStatusBarH = 62;
 
 inline lv_color_t kb_paper() { return lv_color_hex(0xFFFFFF); }
-inline lv_color_t kb_card() { return lv_color_hex(0xFFFFFF); }
 inline lv_color_t kb_rule() { return lv_color_hex(0x888888); }
 inline lv_color_t kb_muted() { return lv_color_hex(0x555555); }
 inline lv_color_t kb_ink() { return lv_color_hex(0x000000); }
@@ -49,8 +48,6 @@ void AvocadoKeyboard::open(const KeyboardConfig& cfg, const KeyboardFonts& fonts
 #endif
 #if LV_FONT_MONTSERRAT_24
     const lv_font_t* fmd = fonts_.ui_md ? fonts_.ui_md : &lv_font_montserrat_24;
-#elif LV_FONT_MONTSERRAT_28
-    const lv_font_t* fmd = fonts_.ui_md ? fonts_.ui_md : lv_font_get_default();
 #else
     const lv_font_t* fmd = fonts_.ui_md ? fonts_.ui_md : lv_font_get_default();
 #endif

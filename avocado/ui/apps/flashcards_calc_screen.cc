@@ -4,7 +4,6 @@ namespace avocado {
 
 void AvocadoApp::open_flashcards_app(bool practice_all) {
     vocab_store_.load();
-    flashcard_practice_all_ = practice_all;
     flashcard_revealed_ = false;
     flashcard_reviewed_session_ = 0;
     flashcard_queue_.clear();

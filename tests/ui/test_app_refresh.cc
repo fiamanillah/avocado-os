@@ -461,6 +461,18 @@ static void test_companion_settings_thread_safety() {
 
     TEST_CHECK(!bad_resp.load());
     TEST_CHECK(ok_count.load() == 200);
+
+    // POST /api/settings must ignore reserved internal __* keys (pairing state cannot be spoofed remotely)
+    int scode = 0;
+    std::string sctype, sbody;
+    TEST_CHECK(app.companion_api_request(
+        "POST", "/api/settings",
+        "__pair_device__=evil|phone|spoof\n__forget_paired__=1\nfl_brightness=37\n",
+        scode, sctype, sbody));
+    TEST_CHECK(scode == 200);
+    app.tick(20);
+    TEST_CHECK(app.config().frontlight.brightness == 37);
+    TEST_CHECK(app.config().paired_devices.empty());
 }
 
 static void test_separate_button_and_touch_haptics() {

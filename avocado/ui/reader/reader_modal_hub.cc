@@ -169,7 +169,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 a->cfg_.frontlight = fl;
                 a->hal_.set_frontlight(fl);
                 a->mark_config_dirty();
-                a->update_reader_hub_stepper_in_place(0, 0, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
+                a->update_reader_hub_stepper_in_place(0, std::to_string(fl.enabled ? fl.brightness : 0) + "%");
             } else if (k == 1) {
                 auto fl = a->hal_.get_frontlight();
                 if (code == 2) {
@@ -182,7 +182,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 a->cfg_.frontlight = fl;
                 a->hal_.set_frontlight(fl);
                 a->mark_config_dirty();
-                a->update_reader_hub_stepper_in_place(1, 0, std::to_string(fl.warmth) + "%");
+                a->update_reader_hub_stepper_in_place(1, std::to_string(fl.warmth) + "%");
             } else {
                 bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
                 auto& fs_ref = pb ? a->book_prog_.fmt.font_size : a->cfg_.reading_font_size;
@@ -192,7 +192,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 else if (code == 0) v = std::max(18, v - 2);
                 else v = std::min(44, v + 2);
                 fs_ref = static_cast<uint8_t>(v);
-                a->update_reader_hub_stepper_in_place(2, 0, std::to_string(fs_ref));
+                a->update_reader_hub_stepper_in_place(2, std::to_string(fs_ref));
                 if (pb) a->save_current_progress(); else a->mark_config_dirty();
                 a->schedule_reader_repaginate(220);
             }

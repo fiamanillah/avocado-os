@@ -63,6 +63,11 @@ void StarDict::close() {
         dict_fp_ = nullptr;
     }
     anchors_.clear();
+    cached_blk_off_ = UINT64_MAX;
+    cached_blk_.clear();
+    cached_dz_idx_ = SIZE_MAX;
+    cached_dz_uncomp_.clear();
+    cached_dz_comp_.clear();
     dz_chunk_offsets_.clear();
     dz_chunk_sizes_.clear();
     bookname_.clear();
@@ -150,7 +155,9 @@ bool StarDict::open(const std::string& ifo_path) {
         return buf_len >= need;
     };
 
-    anchors_.reserve((word_count_ / kStride) + 16);
+    const uint64_t max_possible_entries = idx_size_ / (1u + tail_bytes);
+    const uint64_t est_entries = (word_count_ > 0) ? std::min<uint64_t>(word_count_, max_possible_entries) : max_possible_entries;
+    anchors_.reserve(static_cast<size_t>(std::min<uint64_t>((est_entries / kStride) + 16u, 131072u)));
     while (file_pos < idx_size_) {
         if (!ensure_bytes(256) && buf_len == buf_pos) break;
         const uint8_t* nul = static_cast<const uint8_t*>(
@@ -169,7 +176,10 @@ bool StarDict::open(const std::string& ifo_path) {
 
         if ((count % kStride) == 0) {
             std::string w(reinterpret_cast<const char*>(buf.data() + buf_pos), wlen);
-            anchors_.push_back({to_lower_ascii(w), file_pos});
+            for (char& ch : w) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            anchors_.push_back({std::move(w), file_pos});
         }
         buf_pos += entry_len;
         file_pos += entry_len;
@@ -232,7 +242,9 @@ bool StarDict::parse_dictzip_header() {
     if (flg & 0x10) skip_zstr();
     if (flg & 0x02) std::fseek(dict_fp_, 2, SEEK_CUR);
 
-    dz_data_offset_ = static_cast<uint64_t>(std::ftell(dict_fp_));
+    const long data_off = std::ftell(dict_fp_);
+    if (data_off < 0) return false;
+    dz_data_offset_ = static_cast<uint64_t>(data_off);
     return true;
 }
 
@@ -244,27 +256,48 @@ bool StarDict::read_dictzip_range(uint64_t offset, uint32_t size, std::string& o
     if (last_chunk >= dz_chunk_offsets_.size()) return false;
 
     std::string inflated;
-    std::vector<uint8_t> comp;
-    std::vector<uint8_t> uncomp(dz_chunk_len_ + 64);
-
     for (size_t c = first_chunk; c <= last_chunk; ++c) {
-        uint16_t csz = dz_chunk_sizes_[c];
-        comp.resize(csz);
-        if (std::fseek(dict_fp_, static_cast<long>(dz_data_offset_ + dz_chunk_offsets_[c]), SEEK_SET) != 0 ||
-            std::fread(comp.data(), 1, csz, dict_fp_) != csz) {
-            return false;
+        if (cached_dz_idx_ != c) {
+            uint16_t csz = dz_chunk_sizes_[c];
+            cached_dz_comp_.resize(csz);
+            if (std::fseek(dict_fp_, static_cast<long>(dz_data_offset_ + dz_chunk_offsets_[c]), SEEK_SET) != 0 ||
+                std::fread(cached_dz_comp_.data(), 1, csz, dict_fp_) != csz) {
+                cached_dz_idx_ = SIZE_MAX;
+                return false;
+            }
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                cached_dz_idx_ = SIZE_MAX;
+                return false;
+            }
+            cached_dz_uncomp_.clear();
+            uint8_t step_buf[4096];
+            zs.next_in = cached_dz_comp_.data();
+            zs.avail_in = csz;
+            int zrc = Z_OK;
+            for (;;) {
+                zs.next_out = step_buf;
+                zs.avail_out = static_cast<uInt>(sizeof(step_buf));
+                zrc = inflate(&zs, Z_SYNC_FLUSH);
+                const size_t have = sizeof(step_buf) - zs.avail_out;
+                if (have > 0) cached_dz_uncomp_.append(reinterpret_cast<const char*>(step_buf), have);
+                if (zrc != Z_OK || zs.avail_out != 0) break;
+            }
+            inflateEnd(&zs);
+            if (zrc != Z_OK && zrc != Z_STREAM_END) {
+                cached_dz_idx_ = SIZE_MAX;
+                cached_dz_uncomp_.clear();
+                return false;
+            }
+            cached_dz_idx_ = c;
         }
-        z_stream zs{};
-        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
-        zs.next_in = comp.data();
-        zs.avail_in = csz;
-        zs.next_out = uncomp.data();
-        zs.avail_out = static_cast<uInt>(uncomp.size());
-        int zrc = inflate(&zs, Z_SYNC_FLUSH);
-        size_t got = zs.total_out;
-        inflateEnd(&zs);
-        if (zrc != Z_OK && zrc != Z_STREAM_END) return false;
-        inflated.append(reinterpret_cast<const char*>(uncomp.data()), got);
+        if (first_chunk == last_chunk) {
+            size_t start_in_first = static_cast<size_t>(offset - static_cast<uint64_t>(first_chunk) * dz_chunk_len_);
+            if (start_in_first + size > cached_dz_uncomp_.size()) return false;
+            out = cached_dz_uncomp_.substr(start_in_first, size);
+            return true;
+        }
+        inflated.append(cached_dz_uncomp_);
     }
 
     size_t start_in_first = static_cast<size_t>(offset - static_cast<uint64_t>(first_chunk) * dz_chunk_len_);
@@ -303,11 +336,18 @@ bool StarDict::lookup_exact(const std::string& lower_key, DictEntry& out) const 
         end_off = std::min(idx_size_, start_off + 65536u);
     }
 
-    std::vector<uint8_t> block(static_cast<size_t>(end_off - start_off));
-    if (std::fseek(idx_fp_, static_cast<long>(start_off), SEEK_SET) != 0 ||
-        std::fread(block.data(), 1, block.size(), idx_fp_) != block.size()) {
-        return false;
+    if (cached_blk_off_ != start_off) {
+        const size_t blk_sz = static_cast<size_t>(end_off - start_off);
+        cached_blk_.resize(blk_sz);
+        if (std::fseek(idx_fp_, static_cast<long>(start_off), SEEK_SET) != 0 ||
+            std::fread(cached_blk_.data(), 1, blk_sz, idx_fp_) != blk_sz) {
+            cached_blk_off_ = UINT64_MAX;
+            cached_blk_.clear();
+            return false;
+        }
+        cached_blk_off_ = start_off;
     }
+    const auto& block = cached_blk_;
 
     const size_t tail_bytes = offset_64bit_ ? 12 : 8;
     size_t p = 0;
