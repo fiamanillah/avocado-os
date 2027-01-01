@@ -759,9 +759,18 @@ void AvocadoApp::tick(uint32_t now_ms) {
                     update_reader_footer_only();
                 } else {
                     sync_datetime_ui_if_open();
+                    if (screen_ == ScreenId::Home) {
+                        update_home_prayer_banner();
+                    }
                 }
             }
         }
+    }
+    if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty() && !hal_.epd_busy() &&
+        (last_plugin_tick_ms_ == 0 || now_ms < last_plugin_tick_ms_ ||
+         (now_ms - last_plugin_tick_ms_) >= 250u)) {
+        last_plugin_tick_ms_ = now_ms;
+        hal_.tick_plugin();
     }
     // Real-time battery & charger refresh every 60s while awake (including Reader so footer % stays fresh)
     if (screen_ != ScreenId::Sleep && !hal_.epd_busy() &&

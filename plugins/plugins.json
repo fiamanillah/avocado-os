@@ -18,7 +18,17 @@
       "icon": "tasks",
       "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-app.elf",
       "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-manifest.json",
-      "sha256": "d0769a2d9b275f49365eec46ab942290217a783f51cca7f69e893440650721e9"
+      "sha256": "365e14a75afbc5cd750b9f3493b726cdbb0f3182ad1a752dea2b95f5e76f0d5d"
+    },
+    {
+      "id": "prayer",
+      "name": "Prayer Times",
+      "version": "1.0.0",
+      "description": "Offline Hanafi prayer schedule & countdown for 64 BD Zilas",
+      "icon": "moon",
+      "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/prayer-app.elf",
+      "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/prayer-manifest.json",
+      "sha256": "f5e1f69ede2913ec6628207b7cbdd6e8307faacf5a54747d7c6935d07228017e"
     }
   ]
 }

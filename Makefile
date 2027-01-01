@@ -93,6 +93,7 @@ UI_SRCS := \
 	avocado/ui/apps/stats_screen.cc \
 	avocado/ui/apps/book_detail_screen.cc \
 	avocado/ui/apps/flashcards_calc_screen.cc \
+	avocado/ui/apps/plugin_lvgl_host.cc \
 	avocado/ui/display/display_settings_screen.cc \
 	avocado/ui/display/lockscreen_wallpaper_screen.cc \
 	avocado/ui/display/fonts_settings_screen.cc \
@@ -101,7 +102,7 @@ UI_SRCS := \
 	avocado/ui/settings/settings_keys_owner.cc \
 	avocado/ui/settings/settings_system.cc
 
-AVOCADO_SRCS := $(CORE_SRCS) $(EPUB_SRCS) $(ENGINE_OTHER_SRCS) $(UI_SRCS) simulator/main_sim.cc
+AVOCADO_SRCS := $(CORE_SRCS) $(EPUB_SRCS) $(ENGINE_OTHER_SRCS) $(UI_SRCS) simulator/main_sim.cc simulator/sim_plugins.cc
 AVOCADO_OBJS := $(patsubst %.cc,$(BUILD_DIR)/%.o,$(AVOCADO_SRCS))
 
 SIM_BIN := $(BUILD_DIR)/avocado-sim
@@ -136,7 +137,7 @@ sim: $(SIM_BIN)
 
 $(SIM_BIN): $(LVGL_OBJS) $(AVOCADO_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) -o $@ $^ $(PKG_LIBS) -lm -lpthread
+	$(CXX) -o $@ $^ $(PKG_LIBS) -lm -lpthread -ldl
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -203,12 +204,12 @@ $(BUILD_DIR)/tests/test_keyboard: tests/ui/test_keyboard.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-APP_LIB_OBJS := $(filter-out $(BUILD_DIR)/simulator/main_sim.o,$(AVOCADO_OBJS))
+APP_LIB_OBJS := $(filter-out $(BUILD_DIR)/simulator/main_sim.o $(BUILD_DIR)/simulator/sim_plugins.o,$(AVOCADO_OBJS))
 $(BUILD_DIR)/tests/test_app_refresh: $(LVGL_OBJS) $(APP_LIB_OBJS) tests/ui/test_app_refresh.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(PKG_LIBS) -lm -lpthread
 
-$(BUILD_DIR)/tests/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c
+$(BUILD_DIR)/tests/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c plugins/prayer/prayer.c plugins/prayer/prayer_calc.h plugins/prayer/bd_zilas.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ tests/ui/test_plugins.cc
 
@@ -295,7 +296,7 @@ $(BUILD_DIR)/asan/test_keyboard: tests/ui/test_keyboard.cc
 $(BUILD_DIR)/asan/test_app_refresh: $(LVGL_OBJS) $(ASAN_APP_OBJS) tests/ui/test_app_refresh.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ $(PKG_LIBS) -lm -lpthread
-$(BUILD_DIR)/asan/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c
+$(BUILD_DIR)/asan/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c plugins/prayer/prayer.c plugins/prayer/prayer_calc.h plugins/prayer/bd_zilas.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ tests/ui/test_plugins.cc
 

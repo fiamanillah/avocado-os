@@ -21,6 +21,11 @@ public:
     explicit CountingHal(std::string root) : sd_root_(std::move(root)) {}
 
     std::string sd_root() const override { return sd_root_; }
+    avocado::RtcDateTime get_time() const override {
+        return use_custom_time ? custom_time : avocado::test::StubHal::get_time();
+    }
+    bool use_custom_time = false;
+    avocado::RtcDateTime custom_time{};
 
     void request_full_refresh() override { ++full_refresh_calls; }
     void request_clean_full_refresh() override {
@@ -1788,6 +1793,68 @@ static void test_highlight_reflow_and_white_screen_guards() {
     TEST_CHECK(app.reader_word_count() >= 5);
 }
 
+static void test_plugin_entry_validation_and_home_prayer() {
+    avocado::test::TempDir tmp("avocado_test_home_prayer");
+    reset_lvgl_layers();
+
+    // 1. PluginManager::install_files falls back/rejects non-.elf entry like manifest.json or data.tsv
+    std::string elf_bytes(64, '\0');
+    elf_bytes[0] = 0x7F; elf_bytes[1] = 'E'; elf_bytes[2] = 'L'; elf_bytes[3] = 'F';
+    elf_bytes[4] = 1; elf_bytes[5] = 1;
+    elf_bytes[16] = 3; elf_bytes[18] = 243;  // ET_DYN + EM_RISCV
+    const std::string sha = avocado::sha256_bytes(elf_bytes.data(), elf_bytes.size());
+    const std::string apps_dir = tmp.str() + "/apps";
+    const std::string bad_mf =
+        "{\"id\":\"prayer\",\"name\":\"Prayer Times\",\"version\":\"1.0.0\",\"entry\":\"manifest.json\",\"sha256\":\"" +
+        sha + "\"}";
+    TEST_CHECK(avocado::PluginManager::install_files(apps_dir, "prayer", bad_mf, elf_bytes));
+    const auto list = avocado::PluginManager::list_installed(apps_dir);
+    TEST_CHECK(list.size() == 1);
+    TEST_CHECK(list[0].elf_path == apps_dir + "/prayer/app.elf");
+    std::string mf_disk;
+    TEST_CHECK(avocado::read_file_str(apps_dir + "/prayer/manifest.json", mf_disk));
+    TEST_CHECK(mf_disk.find("\"Prayer Times\"") != std::string::npos);
+
+    // 2. Home screen shows Next Prayer strip when prayer plugin is installed, updates on minute tick, and hides on uninstall
+    CountingHal hal(tmp.str());
+    hal.use_custom_time = true;
+    hal.custom_time = {2027, 1, 1, 15, 0, 0};
+    avocado::AvocadoApp app(hal);
+    app.init();
+    app.tick(100);
+    app.tick(2500);  // Boot -> Home
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+
+    auto has_substr = [](lv_obj_t* obj, const char* needle) -> bool {
+        std::function<bool(lv_obj_t*)> walk = [&](lv_obj_t* n) -> bool {
+            if (!n) return false;
+            if (lv_obj_check_type(n, &lv_label_class)) {
+                const char* t = lv_label_get_text(n);
+                if (t && std::strstr(t, needle) != nullptr) return true;
+            }
+            const uint32_t cnt = lv_obj_get_child_count(n);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (walk(lv_obj_get_child(n, i))) return true;
+            }
+            return false;
+        };
+        return walk(obj);
+    };
+
+    TEST_CHECK(has_substr(lv_screen_active(), "Next: Asr"));
+    TEST_CHECK(has_substr(lv_screen_active(), "in 47m"));
+
+    hal.custom_time.minute = 1;
+    app.tick(3500);
+    TEST_CHECK(has_substr(lv_screen_active(), "in 46m"));
+
+    TEST_CHECK(app.uninstall_plugin("prayer"));
+    app.open_plugin_store();
+    app.go_back();
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
+    TEST_CHECK(!has_substr(lv_screen_active(), "Next: Asr"));
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1816,6 +1883,7 @@ int main() {
     TEST_CASE("drawer_customize_swipes_and_cleanup", test_drawer_customize_swipes_and_cleanup);
     TEST_CASE("datetime_footnote_back_and_lock_icon", test_datetime_footnote_back_and_lock_icon);
     TEST_CASE("highlight_reflow_and_white_screen_guards", test_highlight_reflow_and_white_screen_guards);
+    TEST_CASE("plugin_entry_validation_and_home_prayer", test_plugin_entry_validation_and_home_prayer);
 
     reset_lvgl_layers();
     lv_deinit();

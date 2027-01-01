@@ -66,6 +66,7 @@ set(AVOCADO_SRCS
     "avocado/ui/apps/stats_screen.cc"
     "avocado/ui/apps/book_detail_screen.cc"
     "avocado/ui/apps/flashcards_calc_screen.cc"
+    "avocado/ui/apps/plugin_lvgl_host.cc"
     "avocado/ui/display/display_settings_screen.cc"
     "avocado/ui/display/lockscreen_wallpaper_screen.cc"
     "avocado/ui/display/fonts_settings_screen.cc"

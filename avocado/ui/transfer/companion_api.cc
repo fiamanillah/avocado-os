@@ -1,6 +1,7 @@
 #include "avocado/ui/avocado_app.h"
 #include "avocado/core/avocado_util.h"
 #include "avocado/engine/epub/book_cache.h"
+#include "avocado/ui/apps/plugin_lvgl_host.h"
 #include "avocado/ui/avocado_ui_helpers.h"
 
 #include <algorithm>
@@ -511,8 +512,11 @@ void AvocadoApp::process_incoming_transfers_tick() {
                 wallpapers_cache_valid_ = false;
                 sync_rev_.fetch_add(1, std::memory_order_relaxed);
                 ensure_installed_plugins(true);
+                home_prayer_cache_.valid = false;
                 if (screen_ == ScreenId::Calculator && active_plugin_id_.empty()) {
                     show_screen(ScreenId::Calculator, -1, false);
+                } else if (screen_ == ScreenId::Home) {
+                    show_screen(ScreenId::Home, -1, false);
                 }
             }
             if (book_.is_open()) {
@@ -1546,6 +1550,11 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
             out_body = "{\"ok\":false,\"error\":\"Plugin SHA-256 checksum required\"}";
             return true;
         }
+        if (PluginLvglHost::instance().is_plugin_open(id)) {
+            out_code = 409;
+            out_body = "{\"ok\":false,\"error\":\"Close running plugin before updating\"}";
+            return true;
+        }
         if (name.empty()) name = id;
         if (ver.empty()) ver = "1.0.0";
         std::string mj = "{\"id\":\"" + json_escape(id) + "\",\"name\":\"" + json_escape(name) +
@@ -1606,6 +1615,11 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
 
     if (method == "POST" && target.rfind("/api/plugins/remove", 0) == 0) {
         const std::string id = WebDropServer::query_param(target, "id");
+        if (PluginLvglHost::instance().is_plugin_open(id)) {
+            out_code = 409;
+            out_body = "{\"ok\":false,\"error\":\"Close running plugin before removing\"}";
+            return true;
+        }
         const bool ok = PluginManager::remove_plugin(paths_.apps_dir(), id);
         if (ok) incoming_fs_changed_.store(true, std::memory_order_release);
         out_body = ok ? "{\"ok\":true}" : "{\"ok\":false}";

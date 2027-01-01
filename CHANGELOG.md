@@ -17,6 +17,17 @@
 
 ---
 
+## [v0.8.61] — 2027-01-01
+- **Agent / Author**: Antigravity
+- **Summary**: Added e-ink Prayer Times plugin (`v1.0.0`), integrated the live Next Prayer banner on the Home screen, and resolved all 14 firmware plugin-system, caching, concurrency, and deduplication audit findings.
+- **Root Cause**: `PluginLvglHost` mutated `s_sess` without locking inside `LV_EVENT_DELETE`, ran `download_sd_file` HTTP synchronously on the UI thread (freezing up to 20s), ignored `set_tick_cb(..., interval_ms)`, and allowed `download_sd_file` / `PluginManager::install_files` `entry` paths to overwrite plugin metadata; `companion_api` could remove an active plugin mid-execution; `ensure_installed_plugins` missed subdirectory file edits on FatFS; and `home_screen.cc` duplicated prayer math and missed `prayer_bd.csv` mtime invalidation.
+- **Changes**:
+  - **Prayer Times Plugin (`plugins/prayer/`)**: Redesigned e-ink UI (framed hero + timetable, top-right settings gear, 3-section Settings, responsive 2/3-col district picker), added async CSV download polling, single-pass 8 KB streaming CSV lookup (`lookup_sd_csv_pair`), 12h/24h & quoted-cell parsing, RTC unsynced-date protection, and `Use built-in math` / `Use SD card CSV` toggle.
+  - **Shared Prayer Core & Home Screen**: Moved `prayer_calc.h` and `prayer_zilas.h` into `avocado/hal/` so firmware and plugin share one implementation; added a non-shifting Next Prayer strip above the Home dock (`home_screen.cc`) with `prayer_bd.csv` mtime and checkmark-only cache optimization.
+  - **Plugin Host & Security**: Locked `s_sess.mu` in `LV_EVENT_DELETE`, restricted `p_download_sd_file` to `data/*.csv`/`*.json` with async worker thread & CSV validation, honored `interval_ms` (`>= 250 ms`), constrained `PluginManager` `entry` to `.elf`, guarded Companion `/api/plugins/{install,remove}` against running plugins (`409 Conflict`), checked subdirectory mtimes in `ensure_installed_plugins`, and added `prayer-app.elf` + `prayer-manifest.json` to `.github/workflows/release.yml`.
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `.github/workflows/release.yml`, `avocado/hal/*`, `avocado/ui/*`, `plugins/prayer/*`, `simulator/main_sim.cc`, `tests/ui/*`
+- **Verification**: `make -j$(nproc) test`, `make test-asan`, `./firmware/tools/build_firmware.sh`, and visual preview inspection.
+
 ## [v0.8.60] — 2027-01-01
 - **Agent / Author**: Antigravity
 - **Summary**: Fixed all 16 firmware, UI, and plugin audit findings (eliminating intermittent blank white screens on book open, enlarging App Drawer icons, rebalancing Calculator & Tasks fonts/icons, paginating Dictionary/Flashcard definitions, deferring Flashcard SRS writes, and optimizing E-Ink display roles & fast-open/wake paths) and released updated Calculator (`v1.1.0`) and Tasks (`v1.2.0`) RISC-V plugins.

@@ -8,6 +8,7 @@ extern "C" {
 
 #define AVOCADO_PLUGIN_ABI_VERSION 1u
 #define AVOCADO_PLUGIN_EXT_MAGIC   0x41564F32u  /* 'AVO2': clear/load_data/save_data/get_date */
+#define AVOCADO_PLUGIN_EXT3_MAGIC  0x41564F33u  /* 'AVO3': get_time/set_tick_cb/read_sd_file/download_sd_file/get_clock_24h */
 
 enum {
     AVOCADO_ALIGN_LEFT = 0,
@@ -54,6 +55,13 @@ typedef struct avocado_plugin_api {
                         void (*on_done)(void* ctx, const char* text), void* ctx);
     void (*set_button_style)(void* widget, int style_kind);
     uint32_t ext_magic;
+    /* Optional AVO3 extensions (valid iff ext3_magic == AVOCADO_PLUGIN_EXT3_MAGIC): */
+    int (*get_time)(void* host, int* hour, int* minute, int* second);
+    void (*set_tick_cb)(void* host, void (*on_tick)(void* ctx), void* ctx, int interval_ms);
+    int (*read_sd_file)(void* host, const char* rel_sd_path, int offset, char* buf, int max_len);
+    int (*download_sd_file)(void* host, const char* url, const char* rel_sd_path);
+    int (*get_clock_24h)(void* host);
+    uint32_t ext3_magic;
 } avocado_plugin_api_t;
 
 #ifdef __cplusplus

@@ -6,6 +6,8 @@ simulator/sim_sdcard/
 *.d
 *.bin
 *.bmp
+*.sim.so
+__pycache__/
 .DS_Store
 companion/.gradle/
 companion/.kotlin/

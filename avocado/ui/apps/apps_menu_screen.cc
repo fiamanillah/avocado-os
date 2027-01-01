@@ -65,12 +65,30 @@ std::vector<DrawerItemSpec> build_drawer_items(const DeviceConfig& cfg,
 void AvocadoApp::ensure_installed_plugins(bool force_reload) {
     std::error_code ec;
     const auto ft = fs::last_write_time(paths_.apps_dir(), ec);
-    const int64_t cur_mtime = ec ? -2 : static_cast<int64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count());
-    if (force_reload || !plugins_cache_valid_ || cur_mtime != plugins_dir_mtime_) {
+    auto ft_u64 = [](const fs::file_time_type& t) -> uint64_t {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    };
+    auto compute_sig = [&](const std::vector<PluginInfo>& list) -> int64_t {
+        uint64_t h = ec ? 0x9E3779B97F4A7C15ULL : ft_u64(ft);
+        for (const auto& ip : list) {
+            std::error_code mec;
+            const auto mft = fs::last_write_time(ip.dir_path + "/manifest.json", mec);
+            const auto eft = fs::last_write_time(ip.elf_path, mec);
+            if (mec) {
+                h ^= 0xBF58476D1CE4E5B9ULL;
+            } else {
+                h ^= ft_u64(mft);
+                h ^= ft_u64(eft) * 31ULL;
+            }
+        }
+        return static_cast<int64_t>(h);
+    };
+    const int64_t sig = plugins_cache_valid_ && !force_reload ? compute_sig(installed_plugins_) : 0;
+    if (force_reload || !plugins_cache_valid_ || sig != plugins_dir_mtime_) {
         installed_plugins_ = PluginManager::list_installed(paths_.apps_dir());
         plugins_cache_valid_ = true;
-        plugins_dir_mtime_ = cur_mtime;
+        plugins_dir_mtime_ = compute_sig(installed_plugins_);
     }
 }
 

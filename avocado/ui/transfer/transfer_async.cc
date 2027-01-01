@@ -484,6 +484,7 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
                 plugins_page_ = 0;
             }
             if (plugin_job_.kind == 1 && plugin_job_.ok) {
+                home_prayer_cache_.valid = false;
                 ensure_installed_plugins(true);
                 haptic(HapticEvent::Confirm, HapticSource::Any);
             }

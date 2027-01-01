@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,15 @@ struct MockHost {
     std::string prompt_title;
     void (*prompt_cb)(void*, const char*) = nullptr;
     void* prompt_ctx = nullptr;
+    int rtc_year = 2027, rtc_month = 1, rtc_day = 1;
+    int rtc_hour = 14, rtc_min = 5, rtc_sec = 0;
+    int clock_24h = 0;
+    bool wifi_on = true;
+    int async_dl_polls = 0;
+    std::map<std::string, std::string> sd_files;
+    std::string last_dl_url;
+    void (*tick_cb)(void*) = nullptr;
+    void* tick_ctx = nullptr;
     avocado_plugin_api_t api{};
 
     static MockHost* from(void* root_or_host) {
@@ -136,6 +146,71 @@ struct MockHost {
         if (auto* mw = active_host->find_by_id(w)) mw->btn_style = st;
     }
 
+    static int s_get_date(void* host, int* y, int* m, int* d) {
+        auto* mh = from(host);
+        if (!mh) return -1;
+        if (y) *y = mh->rtc_year;
+        if (m) *m = mh->rtc_month;
+        if (d) *d = mh->rtc_day;
+        return 0;
+    }
+
+    static int s_get_time(void* host, int* h, int* m, int* s) {
+        auto* mh = from(host);
+        if (!mh) return -1;
+        if (h) *h = mh->rtc_hour;
+        if (m) *m = mh->rtc_min;
+        if (s) *s = mh->rtc_sec;
+        return 0;
+    }
+
+    static void s_set_tick_cb(void* host, void (*cb)(void*), void* ctx, int) {
+        auto* mh = from(host);
+        if (!mh) return;
+        mh->tick_cb = cb;
+        mh->tick_ctx = ctx;
+    }
+
+    static int s_read_sd_file(void* host, const char* rel, int off, char* buf, int cap) {
+        auto* mh = from(host);
+        if (!mh || !rel || !buf || cap <= 1 || off < 0) return -1;
+        auto it = mh->sd_files.find(rel);
+        if (it == mh->sd_files.end()) return -1;
+        const std::string& content = it->second;
+        if (static_cast<size_t>(off) >= content.size()) return 0;
+        const int n = static_cast<int>(std::min<size_t>(content.size() - static_cast<size_t>(off),
+                                                        static_cast<size_t>(cap - 1)));
+        std::memcpy(buf, content.data() + off, static_cast<size_t>(n));
+        buf[n] = '\0';
+        return n;
+    }
+
+    static int s_download_sd_file(void* host, const char* url, const char* rel) {
+        auto* mh = from(host);
+        if (!mh) return -1;
+        if (!url && !rel) {
+            if (mh->async_dl_polls > 0) {
+                --mh->async_dl_polls;
+                if (mh->async_dl_polls > 0) return 0;
+                return 93;
+            }
+            return -4;
+        }
+        if (!url || !rel) return -1;
+        mh->last_dl_url = url;
+        if (!mh->wifi_on) return -2;
+        std::string mock_csv = "zila,date,fajr,sunrise,dhuhr,asr,maghrib,isha\n"
+                               "Dhaka,01-01,05:21,06:40,12:04,15:46,17:25,18:44\n";
+        mh->sd_files[rel] = mock_csv;
+        if (mh->async_dl_polls > 0) return 0;
+        return static_cast<int>(mock_csv.size());
+    }
+
+    static int s_get_clock_24h(void* host) {
+        auto* mh = from(host);
+        return mh ? mh->clock_24h : 0;
+    }
+
     void init(int w, int h) {
         active_host = this;
         widgets.clear();
@@ -158,8 +233,17 @@ struct MockHost {
         api.host = this;
         api.load_data = s_load_data;
         api.save_data = s_save_data;
+        api.get_date = s_get_date;
         api.prompt_text = s_prompt_text;
         api.set_button_style = s_set_button_style;
+        api.get_time = s_get_time;
+        api.set_tick_cb = s_set_tick_cb;
+        api.read_sd_file = s_read_sd_file;
+        api.download_sd_file = s_download_sd_file;
+        api.get_clock_24h = s_get_clock_24h;
+        api.ext3_magic = AVOCADO_PLUGIN_EXT3_MAGIC;
+        tick_cb = nullptr;
+        tick_ctx = nullptr;
     }
 
     bool click_button_text(const std::string& label, int occurrence = 0) {
@@ -211,6 +295,12 @@ namespace plugin_tasks {
 #include "plugins/tasks/tasks.c"
 #undef app_main
 }  // namespace plugin_tasks
+
+namespace plugin_prayer {
+#define app_main prayer_app_main
+#include "plugins/prayer/prayer.c"
+#undef app_main
+}  // namespace plugin_prayer
 
 }  // namespace
 
@@ -318,8 +408,146 @@ static void test_tasks_plugin_sorting_icons_and_limit() {
     TEST_CHECK(host.prompt_opened);
 }
 
+static void test_prayer_plugin_calc_csv_and_tracker() {
+    MockHost host;
+    host.rtc_year = 2027;
+    host.rtc_month = 1;
+    host.rtc_day = 1;
+    host.rtc_hour = 15;
+    host.rtc_min = 0;
+    host.clock_24h = 1;  // System uses 24h -> plugin must default to 24h
+    host.init(584, 920);
+    char* argv_ptr[1] = {reinterpret_cast<char*>(&host.api)};
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("Dhaka"));
+    TEST_CHECK(host.has_text("Dhaka"));
+    TEST_CHECK(host.has_text("Asr"));
+    TEST_CHECK(host.has_text("15:47"));  // Dhaka Jan 1 Hanafi Asr
+    TEST_CHECK(host.has_text("in 47m"));
+    TEST_CHECK(host.tick_cb != nullptr);
+
+    // Minute tick updates countdown in-place without tearing down widgets
+    const size_t wcnt = host.widgets.size();
+    host.rtc_min = 1;
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.widgets.size() == wcnt);
+    TEST_CHECK(host.has_text("in 46m"));
+
+    // Toggle Fajr checkbox in-place -> 1 / 5 Prayed saved to storage
+    TEST_CHECK(host.click_button_text("Fajr"));
+    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("p1\t") == 0);
+
+    // Options view exposes Clock, IFB/Raw mode, CSV source, and checkmark reset cleanly
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));  // settings icon
+    TEST_CHECK(host.has_text("Settings"));
+    TEST_CHECK(host.has_text("TIME FORMAT"));
+    TEST_CHECK(host.click_button_text("Astronomical only"));
+    TEST_CHECK(host.click_button_text("With safety margin"));
+    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.has_text("15:47"));
+
+    // Switch Zila via 2-tap Division -> Zila picker (Sylhet)
+    TEST_CHECK(host.click_button_contains("Dhaka"));
+    TEST_CHECK(host.click_button_text("Sylhet", 0));  // Division 5: Sylhet
+    TEST_CHECK(host.click_button_text("Sylhet", 1));  // Zila: Sylhet
+    TEST_CHECK(host.has_text("Sylhet"));
+
+    // Offline Wi-Fi CSV fetch reports helpful message; Wi-Fi ON caches CSV and switches source
+    host.wifi_on = false;
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.click_button_text("Download Sylhet timetable"));
+    TEST_CHECK(host.has_text("Enable Wi-Fi"));
+    host.wifi_on = true;
+    TEST_CHECK(host.click_button_contains("Sylhet"));  // Location row
+    TEST_CHECK(host.click_button_text("Dhaka", 0));   // Division 0: Dhaka
+    TEST_CHECK(host.click_button_text("Dhaka", 1));   // Zila: Dhaka
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.click_button_text("Download Dhaka timetable"));
+    TEST_CHECK(host.has_text("Downloaded district CSV"));
+    TEST_CHECK(host.has_text("Update Dhaka timetable"));
+    TEST_CHECK(host.click_button_text("Use built-in math"));
+    TEST_CHECK(host.has_text("Built-in solar calculation"));
+    TEST_CHECK(host.click_button_text("Use SD card CSV"));
+    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(!host.has_text("CSV to SD card"));
+    TEST_CHECK(host.has_text("15:46"));  // overridden from downloaded SD CSV
+
+    // After Isha rolls to tomorrow's Fajr; next calendar day auto-resets done_mask
+    host.rtc_hour = 22;
+    host.rtc_min = 10;
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("TOMORROW"));
+    host.rtc_day = 2;
+    host.rtc_hour = 9;
+    host.rtc_min = 0;
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("0 / 5 Prayed"));
+
+    // Mark Dhuhr, switch to 12h, reload plugin -> persisted state restores; unsynced year keeps checkmarks
+    TEST_CHECK(host.click_button_text("Dhuhr"));
+    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.click_button_text("12-hour"));
+    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.has_text("12:03 PM"));
+
+    host.init(584, 920);
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.has_text("12:03 PM"));
+
+    host.rtc_year = 2020;  // unsynced RTC must not wipe today's checkmarks
+    host.init(584, 920);
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+
+    // Multi-chunk (>8.5 KB) CSV with quoted fields, YYYY-MM-DD, 12h PM, and bad row rejection
+    std::string big_csv = "zila,date,fajr,sunrise,dhuhr,asr,maghrib,isha\n";
+    for (int i = 0; i < 180; ++i) {
+        big_csv += "Sylhet,06-15,04:00,05:15,12:00,16:30,18:40,20:00\n";
+    }
+    big_csv += "Dhaka,2027-01-01,05:20,06:40,12:00,03:45xyz,17:24,18:43\n";  // invalid -> ignored
+    big_csv += "\"Dhaka\",\"2027-01-01\",\"05:21 AM\",\"06:41 AM\",\"12:05 PM\",\"03:49 PM\",\"05:24 PM\",\"06:43 PM\"\n";
+    host.sd_files["data/dhaka.csv"] = big_csv;
+    host.rtc_year = 2027;
+    host.rtc_month = 1;
+    host.rtc_day = 1;
+    host.rtc_hour = 14;
+    host.rtc_min = 0;
+    host.init(684, 560);  // compact landscape mode
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("3:49 PM"));
+    TEST_CHECK(host.click_button_text("Dhaka"));
+    TEST_CHECK(host.has_text("Tangail"));  // all 13 Dhaka districts fit in landscape
+    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.click_button_text("Clear today's checkmarks"));
+    TEST_CHECK(host.has_text("0 / 5 Prayed"));
+
+    // Async download_sd_file (rc == 0) polls via tick_cb and updates Settings on completion
+    host.async_dl_polls = 2;
+    host.sd_files.erase("data/dhaka.csv");
+    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("Dhaka"));
+    TEST_CHECK(host.click_button_text("Sylhet", 0));
+    TEST_CHECK(host.click_button_text("Sylhet", 1));
+    TEST_CHECK(host.click_button_text("Sylhet"));
+    TEST_CHECK(host.click_button_text("Dhaka", 0));
+    TEST_CHECK(host.click_button_text("Dhaka", 1));
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.click_button_text("Download Dhaka timetable"));
+    TEST_CHECK(host.has_text("Downloading timetable"));
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("Downloading timetable"));
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("Saved Dhaka CSV to SD card"));
+    TEST_CHECK(host.has_text("Downloaded district CSV"));
+}
+
 int main() {
     TEST_CASE("calculator_plugin_layout_and_math", test_calculator_plugin_layout_and_math);
     TEST_CASE("tasks_plugin_sorting_icons_and_limit", test_tasks_plugin_sorting_icons_and_limit);
+    TEST_CASE("prayer_plugin_calc_csv_and_tracker", test_prayer_plugin_calc_csv_and_tracker);
     return avocado::test::finish("test_plugins");
 }

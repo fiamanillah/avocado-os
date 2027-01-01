@@ -14,6 +14,12 @@
 #include "lvgl.h"
 #include "avocado/hal/avocado_hal.h"
 #include "avocado/ui/avocado_app.h"
+#include "avocado/ui/apps/plugin_lvgl_host.h"
+
+namespace avocado {
+void sim_close_native_plugin();
+bool sim_run_native_plugin(const std::string& elf_path, avocado_plugin_api_t* api, std::string* err_out);
+}
 
 namespace {
 
@@ -80,15 +86,6 @@ class SimHal : public Hal {
 public:
     explicit SimHal(std::string sd_root, bool headless = false)
         : sd_root_(std::move(sd_root)), headless_(headless) {
-        std::time_t now = std::time(nullptr);
-        std::tm lt{};
-        localtime_r(&now, &lt);
-        rtc_.year = lt.tm_year + 1900;
-        rtc_.month = lt.tm_mon + 1;
-        rtc_.day = lt.tm_mday;
-        rtc_.hour = lt.tm_hour;
-        rtc_.minute = lt.tm_min;
-        rtc_.second = lt.tm_sec;
         bat_.remaining_mah = 1650;
         bat_.full_mah = 1940;
         bat_.design_mah = 2000;
@@ -97,7 +94,10 @@ public:
         bat_.gauge_model = "BQ27220 (Sim)";
     }
 
-    ~SimHal() override { audio_stop(); }
+    ~SimHal() override {
+        close_plugin();
+        audio_stop();
+    }
 
     void set_frontlight(const FrontlightState& fl) override {
         fl_ = fl;
@@ -273,9 +273,32 @@ public:
 
     std::string sd_root() const override { return sd_root_; }
 
-    RtcDateTime get_time() const override { return rtc_; }
+    RtcDateTime get_time() const override {
+        const std::time_t now = std::time(nullptr) + rtc_offset_sec_;
+        std::tm lt{};
+        localtime_r(&now, &lt);
+        RtcDateTime dt;
+        dt.year = lt.tm_year + 1900;
+        dt.month = lt.tm_mon + 1;
+        dt.day = lt.tm_mday;
+        dt.hour = lt.tm_hour;
+        dt.minute = lt.tm_min;
+        dt.second = lt.tm_sec;
+        return dt;
+    }
     bool set_time(const RtcDateTime& dt) override {
-        rtc_ = dt;
+        std::tm tm{};
+        tm.tm_year = dt.year - 1900;
+        tm.tm_mon = dt.month - 1;
+        tm.tm_mday = dt.day;
+        tm.tm_hour = dt.hour;
+        tm.tm_min = dt.minute;
+        tm.tm_sec = dt.second;
+        tm.tm_isdst = -1;
+        const std::time_t want = std::mktime(&tm);
+        if (want != static_cast<std::time_t>(-1)) {
+            rtc_offset_sec_ = want - std::time(nullptr);
+        }
         log("rtc", "PCF8563 updated");
         return true;
     }
@@ -608,6 +631,39 @@ public:
         return true;
     }
 
+    void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
+                          const void* icon_sm = nullptr, const void* xl = nullptr,
+                          const void* icon_lg = nullptr, bool clock_24h = false) override {
+        PluginLvglHost::instance().set_fonts(xs, sm, md, lg, icon_sm, xl, icon_lg, clock_24h);
+    }
+    void set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) override {
+        PluginLvglHost::instance().set_prompt_handler(std::move(fn));
+    }
+    bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
+                       std::string* err_out = nullptr) override {
+        avocado_plugin_api_t* api = nullptr;
+        if (!PluginLvglHost::instance().prepare_session(this, elf_path, lv_root, w, h, &api)) {
+            if (err_out) *err_out = "Missing UI container";
+            return false;
+        }
+        if (!sim_run_native_plugin(elf_path, api, err_out)) {
+            PluginLvglHost::instance().mark_failed();
+            return false;
+        }
+        log("plugin", "Launched native simulator plugin: " + elf_path);
+        return true;
+    }
+    void close_plugin() override {
+        PluginLvglHost::instance().cleanup_session(true);
+        sim_close_native_plugin();
+    }
+    void tick_plugin() override {
+        PluginLvglHost::instance().dispatch_tick();
+    }
+    bool consume_plugin_exit_request() override {
+        return PluginLvglHost::instance().consume_exit_request();
+    }
+
     void log(const char* tag, const std::string& msg) override {
         std::printf("[avocado:%-10s] %s\n", tag, msg.c_str());
         std::fflush(stdout);
@@ -639,7 +695,7 @@ private:
     bool rec_active_ = false;
     int rec_sr_ = 16000;
     uint64_t rec_phase_ = 0;
-    RtcDateTime rtc_{};
+    std::time_t rtc_offset_sec_ = 0;
     BatteryState bat_{};
     CpuPowerMode cpu_mode_ = CpuPowerMode::PowerSaving;
     AccelMode accel_mode_ = AccelMode::Off;
@@ -1038,12 +1094,73 @@ int main(int argc, char** argv) {
         apply_eink_postprocess(hal, 3400);
         save_bmp("build-sim/flashcards_done_preview.bmp", g_disp.eink_argb);
 
-        // SD Plugin Store smoke test + preview
+        // SD Plugin Store smoke test + preview (+ native Prayer plugin smoke preview)
         app.open_plugin_store();
         if (app.current_screen() != ScreenId::Calculator) return 63;
         lv_refr_now(disp);
         apply_eink_postprocess(hal, 3401);
         save_bmp("build-sim/plugins_preview.bmp", g_disp.eink_argb);
+        app.open_plugin_app("calculator");
+        if (app.current_screen() == ScreenId::Calculator) {
+            lv_refr_now(disp);
+            apply_eink_postprocess(hal, 3401);
+            save_bmp("build-sim/calculator_preview.bmp", g_disp.eink_argb);
+            app.open_plugin_store();
+        }
+        app.open_plugin_app("tasks");
+        if (app.current_screen() == ScreenId::Calculator) {
+            lv_refr_now(disp);
+            apply_eink_postprocess(hal, 3401);
+            save_bmp("build-sim/tasks_preview.bmp", g_disp.eink_argb);
+            app.open_plugin_store();
+        }
+        app.open_plugin_app("prayer");
+        if (app.current_screen() == ScreenId::Calculator) {
+            lv_refr_now(disp);
+            apply_eink_postprocess(hal, 3401);
+            save_bmp("build-sim/prayer_preview.bmp", g_disp.eink_argb);
+            // Click "Zila: Dhaka" button to inspect Zila picker UI
+            std::vector<lv_obj_t*> st{lv_screen_active()};
+            while (!st.empty()) {
+                lv_obj_t* o = st.back(); st.pop_back();
+                if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+                    lv_obj_t* ch = lv_obj_get_child(o, 0);
+                    const char* txt = ch ? lv_label_get_text(ch) : nullptr;
+                    if (txt && std::strcmp(txt, "Dhaka") == 0) {
+                        lv_obj_send_event(o, LV_EVENT_CLICKED, nullptr);
+                        lv_refr_now(disp);
+                        apply_eink_postprocess(hal, 3401);
+                        save_bmp("build-sim/prayer_picker_preview.bmp", g_disp.eink_argb);
+                        break;
+                    }
+                }
+                for (uint32_t ci = 0; ci < lv_obj_get_child_count(o); ++ci) {
+                    st.push_back(lv_obj_get_child(o, ci));
+                }
+            }
+            // Return to main Prayer screen and click "Options" to verify Preferences UI
+            app.open_plugin_store();
+            app.open_plugin_app("prayer");
+            std::vector<lv_obj_t*> st2{lv_screen_active()};
+            while (!st2.empty()) {
+                lv_obj_t* o = st2.back(); st2.pop_back();
+                if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+                    lv_obj_t* ch = lv_obj_get_child(o, 0);
+                    const char* txt = ch ? lv_label_get_text(ch) : nullptr;
+                    if (txt && std::strcmp(txt, "\xEE\x85\x94") == 0) {
+                        lv_obj_send_event(o, LV_EVENT_CLICKED, nullptr);
+                        lv_refr_now(disp);
+                        apply_eink_postprocess(hal, 3401);
+                        save_bmp("build-sim/prayer_options_preview.bmp", g_disp.eink_argb);
+                        break;
+                    }
+                }
+                for (uint32_t ci = 0; ci < lv_obj_get_child_count(o); ++ci) {
+                    st2.push_back(lv_obj_get_child(o, ci));
+                }
+            }
+            app.open_plugin_store();
+        }
 
         // Footnote popup sheet preview over Reader (English + Bangla shaping)
         if (app.open_book_path(sd_root + "/books/English/Deep Work.epub")) {

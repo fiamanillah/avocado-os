@@ -5,5 +5,5 @@
   "description": "Simple task checklist",
   "icon": "tasks",
   "entry": "app.elf",
-  "sha256": "d0769a2d9b275f49365eec46ab942290217a783f51cca7f69e893440650721e9"
+  "sha256": "365e14a75afbc5cd750b9f3493b726cdbb0f3182ad1a752dea2b95f5e76f0d5d"
 }

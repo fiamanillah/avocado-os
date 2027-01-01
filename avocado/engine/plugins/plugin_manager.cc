@@ -44,8 +44,12 @@ std::string clean_plugin_id(const std::string& raw) {
 }
 
 std::string clean_entry_name(const std::string& raw) {
-    if (raw.empty() || raw.find("..") != std::string::npos ||
+    if (raw.empty() || raw.front() == '.' ||
+        raw.find("..") != std::string::npos ||
         raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos) {
+        return "";
+    }
+    if (raw.size() <= 4 || raw.compare(raw.size() - 4, 4, ".elf") != 0) {
         return "";
     }
     return raw;

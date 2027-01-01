@@ -457,6 +457,7 @@ bool AvocadoApp::uninstall_plugin(const std::string& id, std::string* removed_na
         hal_.close_plugin();
     }
     const bool ok = PluginManager::remove_plugin(paths_.apps_dir(), id);
+    if (ok && id == "prayer") home_prayer_cache_.valid = false;
     ensure_installed_plugins(true);
     if (ok && removed_name) *removed_name = label;
     return ok;
@@ -492,7 +493,7 @@ void AvocadoApp::render_active_plugin() {
 
     std::string err;
     hal_.set_plugin_fonts(f_xs(), f_sm(), f_md(), f_lg(), font_icon_sm_, f_title(),
-                          font_icon_lg_ ? font_icon_lg_ : font_icon_back_);
+                          font_icon_lg_ ? font_icon_lg_ : font_icon_back_, cfg_.clock_24h);
     hal_.set_plugin_prompt_handler([this](Hal::PluginTextPrompt p) {
         KeyboardConfig kc;
         kc.title = std::move(p.title);

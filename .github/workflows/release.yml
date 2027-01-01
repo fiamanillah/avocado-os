@@ -45,6 +45,8 @@ jobs:
             build-fw/out/SHA256SUMS.txt
             build-fw/out/calculator-app.elf
             build-fw/out/calculator-manifest.json
+            build-fw/out/prayer-app.elf
+            build-fw/out/prayer-manifest.json
             build-fw/out/tasks-app.elf
             build-fw/out/tasks-manifest.json
 

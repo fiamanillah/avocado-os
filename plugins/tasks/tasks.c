@@ -356,8 +356,8 @@ static void render(void) {
             api->set_border(card, 14, 2);
 
             /* 1. Visual Checkbox (solid black + white check icon when done; crisp hollow box when open) */
-            const int btn_y = ry + (row_h - 60) / 2;
-            void* cb = api->button(api->root, 18, btn_y, 60, 60,
+            const int btn_y = ry + (row_h - 62) / 2;
+            void* cb = api->button(api->root, 18, btn_y, 62, 62,
                                    tasks[ti].done ? ICO_CHECK : "",
                                    on_toggle_task, (void*)(intptr_t)ti,
                                    tasks[ti].done ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
@@ -369,8 +369,8 @@ static void render(void) {
             }
 
             /* 2. Left-aligned clickable Task Title (tapping toggles done too) */
-            const int title_w = w - 230;
-            void* tb = api->button(api->root, 88, ry + 10, title_w, row_h - 20,
+            const int title_w = w - 242;
+            void* tb = api->button(api->root, 90, ry + 10, title_w, row_h - 20,
                                    tasks[ti].title, on_toggle_task, (void*)(intptr_t)ti,
                                    AVOCADO_BTN_NORMAL);
             api->set_border(tb, 8, 0);
@@ -378,11 +378,11 @@ static void render(void) {
             api->set_align(tb, AVOCADO_ALIGN_LEFT);
 
             /* 3. Edit & Delete icon actions on the right */
-            void* eb = api->button(api->root, w - 134, btn_y, 56, 60, ICO_EDIT,
+            void* eb = api->button(api->root, w - 142, btn_y, 60, 62, ICO_EDIT,
                                    on_open_edit, (void*)(intptr_t)ti, AVOCADO_BTN_NORMAL);
             api->set_font_size(eb, AVOCADO_FONT_ICON_LG);
 
-            void* db = api->button(api->root, w - 72, btn_y, 56, 60, ICO_TRASH,
+            void* db = api->button(api->root, w - 76, btn_y, 60, 62, ICO_TRASH,
                                    on_delete_task, (void*)(intptr_t)ti, AVOCADO_BTN_NORMAL);
             api->set_font_size(db, AVOCADO_FONT_ICON_LG);
         }
@@ -409,6 +409,11 @@ static void render(void) {
                                    on_page_delta, (void*)(intptr_t)(+1), AVOCADO_BTN_NORMAL);
             api->set_font_size(nb, AVOCADO_FONT_SM);
         }
+    } else if (fcount > 0) {
+        void* tip = api->label(api->root, 16, h - 42, w - 32, 26,
+                               "Tap a task to toggle done  \xE2\x80\xA2  Up to 80 tasks");
+        api->set_align(tip, AVOCADO_ALIGN_CENTER);
+        api->set_font_size(tip, AVOCADO_FONT_XS);
     }
 }
 

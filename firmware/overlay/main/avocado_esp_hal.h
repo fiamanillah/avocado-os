@@ -166,13 +166,13 @@ public:
     // SD-card RISC-V ELF plugins
     void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
                           const void* icon_sm = nullptr, const void* xl = nullptr,
-                          const void* icon_lg = nullptr) override;
+                          const void* icon_lg = nullptr, bool clock_24h = false) override;
     void set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) override;
     bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                        std::string* err_out = nullptr) override;
     void close_plugin() override;
+    void tick_plugin() override;
     bool consume_plugin_exit_request() override;
-    void request_plugin_exit() { plugin_exit_requested_.store(true, std::memory_order_release); }
 
     // Diagnostics logging (ESP_LOGI)
     void log(const char* tag, const std::string& msg) override;
@@ -195,7 +195,6 @@ private:
 
     FrontlightState fl_{};
     int16_t vcom_mv_ = -1600;
-    std::atomic<bool> plugin_exit_requested_{false};
 
     struct WifiApCacheEntry {
         std::string ssid;

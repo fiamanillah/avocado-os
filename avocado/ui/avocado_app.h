@@ -325,6 +325,8 @@ private:
     const std::vector<MediaEntry>& get_font_entries();
     void invalidate_font_cache() { font_entries_valid_ = false; }
     void sync_datetime_ui_if_open();
+    bool refresh_home_prayer_cache();
+    void update_home_prayer_banner();
     bool use_per_book_fmt() const { return book_.is_open() && book_prog_.fmt.enabled; }
     uint8_t active_reading_font_size() const {
         return use_per_book_fmt() ? book_prog_.fmt.font_size : cfg_.reading_font_size;
@@ -1052,6 +1054,7 @@ private:
     std::atomic<uint64_t> sync_stats_sig_{0};
     uint32_t boot_session_id_ = 1;
     uint32_t last_http_burst_ms_ = 0;
+    uint32_t last_plugin_tick_ms_ = 0;
     bool library_retry_render_ = false;
     bool reader_marks_page_dirty_ = false;
     std::deque<PrecacheJob> precache_jobs_;
@@ -1078,6 +1081,23 @@ private:
     int64_t plugins_dir_mtime_ = -1;
     std::vector<PluginInfo> installed_plugins_;
     std::vector<RemotePluginEntry> remote_plugins_;
+
+    // Cached Prayer plugin summary for Home screen (updated on day/settings change only)
+    struct HomePrayerCache {
+        bool valid = false;
+        int y = 0, m = 0, d = 0;
+        int64_t data_mtime = -2;
+        int64_t csv_mtime = -2;
+        int64_t root_csv_mtime = -2;
+        int zila_idx = 0;
+        int clock_mode = -1;
+        int ifb_margin = 1;
+        int use_csv = 1;
+        int today_mins[6]{};
+        int tomorrow_fajr = 0;
+    } home_prayer_cache_{};
+    lv_obj_t* home_prayer_left_lbl_ = nullptr;
+    lv_obj_t* home_prayer_right_lbl_ = nullptr;
 
     // Reusable LVGL styles
     lv_style_t st_flat_{};

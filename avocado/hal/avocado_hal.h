@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.60";
+    std::string running_version = "0.8.61";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -340,8 +340,8 @@ struct Hal {
     };
     virtual void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
                                   const void* icon_sm = nullptr, const void* xl = nullptr,
-                                  const void* icon_lg = nullptr) {
-        (void)xs; (void)sm; (void)md; (void)lg; (void)icon_sm; (void)xl; (void)icon_lg;
+                                  const void* icon_lg = nullptr, bool clock_24h = false) {
+        (void)xs; (void)sm; (void)md; (void)lg; (void)icon_sm; (void)xl; (void)icon_lg; (void)clock_24h;
     }
     virtual void set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) { (void)fn; }
     virtual bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
@@ -351,6 +351,7 @@ struct Hal {
         return false;
     }
     virtual void close_plugin() {}
+    virtual void tick_plugin() {}
     virtual bool consume_plugin_exit_request() { return false; }
 
     // Diagnostics / HUD log
