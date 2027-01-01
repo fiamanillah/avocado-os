@@ -540,6 +540,9 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     gdrive_dl_sub_lbl_ = nullptr;
     gdrive_dl_row_bar_ = nullptr;
     if (screen_ == ScreenId::Calculator) {
+        if (active_plugin_id_ == "prayer") {
+            home_prayer_cache_.valid = false;
+        }
         keyboard_.close();
         hal_.close_plugin();
         if (id != ScreenId::Calculator) active_plugin_id_.clear();

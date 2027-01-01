@@ -1,9 +1,9 @@
 {
   "id": "prayer",
   "name": "Prayer Times",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Offline Hanafi prayer schedule & countdown for 64 BD Zilas",
   "icon": "moon",
   "entry": "app.elf",
-  "sha256": "f5e1f69ede2913ec6628207b7cbdd6e8307faacf5a54747d7c6935d07228017e"
+  "sha256": "52a31618fec14571ae7f487dde1e47665b5d380aa323d3153aad830f4ce8758a"
 }

@@ -1,6 +1,7 @@
 #include "avocado/ui/avocado_app.h"
 #include "avocado/core/avocado_util.h"
 #include "avocado/engine/epub/book_cache.h"
+#include "avocado/ui/apps/plugin_lvgl_host.h"
 #include "avocado/ui/avocado_ui_helpers.h"
 
 #include <algorithm>
@@ -736,8 +737,8 @@ void AvocadoApp::tick(uint32_t now_ms) {
         lv_obj_delete(vol_toast_);
         vol_toast_ = nullptr;
     }
-    // Keep LVGL/UiShaper 1-bit glyph thresholding in sync even if keyboard closes itself.
-    sync_glyph_aa_mode();
+    // Keep LVGL/UiShaper 1-bit glyph thresholding in sync on Reader if keyboard closes itself.
+    if (screen_ == ScreenId::Reader) sync_glyph_aa_mode();
     // Minute-aligned live clock updates (throttled to >=500 ms so fast wake ticks don't hammer RTC/hal).
     if (screen_ != ScreenId::Sleep &&
         (last_clock_poll_ms_ == 0 || now_ms < last_clock_poll_ms_ || (now_ms - last_clock_poll_ms_) >= 500u)) {
@@ -761,12 +762,15 @@ void AvocadoApp::tick(uint32_t now_ms) {
                     sync_datetime_ui_if_open();
                     if (screen_ == ScreenId::Home) {
                         update_home_prayer_banner();
+                    } else if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty()) {
+                        PluginLvglHost::instance().dispatch_minute_tick();
                     }
                 }
             }
         }
     }
     if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty() && !hal_.epd_busy() &&
+        PluginLvglHost::instance().next_tick_wait_ms() < 60000u &&
         (last_plugin_tick_ms_ == 0 || now_ms < last_plugin_tick_ms_ ||
          (now_ms - last_plugin_tick_ms_) >= 250u)) {
         last_plugin_tick_ms_ = now_ms;
@@ -895,6 +899,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                               kosync_pull_job_.active.load(std::memory_order_relaxed) ||
                               kosync_push_job_.active.load(std::memory_order_relaxed) ||
                               plugin_job_.active.load(std::memory_order_relaxed) ||
+                              PluginLvglHost::instance().is_download_active() ||
                               gdrive_list_job_.active.load(std::memory_order_relaxed) ||
                               gdrive_job_.active.load(std::memory_order_relaxed) ||
                               screen_ == ScreenId::Transfer ||
@@ -1068,7 +1073,7 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
                 return std::clamp<uint32_t>(15000u - el, 200u, 5000u);
             }
         }
-        return sleep_sd_parked_ ? 200u : 30000u;
+        return sleep_sd_parked_ ? 30000u : 200u;
     }
     if (!hal_.epd_busy() && !hal_.input_pending() && reader_has_pending_cache_work()) return 15u;
     const bool cover_ready = cover_ready_flag_.load(std::memory_order_relaxed);
@@ -1125,6 +1130,13 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
     }
     if (screen_ == ScreenId::Reader && cfg_.orientation_auto) {
         wait_ms = std::min<uint32_t>(wait_ms, 600u);
+    }
+    if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty()) {
+        wait_ms = std::min<uint32_t>(wait_ms, PluginLvglHost::instance().next_tick_wait_ms());
+    }
+    if (cfg_.face_down_sleep && face_down_since_ms_ != 0 &&
+        screen_ != ScreenId::Boot && screen_ != ScreenId::Sleep && !is_usb_msc_active()) {
+        wait_ms = std::min<uint32_t>(wait_ms, 1250u);
     }
     if (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_) {
         const uint32_t idle_elapsed = last_tick_ms_ - last_activity_ms_;

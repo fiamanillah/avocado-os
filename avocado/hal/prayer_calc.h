@@ -154,9 +154,10 @@ static inline void compute_hanafi_times(int year, int month, int day,
     double denom = clat * cdecl;
     if (pr_abs(denom) < 1e-12) denom = 1e-12;
 
-    double t_fajr = pr_acos(pr_clamp((-pr_sin_deg(18.0) - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
-    double t_sun  = pr_acos(pr_clamp((-pr_sin_deg(0.833) - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
-    double t_isha = pr_acos(pr_clamp((-pr_sin_deg(18.0) - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
+    /* sin(18 deg) = 0.3090169943749474, sin(0.833 deg) = 0.01453808050249695; Karachi uses 18 deg for both Fajr and Isha. */
+    double t_fajr = pr_acos(pr_clamp((-0.3090169943749474 - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
+    double t_sun  = pr_acos(pr_clamp((-0.01453808050249695 - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
+    double t_isha = t_fajr;
 
     double asr_alt = pr_atan(1.0 / (2.0 + pr_tan_rad(pr_abs(lat * PR_D2R - decl))));
     double t_asr = pr_acos(pr_clamp((pr_sin_rad(asr_alt) - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
@@ -174,6 +175,141 @@ static inline void compute_hanafi_times(int year, int month, int day,
         out_mins[2] = (out_mins[2] + 1) % 1440;
         out_mins[4] = (out_mins[4] + 2) % 1440;
     }
+}
+
+static inline int pr_slot_to_fard(int k) {
+    if (k == 0) return 0;
+    if (k >= 2 && k <= 5) return k - 1;
+    return -1;
+}
+
+static inline int pr_default_jamat_offset(int fard) {
+    static const int kDef[5] = {20, 30, 15, 5, 30};
+    return (fard >= 0 && fard < 5) ? kDef[fard] : 0;
+}
+
+static inline int pr_clamp_jamat_offset(int off) {
+    if (off < 0) return 0;
+    if (off > 90) return 90;
+    return off;
+}
+
+static inline int pr_jamat_min(int k, const int adhan_mins[6], const int jamat_offs[5]) {
+    int f = pr_slot_to_fard(k);
+    if (f < 0) return -1;
+    int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[f]) : pr_default_jamat_offset(f);
+    return (adhan_mins[k] + off) % 1440;
+}
+
+/* Future prayers (before Adhan start) cannot be marked completed. */
+static inline int pr_can_mark_prayer(int k, int now_min, const int today_mins[6], int has_rtc) {
+    if (pr_slot_to_fard(k) < 0) return 0;
+    if (has_rtc && now_min < today_mins[k]) return 0;
+    return 1;
+}
+
+/*
+ * Computes the next upcoming prayer event (Adhan, Sunrise, or active-waqt Jamat).
+ * Between Adhan and Jamat (while prayer is not marked done), targets Jamat.
+ */
+static inline void pr_compute_next_event(int now_min, const int today_mins[6],
+                                         int tomorrow_fajr, const int jamat_offs[5],
+                                         int done_mask, int* out_slot, int* out_rem,
+                                         int* out_is_jamat, int* out_is_tom) {
+    for (int k = 0; k < 6; ++k) {
+        if (now_min < today_mins[k]) {
+            *out_slot = k;
+            *out_rem = today_mins[k] - now_min;
+            *out_is_jamat = 0;
+            *out_is_tom = 0;
+            return;
+        }
+        int f = pr_slot_to_fard(k);
+        if (f >= 0 && ((done_mask & (1 << f)) == 0)) {
+            int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[f]) : pr_default_jamat_offset(f);
+            int jm_raw = today_mins[k] + off;
+            int waqt_end = (k < 5) ? today_mins[k + 1] : 1440;
+            if (off > 0 && now_min < jm_raw && (k == 5 || (now_min < waqt_end && jm_raw < waqt_end))) {
+                *out_slot = k;
+                *out_rem = jm_raw - now_min;
+                *out_is_jamat = 1;
+                *out_is_tom = 0;
+                return;
+            }
+        }
+    }
+    *out_slot = 0;
+    *out_rem = (1440 - now_min) + tomorrow_fajr;
+    *out_is_jamat = 0;
+    *out_is_tom = 1;
+}
+
+typedef struct {
+    int zila_idx;
+    int clock_mode;
+    int ifb_margin;
+    int done_date;
+    int done_mask;
+    int use_csv;
+    int jamat_offs[5];
+} PrayerState;
+
+static inline int pr_parse_int_field(const char** pp, const char* end, int* out) {
+    const char* p = *pp;
+    if (p >= end) return 0;
+    int sign = 1;
+    if (*p == '-') {
+        sign = -1;
+        ++p;
+    }
+    int v = 0, d = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (v < 100000000) v = v * 10 + (*p - '0');
+        ++p;
+        ++d;
+    }
+    if (d == 0) return 0;
+    if (p < end && (*p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    *pp = p;
+    *out = v * sign;
+    return 1;
+}
+
+static inline void pr_reset_jamat_defaults(int jamat_offs[5]) {
+    for (int i = 0; i < 5; ++i) jamat_offs[i] = pr_default_jamat_offset(i);
+}
+
+/* Parses "p1\t..." into st. Returns 1 when date_ok && stored date differs from today_ymd. */
+static inline int pr_parse_state_tsv(const char* buf, int n, int today_ymd, int date_ok, PrayerState* st) {
+    st->zila_idx = 0;
+    st->clock_mode = -1;
+    st->ifb_margin = 1;
+    st->done_date = today_ymd;
+    st->done_mask = 0;
+    st->use_csv = 1;
+    pr_reset_jamat_defaults(st->jamat_offs);
+
+    if (buf && n >= 4 && buf[0] == 'p' && buf[1] == '1' && buf[2] == '\t') {
+        const char* p = buf + 3;
+        const char* end = buf + n;
+        int z = 0, cm = -1, ifb = 1, dd = today_ymd, dm = 0, uc = 1;
+        if (pr_parse_int_field(&p, end, &z) && z >= 0 && z < 64) st->zila_idx = z;
+        if (pr_parse_int_field(&p, end, &cm) && cm >= -1 && cm <= 1) st->clock_mode = cm;
+        if (pr_parse_int_field(&p, end, &ifb)) st->ifb_margin = ifb ? 1 : 0;
+        if (pr_parse_int_field(&p, end, &dd)) st->done_date = dd;
+        if (pr_parse_int_field(&p, end, &dm)) st->done_mask = dm & 0x1F;
+        if (pr_parse_int_field(&p, end, &uc)) st->use_csv = uc ? 1 : 0;
+        for (int i = 0; i < 5; ++i) {
+            int jv = 0;
+            if (pr_parse_int_field(&p, end, &jv)) st->jamat_offs[i] = pr_clamp_jamat_offset(jv);
+        }
+    }
+    if (date_ok && st->done_date != today_ymd) {
+        st->done_date = today_ymd;
+        st->done_mask = 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* Tabular Kuwaiti Hijri approximation from Gregorian date. */
@@ -310,25 +446,65 @@ static inline int match_csv_line_pair(const char* line, size_t len, const char* 
 }
 
 /*
- * Zero-heap single-pass streaming SD CSV lookup using an 8 KB chunk buffer.
- * Finds both (m1,d1) and (m2,d2) in one scan; returns bitmask (1 = today, 2 = tomorrow).
+ * Re-entrant 2 KB stack-buffered CSV stream matcher shared by plugin and Home screen.
+ * Finds both (m1,d1) and (m2,d2) in one pass; returns bitmask (1 = today, 2 = tomorrow).
  */
-static inline int lookup_sd_csv_pair(const avocado_plugin_api_t* api, const char* rel_sd_path,
-                              const char* zila_name, const char* zila_slug,
-                              int m1, int d1, int out1[6],
-                              int m2, int d2, int out2[6]) {
-    if (!api || api->ext3_magic != AVOCADO_PLUGIN_EXT3_MAGIC || !api->read_sd_file) return 0;
+typedef int (*pr_chunk_read_fn)(void* ctx, int off, char* buf, int cap);
+
+static inline int pr_parse_row_zila_mmdd(const char* line, size_t len, const char* zila_name,
+                                         const char* zila_slug, char out_mmdd[6]) {
+    const char* cols[2];
+    size_t clens[2];
+    int nc = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len && nc < 2; ++i) {
+        if (i == len || line[i] == ',') {
+            size_t s = start;
+            size_t e = i;
+            while (s < e && (line[s] == ' ' || line[s] == '\t')) ++s;
+            while (e > s && (line[e - 1] == ' ' || line[e - 1] == '\r' || line[e - 1] == '\t')) --e;
+            if (e >= s + 2 && line[s] == '"' && line[e - 1] == '"') { ++s; --e; }
+            cols[nc] = line + s;
+            clens[nc] = e - s;
+            ++nc;
+            start = i + 1;
+        }
+    }
+    if (nc < 2) return 0;
+    if (!(pr_ci_eq(cols[0], clens[0], zila_name) || pr_ci_eq(cols[0], clens[0], zila_slug))) return 0;
+    const char* dp = cols[1];
+    size_t dl = clens[1];
+    if (dl >= 10 && dp[4] == '-' && dp[7] == '-') { dp += 5; dl -= 5; }
+    if (dl != 5 || dp[2] != '-') return 0;
+    for (int i = 0; i < 5; ++i) out_mmdd[i] = dp[i];
+    out_mmdd[5] = '\0';
+    return 1;
+}
+
+static inline int pr_cmp_mmdd(const char* a, const char* b) {
+    for (int i = 0; i < 5; ++i) {
+        if (a[i] != b[i]) return (unsigned char)a[i] - (unsigned char)b[i];
+    }
+    return 0;
+}
+
+static inline int pr_scan_csv_stream(pr_chunk_read_fn read_fn, void* ctx,
+                                     const char* zila_name, const char* zila_slug,
+                                     int m1, int d1, int out1[6],
+                                     int m2, int d2, int out2[6]) {
+    if (!read_fn) return 0;
     char expect1[6], expect2[6];
     fmt_mmdd(m1, d1, expect1);
     fmt_mmdd(m2, d2, expect2);
 
-    static char chunk[8193];
-    static char carry[256];
+    char chunk[2049];
+    char carry[256];
     size_t carry_len = 0;
     int off = 0;
     int found = 0;
+    int tried_seek = 0;
     for (;;) {
-        int got = api->read_sd_file(api->host, rel_sd_path, off, chunk, (int)sizeof(chunk));
+        int got = read_fn(ctx, off, chunk, (int)sizeof(chunk));
         if (got <= 0) break;
         off += got;
         int pos = 0;
@@ -353,10 +529,56 @@ static inline int lookup_sd_csv_pair(const avocado_plugin_api_t* api, const char
                 for (int j = 0; j < rem; ++j) carry[carry_len++] = chunk[pos + j];
             }
         }
+        /* Sorted single-district fast-path: skip ahead on months >= 3 instead of scanning Jan..target linearly. */
+        if (!tried_seek && !(found & 1) && got == (int)sizeof(chunk) - 1 && m1 >= 3) {
+            tried_seek = 1;
+            int est = ((m1 - 1) * 28 + (d1 - 1)) * 44;
+            if (est > off) {
+                char probe[256];
+                int pg = read_fn(ctx, est, probe, (int)sizeof(probe));
+                if (pg > 0) {
+                    int nl = 0;
+                    while (nl < pg && probe[nl] != '\n') ++nl;
+                    if (nl + 1 < pg) {
+                        int nl2 = nl + 1;
+                        while (nl2 < pg && probe[nl2] != '\n') ++nl2;
+                        char mmdd[6];
+                        if (pr_parse_row_zila_mmdd(probe + nl + 1, (size_t)(nl2 - (nl + 1)),
+                                                   zila_name, zila_slug, mmdd) &&
+                            pr_cmp_mmdd(mmdd, expect1) <= 0) {
+                            off = est + nl + 1;
+                            carry_len = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (carry_len > 0) {
         found |= match_csv_line_pair(carry, carry_len, zila_name, zila_slug,
                                      expect1, expect2, out1, out2);
     }
     return found;
+}
+
+typedef struct {
+    const avocado_plugin_api_t* api;
+    const char* rel_sd_path;
+} PrSdReadCtx;
+
+static inline int pr_plugin_read_chunk(void* vctx, int off, char* buf, int cap) {
+    const PrSdReadCtx* c = (const PrSdReadCtx*)vctx;
+    return c->api->read_sd_file(c->api->host, c->rel_sd_path, off, buf, cap);
+}
+
+static inline int lookup_sd_csv_pair(const avocado_plugin_api_t* api, const char* rel_sd_path,
+                                     const char* zila_name, const char* zila_slug,
+                                     int m1, int d1, int out1[6],
+                                     int m2, int d2, int out2[6]) {
+    if (!api || api->ext3_magic != AVOCADO_PLUGIN_EXT3_MAGIC || !api->read_sd_file) return 0;
+    PrSdReadCtx ctx;
+    ctx.api = api;
+    ctx.rel_sd_path = rel_sd_path;
+    return pr_scan_csv_stream(pr_plugin_read_chunk, &ctx, zila_name, zila_slug,
+                              m1, d1, out1, m2, d2, out2);
 }

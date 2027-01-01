@@ -325,7 +325,7 @@ private:
     const std::vector<MediaEntry>& get_font_entries();
     void invalidate_font_cache() { font_entries_valid_ = false; }
     void sync_datetime_ui_if_open();
-    bool refresh_home_prayer_cache();
+    bool refresh_home_prayer_cache(bool check_disk = false);
     void update_home_prayer_banner();
     bool use_per_book_fmt() const { return book_.is_open() && book_prog_.fmt.enabled; }
     uint8_t active_reading_font_size() const {
@@ -1086,13 +1086,14 @@ private:
     struct HomePrayerCache {
         bool valid = false;
         int y = 0, m = 0, d = 0;
-        int64_t data_mtime = -2;
         int64_t csv_mtime = -2;
         int64_t root_csv_mtime = -2;
         int zila_idx = 0;
         int clock_mode = -1;
         int ifb_margin = 1;
         int use_csv = 1;
+        int done_mask = 0;
+        int jamat_offs[5]{20, 30, 15, 5, 30};
         int today_mins[6]{};
         int tomorrow_fajr = 0;
     } home_prayer_cache_{};

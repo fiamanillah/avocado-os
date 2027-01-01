@@ -29,7 +29,6 @@ static void* row_cbs[MAX_PAGE_ROWS];
 static int row_tis[MAX_PAGE_ROWS];
 static int row_slots;
 static char status_msg[72];
-static char s_io_buf[8192];
 
 static void str_copy(char* dst, size_t cap, const char* src) {
     size_t i = 0;
@@ -65,9 +64,10 @@ static char* put_int(char* p, char* end, int v) {
 static void render(void);
 
 static void save_all(void) {
-    char* p = s_io_buf;
-    char* end = s_io_buf + sizeof(s_io_buf);
-    for (int i = task_count - 1; i >= 0; --i) {
+    char io_buf[5600];
+    char* p = io_buf;
+    char* end = io_buf + sizeof(io_buf);
+    for (int i = 0; i < task_count; ++i) {
         if (p + 3 >= end) break;
         *p++ = tasks[i].done ? '1' : '0';
         *p++ = '\t';
@@ -75,22 +75,23 @@ static void save_all(void) {
         if (p + 1 < end) *p++ = '\n';
     }
     *p = '\0';
-    api->save_data(api->host, s_io_buf, (int)(p - s_io_buf));
+    api->save_data(api->host, io_buf, (int)(p - io_buf));
 }
 
 static void load_all(void) {
-    int n = api->load_data(api->host, s_io_buf, (int)sizeof(s_io_buf));
+    char io_buf[5600];
+    int n = api->load_data(api->host, io_buf, (int)sizeof(io_buf));
     task_count = 0;
     status_msg[0] = '\0';
     if (n <= 0) {
         task_count = 2;
-        tasks[0].done = 1; str_copy(tasks[0].title, MAX_TITLE, "Tap checkbox to toggle done");
-        tasks[1].done = 0; str_copy(tasks[1].title, MAX_TITLE, "Tap + New to add a task");
+        tasks[0].done = 0; str_copy(tasks[0].title, MAX_TITLE, "Tap + New to add a task");
+        tasks[1].done = 1; str_copy(tasks[1].title, MAX_TITLE, "Tap checkbox to toggle done");
         save_all();
         return;
     }
-    const char* p = s_io_buf;
-    const char* end = s_io_buf + n;
+    const char* p = io_buf;
+    const char* end = io_buf + n;
     while (p < end && task_count < MAX_TASKS) {
         const char* nl = p;
         while (nl < end && *nl != '\n') ++nl;
@@ -116,11 +117,6 @@ static void load_all(void) {
             if (ti > 0) ++task_count;
         }
         p = nl + 1;
-    }
-    for (int i = 0; i < task_count / 2; ++i) {
-        TaskItem tmp = tasks[i];
-        tasks[i] = tasks[task_count - 1 - i];
-        tasks[task_count - 1 - i] = tmp;
     }
 }
 
@@ -165,9 +161,39 @@ static void trim_title(char* dst, size_t cap, const char* src) {
 static void on_toggle_task(void* ctx) {
     int idx = (int)(intptr_t)ctx;
     if (idx < 0 || idx >= task_count) return;
+    int prev_done = 0;
+    for (int i = 0; i < task_count; ++i) {
+        if (tasks[i].done) ++prev_done;
+    }
     tasks[idx].done = tasks[idx].done ? 0 : 1;
+    int had_status = (status_msg[0] != '\0');
     status_msg[0] = '\0';
     save_all();
+
+    int done_cnt = prev_done + (tasks[idx].done ? 1 : -1);
+    int open_cnt = task_count - done_cnt;
+    void* cb = NULL;
+    for (int s = 0; s < row_slots; ++s) {
+        if (row_tis[s] == idx) { cb = row_cbs[s]; break; }
+    }
+    if (!had_status && cb && sum_lbl && tab_btns[0] && tab_btns[1] && tab_btns[2] &&
+        ((prev_done > 0) == (done_cnt > 0))) {
+        api->set_text(cb, tasks[idx].done ? ICO_CHECK : "");
+        api->set_button_style(cb, tasks[idx].done ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
+        if (tasks[idx].done) api->set_font_size(cb, AVOCADO_FONT_ICON_LG);
+
+        char hdr[48];
+        format_summary(hdr, sizeof(hdr), open_cnt, done_cnt);
+        api->set_text(sum_lbl, hdr);
+
+        const int counts[3] = {task_count, open_cnt, done_cnt};
+        for (int ti = 0; ti < 3; ++ti) {
+            char tl[28];
+            format_tab(tl, sizeof(tl), ti, counts[ti]);
+            api->set_text(tab_btns[ti], tl);
+        }
+        return;
+    }
     render();
 }
 
@@ -191,8 +217,9 @@ static void on_add_submitted(void* ctx, const char* text) {
     char clean[MAX_TITLE];
     trim_title(clean, MAX_TITLE, text);
     if (!clean[0]) return;
-    tasks[task_count].done = 0;
-    str_copy(tasks[task_count].title, MAX_TITLE, clean);
+    for (int i = task_count; i > 0; --i) tasks[i] = tasks[i - 1];
+    tasks[0].done = 0;
+    str_copy(tasks[0].title, MAX_TITLE, clean);
     ++task_count;
     status_msg[0] = '\0';
     filter_mode = (filter_mode == 2) ? 0 : filter_mode;
@@ -274,7 +301,7 @@ static void render(void) {
     int filtered[MAX_TASKS];
     int fcount = 0;
     for (int pass = 0; pass < 2; ++pass) {
-        for (int i = task_count - 1; i >= 0; --i) {
+        for (int i = 0; i < task_count; ++i) {
             if (pass == 0) {
                 if (tasks[i].done) ++done_cnt;
                 else ++open_cnt;

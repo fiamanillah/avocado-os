@@ -30,58 +30,46 @@ int64_t path_mtime_ns(const std::string& p) {
         std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count());
 }
 
+struct HomeFileCtx {
+    FILE* fp = nullptr;
+    int pos = 0;
+};
+
+int file_chunk_read(void* vctx, int off, char* buf, int cap) {
+    auto* c = static_cast<HomeFileCtx*>(vctx);
+    if (off != c->pos) {
+        if (std::fseek(c->fp, static_cast<long>(off), SEEK_SET) != 0) return -1;
+        c->pos = off;
+    }
+    const size_t n = std::fread(buf, 1, static_cast<size_t>(cap - 1), c->fp);
+    c->pos += static_cast<int>(n);
+    return static_cast<int>(n);
+}
+
 int scan_csv_pair_file(const std::string& path, const BdZila& z,
                        int m1, int d1, int out1[6], int m2, int d2, int out2[6]) {
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return 0;
-    char exp1[6], exp2[6];
-    fmt_mmdd(m1, d1, exp1);
-    fmt_mmdd(m2, d2, exp2);
-
-    char chunk[8192];
-    char carry[256];
-    size_t carry_len = 0;
-    int found = 0;
-    for (;;) {
-        size_t got = std::fread(chunk, 1, sizeof(chunk), fp);
-        if (got == 0) break;
-        size_t pos = 0;
-        for (size_t i = 0; i < got; ++i) {
-            if (chunk[i] == '\n') {
-                size_t seg = i - pos;
-                if (carry_len + seg < sizeof(carry)) {
-                    std::memcpy(carry + carry_len, chunk + pos, seg);
-                    found |= match_csv_line_pair(carry, carry_len + seg, z.name, z.slug,
-                                                 exp1, exp2, out1, out2);
-                    if (found == 3) {
-                        std::fclose(fp);
-                        return found;
-                    }
-                }
-                carry_len = 0;
-                pos = i + 1;
-            }
-        }
-        size_t rem = got - pos;
-        if (rem > 0) {
-            if (carry_len + rem >= sizeof(carry)) {
-                carry_len = 0;
-            } else {
-                std::memcpy(carry + carry_len, chunk + pos, rem);
-                carry_len += rem;
-            }
-        }
-    }
+    HomeFileCtx ctx{fp, 0};
+    const int found = pr_scan_csv_stream(file_chunk_read, &ctx, z.name, z.slug,
+                                         m1, d1, out1, m2, d2, out2);
     std::fclose(fp);
-    if (carry_len > 0) {
-        found |= match_csv_line_pair(carry, carry_len, z.name, z.slug, exp1, exp2, out1, out2);
-    }
     return found;
 }
 
 }  // namespace
 
-bool AvocadoApp::refresh_home_prayer_cache() {
+bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
+    const auto dt = hal_.get_time();
+    if (dt.year < 2024) return home_prayer_cache_.valid;
+
+    if (!check_disk && home_prayer_cache_.valid &&
+        home_prayer_cache_.y == dt.year &&
+        home_prayer_cache_.m == dt.month &&
+        home_prayer_cache_.d == dt.day) {
+        return true;
+    }
+
     std::string prayer_dir = paths_.apps_dir() + "/prayer";
     bool has_prayer = false;
     if (plugins_cache_valid_) {
@@ -102,63 +90,43 @@ bool AvocadoApp::refresh_home_prayer_cache() {
         return false;
     }
 
-    const auto dt = hal_.get_time();
-    if (dt.year < 2024) return home_prayer_cache_.valid;
-
     const std::string data_path = prayer_dir + "/data.tsv";
+    const int today_key = dt.year * 10000 + dt.month * 100 + dt.day;
+    PrayerState pst;
+    {
+        char buf[160]{};
+        int n = 0;
+        if (FILE* df = std::fopen(data_path.c_str(), "rb")) {
+            n = static_cast<int>(std::fread(buf, 1, sizeof(buf) - 1, df));
+            std::fclose(df);
+        }
+        pr_parse_state_tsv(buf, n, today_key, 1, &pst);
+    }
+
     const std::string app_root_csv = paths_.sd_root() + "/apps/prayer/prayer_bd.csv";
     const std::string sd_root_csv = paths_.sd_root() + "/prayer_bd.csv";
-    const int64_t data_mt = path_mtime_ns(data_path);
-    const int64_t root_mt = static_cast<int64_t>(
-        static_cast<uint64_t>(path_mtime_ns(app_root_csv)) ^
-        (static_cast<uint64_t>(path_mtime_ns(sd_root_csv)) * 1315423911ULL));
-
-    int zila = 0, cmode = -1, ifb = 1, ucsv = 1;
-    bool parsed_data = false;
-    auto read_data_tsv = [&]() {
-        if (parsed_data) return;
-        parsed_data = true;
-        if (FILE* df = std::fopen(data_path.c_str(), "rb")) {
-            char buf[128]{};
-            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, df);
-            std::fclose(df);
-            if (n >= 4 && std::strncmp(buf, "p1\t", 3) == 0) {
-                int dd = 0, dm = 0;
-                int got = std::sscanf(buf + 3, "%d\t%d\t%d\t%d\t%d\t%d",
-                                      &zila, &cmode, &ifb, &dd, &dm, &ucsv);
-                if (got < 1 || zila < 0 || zila >= 64) zila = 0;
-                if (got < 2 || cmode < -1 || cmode > 1) cmode = -1;
-                ifb = (got >= 3) ? (ifb ? 1 : 0) : 1;
-                ucsv = (got >= 6) ? (ucsv ? 1 : 0) : 1;
-            }
-        }
-    };
+    const std::string zcsv = prayer_dir + "/data/" + kBdZilas[pst.zila_idx].slug + ".csv";
+    const int64_t root_mt = pst.use_csv
+        ? static_cast<int64_t>(
+              static_cast<uint64_t>(path_mtime_ns(app_root_csv)) ^
+              (static_cast<uint64_t>(path_mtime_ns(sd_root_csv)) * 1315423911ULL))
+        : -1;
+    const int64_t csv_mt = pst.use_csv ? path_mtime_ns(zcsv) : -1;
 
     if (home_prayer_cache_.valid &&
         home_prayer_cache_.y == dt.year &&
         home_prayer_cache_.m == dt.month &&
         home_prayer_cache_.d == dt.day &&
-        home_prayer_cache_.root_csv_mtime == root_mt) {
-        if (home_prayer_cache_.data_mtime == data_mt) {
-            const std::string zcsv = prayer_dir + "/data/" + kBdZilas[home_prayer_cache_.zila_idx].slug + ".csv";
-            if (home_prayer_cache_.csv_mtime == path_mtime_ns(zcsv)) {
-                return true;
-            }
-        } else {
-            read_data_tsv();
-            home_prayer_cache_.data_mtime = data_mt;
-            home_prayer_cache_.clock_mode = cmode;
-            if (zila == home_prayer_cache_.zila_idx &&
-                ifb == home_prayer_cache_.ifb_margin &&
-                ucsv == home_prayer_cache_.use_csv) {
-                const std::string zcsv = prayer_dir + "/data/" + kBdZilas[zila].slug + ".csv";
-                if (home_prayer_cache_.csv_mtime == path_mtime_ns(zcsv)) {
-                    return true;
-                }
-            }
-        }
+        home_prayer_cache_.root_csv_mtime == root_mt &&
+        home_prayer_cache_.csv_mtime == csv_mt &&
+        pst.zila_idx == home_prayer_cache_.zila_idx &&
+        pst.ifb_margin == home_prayer_cache_.ifb_margin &&
+        pst.use_csv == home_prayer_cache_.use_csv) {
+        home_prayer_cache_.clock_mode = pst.clock_mode;
+        home_prayer_cache_.done_mask = pst.done_mask;
+        for (int i = 0; i < 5; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
+        return true;
     }
-    read_data_tsv();
 
     static const int kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     int leap = ((dt.year % 4 == 0 && dt.year % 100 != 0) || (dt.year % 400 == 0)) ? 1 : 0;
@@ -169,13 +137,11 @@ bool AvocadoApp::refresh_home_prayer_cache() {
         if (++nm > 12) { nm = 1; ++ny; }
     }
 
-    const BdZila& z = kBdZilas[zila];
-    const std::string zcsv = prayer_dir + "/data/" + z.slug + ".csv";
-    const int64_t csv_mt = path_mtime_ns(zcsv);
+    const BdZila& z = kBdZilas[pst.zila_idx];
 
     int tom[6]{};
     int found = 0;
-    if (ucsv) {
+    if (pst.use_csv) {
         const std::string cand[3] = {zcsv, app_root_csv, sd_root_csv};
         for (const auto& cp : cand) {
             found = scan_csv_pair_file(cp, z, dt.month, dt.day, home_prayer_cache_.today_mins,
@@ -185,25 +151,26 @@ bool AvocadoApp::refresh_home_prayer_cache() {
     }
     if (!(found & 1)) {
         compute_hanafi_times(dt.year, dt.month, dt.day, z.lat_e4, z.lon_e4, 6.0,
-                             ifb, home_prayer_cache_.today_mins);
+                             pst.ifb_margin, home_prayer_cache_.today_mins);
     }
     if (found & 2) {
         home_prayer_cache_.tomorrow_fajr = tom[0];
     } else {
-        compute_hanafi_times(ny, nm, nd, z.lat_e4, z.lon_e4, 6.0, ifb, tom);
+        compute_hanafi_times(ny, nm, nd, z.lat_e4, z.lon_e4, 6.0, pst.ifb_margin, tom);
         home_prayer_cache_.tomorrow_fajr = tom[0];
     }
 
     home_prayer_cache_.y = dt.year;
     home_prayer_cache_.m = dt.month;
     home_prayer_cache_.d = dt.day;
-    home_prayer_cache_.data_mtime = data_mt;
     home_prayer_cache_.csv_mtime = csv_mt;
     home_prayer_cache_.root_csv_mtime = root_mt;
-    home_prayer_cache_.zila_idx = zila;
-    home_prayer_cache_.clock_mode = cmode;
-    home_prayer_cache_.ifb_margin = ifb;
-    home_prayer_cache_.use_csv = ucsv;
+    home_prayer_cache_.zila_idx = pst.zila_idx;
+    home_prayer_cache_.clock_mode = pst.clock_mode;
+    home_prayer_cache_.ifb_margin = pst.ifb_margin;
+    home_prayer_cache_.use_csv = pst.use_csv;
+    home_prayer_cache_.done_mask = pst.done_mask;
+    for (int i = 0; i < 5; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
     home_prayer_cache_.valid = true;
     return true;
 }
@@ -214,43 +181,48 @@ void AvocadoApp::update_home_prayer_banner() {
 
     const auto dt = hal_.get_time();
     const int now_min = std::clamp<int>(dt.hour, 0, 23) * 60 + std::clamp<int>(dt.minute, 0, 59);
-    int next_s = 0, rem = 0;
-    bool is_tom = false;
-    bool found = false;
-    for (int k = 0; k < 6; ++k) {
-        if (now_min < home_prayer_cache_.today_mins[k]) {
-            next_s = k;
-            rem = home_prayer_cache_.today_mins[k] - now_min;
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        next_s = 0;
-        rem = (1440 - now_min) + home_prayer_cache_.tomorrow_fajr;
-        is_tom = true;
-    }
+    int next_s = 0, rem = 0, is_jamat = 0, is_tom = 0;
+    pr_compute_next_event(now_min, home_prayer_cache_.today_mins,
+                          home_prayer_cache_.tomorrow_fajr,
+                          home_prayer_cache_.jamat_offs,
+                          home_prayer_cache_.done_mask,
+                          &next_s, &rem, &is_jamat, &is_tom);
 
-    const int pmin = is_tom ? home_prayer_cache_.tomorrow_fajr : home_prayer_cache_.today_mins[next_s];
+    const int adhan_min = is_tom ? home_prayer_cache_.tomorrow_fajr
+                                 : home_prayer_cache_.today_mins[next_s];
+    const int jmin = is_tom
+        ? ((adhan_min + home_prayer_cache_.jamat_offs[0]) % 1440)
+        : pr_jamat_min(next_s, home_prayer_cache_.today_mins, home_prayer_cache_.jamat_offs);
+
     const bool use_24h = (home_prayer_cache_.clock_mode == 0 || home_prayer_cache_.clock_mode == 1)
                              ? (home_prayer_cache_.clock_mode == 1)
                              : cfg_.clock_24h;
-    char tbuf[16];
-    const int hh = (pmin / 60) % 24;
-    const int mm = pmin % 60;
-    if (use_24h) {
-        std::snprintf(tbuf, sizeof(tbuf), "%02d:%02d", hh, mm);
-    } else {
-        int h12 = hh % 12;
-        if (h12 == 0) h12 = 12;
-        std::snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, mm, (hh >= 12) ? "PM" : "AM");
-    }
+    auto fmt_clk = [&](int m, char* out, size_t cap) {
+        const int hh = (m / 60) % 24;
+        const int mm = m % 60;
+        if (use_24h) {
+            std::snprintf(out, cap, "%02d:%02d", hh, mm);
+        } else {
+            int h12 = hh % 12;
+            if (h12 == 0) h12 = 12;
+            std::snprintf(out, cap, "%d:%02d %s", h12, mm, (hh >= 12) ? "PM" : "AM");
+        }
+    };
+    char abuf[16], jbuf[16];
+    fmt_clk(adhan_min, abuf, sizeof(abuf));
 
     char left_s[64];
     if (next_s == 1) {
-        std::snprintf(left_s, sizeof(left_s), "Fajr ends (Sunrise)  \xC2\xB7  %s", tbuf);
+        std::snprintf(left_s, sizeof(left_s), "Fajr ends (Sunrise)  \xC2\xB7  %s", abuf);
+    } else if (is_jamat && jmin >= 0) {
+        fmt_clk(jmin, jbuf, sizeof(jbuf));
+        std::snprintf(left_s, sizeof(left_s), "%s Jamat  \xC2\xB7  %s", kHomeSlotNames[next_s], jbuf);
+    } else if (jmin >= 0) {
+        fmt_clk(jmin, jbuf, sizeof(jbuf));
+        std::snprintf(left_s, sizeof(left_s), "Next: %s  \xC2\xB7  %s (J %s)",
+                      kHomeSlotNames[next_s], abuf, jbuf);
     } else {
-        std::snprintf(left_s, sizeof(left_s), "Next: %s  \xC2\xB7  %s", kHomeSlotNames[next_s], tbuf);
+        std::snprintf(left_s, sizeof(left_s), "Next: %s  \xC2\xB7  %s", kHomeSlotNames[next_s], abuf);
     }
 
     char right_s[32];
@@ -824,7 +796,7 @@ void AvocadoApp::render_home() {
     // 7. Compact Next-Prayer strip in the 62px band above the dock (only if prayer plugin installed)
     home_prayer_left_lbl_ = nullptr;
     home_prayer_right_lbl_ = nullptr;
-    if (refresh_home_prayer_cache()) {
+    if (refresh_home_prayer_cache(true)) {
         lv_obj_t* pstrip = lv_button_create(root_);
         lv_obj_set_size(pstrip, ui::kShellContentW, 44);
         lv_obj_align(pstrip, LV_ALIGN_TOP_MID, 0, ui::kShellStatusH + 1004);

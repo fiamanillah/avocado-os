@@ -32,6 +32,9 @@ public:
 
     // Invoke registered periodic/minute callback on main UI thread when !epd_busy().
     void dispatch_tick();
+    void dispatch_minute_tick();
+    uint32_t next_tick_wait_ms() const;
+    bool is_download_active() const;
 
     void request_exit();
     bool consume_exit_request();

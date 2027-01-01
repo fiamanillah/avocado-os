@@ -13,6 +13,10 @@
 
 namespace fs = std::filesystem;
 
+#ifdef AVOCADO_TARGET_ESP32S31
+extern void LvAdapterEpdiy_WakeTick();
+#endif
+
 namespace avocado {
 
 namespace {
@@ -35,6 +39,9 @@ struct PluginSessionState {
     std::thread dl_worker;
     std::atomic<bool> dl_busy{false};
     int dl_result = -4;  // -4=idle, 0=busy, >0=saved bytes, -1=err, -2=wifi off
+    FILE* read_fp = nullptr;
+    std::string read_path;
+    int read_off = 0;
     avocado_plugin_api_t api{};
     const lv_font_t* fonts[7]{};
     bool clock_24h = false;
@@ -323,35 +330,47 @@ void p_set_tick_cb(void* host, void (*on_tick)(void* ctx), void* ctx, int interv
     s_sess.last_tick_at = std::chrono::steady_clock::now();
 }
 
+void close_read_stream_locked() {
+    if (s_sess.read_fp) {
+        std::fclose(s_sess.read_fp);
+        s_sess.read_fp = nullptr;
+    }
+    s_sess.read_path.clear();
+    s_sess.read_off = 0;
+}
+
 int p_read_sd_file(void* host, const char* rel_sd_path, int offset, char* buf, int max_len) {
     (void)host;
     if (!buf || max_len <= 1 || offset < 0) return -1;
     std::string rel;
     if (!is_safe_rel_path(rel_sd_path, rel)) return -1;
-    std::string pdir, sd;
-    {
-        std::lock_guard<std::mutex> lk(s_sess.mu);
-        pdir = s_sess.plugin_dir;
-        sd = s_sess.sd_root;
-    }
+    std::lock_guard<std::mutex> lk(s_sess.mu);
     std::string full;
     if (rel.rfind("apps/", 0) == 0 || rel.rfind("plugin_data/", 0) == 0 || rel == "prayer_bd.csv") {
-        if (sd.empty()) return -1;
-        full = sd + "/" + rel;
+        if (s_sess.sd_root.empty()) return -1;
+        full = s_sess.sd_root + "/" + rel;
     } else {
-        if (pdir.empty()) return -1;
-        full = pdir + "/" + rel;
+        if (s_sess.plugin_dir.empty()) return -1;
+        full = s_sess.plugin_dir + "/" + rel;
     }
-    FILE* fp = std::fopen(full.c_str(), "rb");
-    if (!fp) return -1;
-    if (offset > 0 && std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
-        std::fclose(fp);
-        return -1;
+    if (!s_sess.read_fp || s_sess.read_path != full || s_sess.read_off != offset) {
+        close_read_stream_locked();
+        s_sess.read_fp = std::fopen(full.c_str(), "rb");
+        if (!s_sess.read_fp) return -1;
+        if (offset > 0 && std::fseek(s_sess.read_fp, static_cast<long>(offset), SEEK_SET) != 0) {
+            close_read_stream_locked();
+            return -1;
+        }
+        s_sess.read_path = std::move(full);
+        s_sess.read_off = offset;
     }
     const size_t want = static_cast<size_t>(std::min(max_len - 1, 8192));
-    const size_t got = std::fread(buf, 1, want, fp);
-    const bool err = (std::ferror(fp) != 0);
-    std::fclose(fp);
+    const size_t got = std::fread(buf, 1, want, s_sess.read_fp);
+    const bool err = (std::ferror(s_sess.read_fp) != 0);
+    s_sess.read_off += static_cast<int>(got);
+    if (err || got < want) {
+        close_read_stream_locked();
+    }
     if (err) return -1;
     buf[got] = '\0';
     return static_cast<int>(got);
@@ -384,6 +403,7 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
     std::thread old_worker;
     {
         std::lock_guard<std::mutex> lk(s_sess.mu);
+        close_read_stream_locked();
         if (s_sess.dl_busy.load(std::memory_order_acquire)) return 0;
         if (s_sess.dl_worker.joinable()) old_worker = std::move(s_sess.dl_worker);
         h = s_sess.hal;
@@ -430,6 +450,9 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
                 s_sess.dl_result = rc;
             }
             s_sess.dl_busy.store(false, std::memory_order_release);
+#ifdef AVOCADO_TARGET_ESP32S31
+            LvAdapterEpdiy_WakeTick();
+#endif
         });
     }
     return 0;
@@ -476,6 +499,7 @@ void cleanup_locked(bool clear_prompt) {
     s_sess.tick_ctx = nullptr;
     s_sess.tick_interval_ms = 60000;
     s_sess.dl_result = -4;
+    close_read_stream_locked();
     s_sess.hal = nullptr;
     std::string().swap(s_sess.plugin_dir);
     std::string().swap(s_sess.sd_root);
@@ -632,6 +656,43 @@ void PluginLvglHost::dispatch_tick() {
         return;
     }
     cb(ctx);
+}
+
+void PluginLvglHost::dispatch_minute_tick() {
+    void (*cb)(void*) = nullptr;
+    void* ctx = nullptr;
+    Hal* hal = nullptr;
+    uint32_t gen = 0;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(s_sess.mu);
+        if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb || !s_sess.hal) return;
+        if (s_sess.tick_interval_ms < 30000) return;
+        s_sess.last_tick_at = now;
+        cb = s_sess.tick_cb;
+        ctx = s_sess.tick_ctx;
+        hal = s_sess.hal;
+        gen = s_sess.session_gen.load(std::memory_order_acquire);
+    }
+    if (hal->epd_busy()) return;
+    if (!s_sess.loaded.load(std::memory_order_acquire) ||
+        s_sess.session_gen.load(std::memory_order_acquire) != gen) {
+        return;
+    }
+    cb(ctx);
+}
+
+uint32_t PluginLvglHost::next_tick_wait_ms() const {
+    if (s_sess.dl_busy.load(std::memory_order_acquire)) return 250u;
+    std::lock_guard<std::mutex> lk(s_sess.mu);
+    if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb) return 60000u;
+    if (s_sess.dl_result != -4) return 250u;
+    return (s_sess.tick_interval_ms < 60000) ? static_cast<uint32_t>(std::max(250, s_sess.tick_interval_ms))
+                                             : 60000u;
+}
+
+bool PluginLvglHost::is_download_active() const {
+    return s_sess.dl_busy.load(std::memory_order_acquire);
 }
 
 void PluginLvglHost::request_exit() {

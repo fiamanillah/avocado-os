@@ -593,6 +593,7 @@ static void test_face_down_auto_sleep_and_usb_eject_loading() {
 
     hal.sim_epd_busy = false;
     app.tick(5000);  // starts face_down_since_ms_ = 5000
+    TEST_CHECK(app.suggested_idle_ms() <= 1250u);  // wake quickly to confirm sustained face-down
     app.tick(5800);  // +800ms < 1200ms
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
 
@@ -600,6 +601,11 @@ static void test_face_down_auto_sleep_and_usb_eject_loading() {
     app.tick(6600);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
     TEST_CHECK(hal.face_down_enabled == false);
+
+    // Sleep after 15s grace parks SD promptly and returns long idle (>=10s) rather than 200ms spinning
+    app.tick(7200);
+    app.tick(23000);
+    TEST_CHECK(app.suggested_idle_ms() >= 10000u);
 
     // Waking up resets debounce so it does not immediately re-sleep
     app.tick(7000);
@@ -1842,11 +1848,19 @@ static void test_plugin_entry_validation_and_home_prayer() {
     };
 
     TEST_CHECK(has_substr(lv_screen_active(), "Next: Asr"));
+    TEST_CHECK(has_substr(lv_screen_active(), "J 16:02"));
     TEST_CHECK(has_substr(lv_screen_active(), "in 47m"));
 
     hal.custom_time.minute = 1;
     app.tick(3500);
     TEST_CHECK(has_substr(lv_screen_active(), "in 46m"));
+
+    // Active waqt between Adhan (15:47) and Jamat (16:02) shows Jamat countdown on Home
+    hal.custom_time.minute = 52;
+    app.tick(4500);
+    TEST_CHECK(has_substr(lv_screen_active(), "Asr Jamat"));
+    TEST_CHECK(has_substr(lv_screen_active(), "16:02"));
+    TEST_CHECK(has_substr(lv_screen_active(), "in 10m"));
 
     TEST_CHECK(app.uninstall_plugin("prayer"));
     app.open_plugin_store();
