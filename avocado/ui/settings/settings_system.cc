@@ -866,19 +866,9 @@ void AvocadoApp::render_about_settings() {
                         {{"User-Agent: AvocadoOS"}, {"Accept: application/vnd.github+json"}}, "");
                     if (turned_on) a->hal_.set_wifi_enabled(false);
                     if (r.status_code >= 200 && r.status_code < 300) {
-                        std::string tag;
-                        json_extract_str(r.body, "tag_name", tag);
+                        std::string tag, dl_url;
+                        avocado::extract_github_ota_release(r.body, tag, dl_url);
                         std::string ver = (!tag.empty() && tag[0] == 'v') ? tag.substr(1) : tag;
-                        std::string dl_url;
-                        size_t p = r.body.find("avocado-app-");
-                        if (p != std::string::npos) {
-                            // Inspect only the enclosing asset JSON object { ... } (supports any field ordering).
-                            const size_t obj_b = r.body.rfind('{', p);
-                            const size_t obj_e = r.body.find('}', p);
-                            if (obj_b != std::string::npos && obj_e != std::string::npos && obj_e > obj_b) {
-                                json_extract_str(r.body.substr(obj_b, obj_e - obj_b + 1), "browser_download_url", dl_url);
-                            }
-                        }
                         if (ver == a->hal_.get_ota_info().running_version) {
                             a->ota_github_status_ = "Already up to date (v" + ver + ").";
                         } else if (!tag.empty() && is_https_url(dl_url)) {

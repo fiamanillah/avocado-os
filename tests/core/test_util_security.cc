@@ -150,6 +150,14 @@ static void test_http_redirect_and_bt_uart_helpers() {
         ids.push_back(std::move(id));
     });
     TEST_CHECK(ids.size() == 2 && ids[0] == "a" && ids[1] == "b");
+
+    // GitHub /releases/latest JSON with nested uploader:{} between name and browser_download_url
+    const std::string gh_rel =
+        R"({"tag_name":"v0.8.62","assets":[{"id":1,"name":"avocado-app-v0.8.62.bin","uploader":{"login":"fiamanillah","id":1},"browser_download_url":"https://github.com/fiamanillah/avocado-os/releases/download/v0.8.62/avocado-app-v0.8.62.bin"}]})";
+    std::string gh_tag, gh_url;
+    TEST_CHECK(avocado::extract_github_ota_release(gh_rel, gh_tag, gh_url));
+    TEST_CHECK(gh_tag == "v0.8.62");
+    TEST_CHECK(gh_url == "https://github.com/fiamanillah/avocado-os/releases/download/v0.8.62/avocado-app-v0.8.62.bin");
 }
 
 int main() {

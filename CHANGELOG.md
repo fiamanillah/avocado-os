@@ -17,6 +17,16 @@
 
 ---
 
+## [v0.8.62] — 2027-01-01
+- **Agent / Author**: Antigravity
+- **Summary**: Fixed GitHub Wi-Fi OTA release asset parsing (`No OTA .bin asset in latest release`) when `"uploader": {...}` sits between asset `"name"` and `"browser_download_url"`.
+- **Root Cause**: `settings_system.cc` scanned `r.body.find('}', p)` from `"avocado-app-"`, which stopped at the closing brace of the nested `"uploader"` object before reaching `"browser_download_url"`.
+- **Changes**:
+  - Added brace-aware `extract_github_ota_release()` in [`avocado_util.h`](avocado/core/avocado_util.h) using `json_for_each_object` + `json_for_each_kv`.
+  - Wired `extract_github_ota_release()` into [`settings_system.cc`](avocado/ui/settings/settings_system.cc) and added regression coverage in [`test_util_security.cc`](tests/core/test_util_security.cc).
+- **Files Modified**: `VERSION`, `CHANGELOG.md`, `avocado/hal/avocado_hal.h`, `avocado/core/avocado_util.h`, `avocado/ui/settings/settings_system.cc`, `tests/core/test_util_security.cc`
+- **Verification**: `make -j$(nproc) test`, `make test-asan`, `./firmware/tools/build_firmware.sh`.
+
 ## [v0.8.61] — 2027-01-01
 - **Agent / Author**: Antigravity
 - **Summary**: Added e-ink Prayer Times plugin (`v1.0.0`), integrated the live Next Prayer banner on the Home screen, and resolved all 14 firmware plugin-system, caching, concurrency, and deduplication audit findings.

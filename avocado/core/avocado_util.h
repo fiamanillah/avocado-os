@@ -775,4 +775,28 @@ inline BtUartEvent parse_bt_uart_line(std::string_view line) {
     return ev;
 }
 
+inline bool extract_github_ota_release(const std::string& json,
+                                       std::string& out_tag,
+                                       std::string& out_dl_url) {
+    out_tag.clear();
+    out_dl_url.clear();
+    json_extract_str(json, "tag_name", out_tag);
+    const size_t ab = json_find_key_value(json, "assets");
+    if (ab != std::string::npos && ab < json.size() && json[ab] == '[') {
+        json_for_each_object(json, ab + 1, [&](std::string_view sv) {
+            if (!out_dl_url.empty()) return;
+            std::string aname, aurl;
+            json_for_each_kv(sv, [&](std::string_view k, std::string_view v) {
+                if (k == "name") json_decode_sv_str(v, aname);
+                else if (k == "browser_download_url") json_decode_sv_str(v, aurl);
+            });
+            if (aname.rfind("avocado-app-", 0) == 0 && aname.size() > 4 &&
+                aname.compare(aname.size() - 4, 4, ".bin") == 0 && is_https_url(aurl)) {
+                out_dl_url = std::move(aurl);
+            }
+        });
+    }
+    return !out_tag.empty() && !out_dl_url.empty();
+}
+
 }  // namespace avocado
