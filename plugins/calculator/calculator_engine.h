@@ -126,6 +126,7 @@ static void CalcInput(Calculator* c, char key) {
         if (c->input[0] == '-') {
             for (size_t i = 0; i < length; ++i) c->input[i] = c->input[i + 1];
         } else {
+            if (length + 2 > sizeof(c->input)) return;
             for (size_t i = length + 1; i > 0; --i) c->input[i] = c->input[i - 1];
             c->input[0] = '-';
         }

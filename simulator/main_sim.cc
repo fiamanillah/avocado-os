@@ -1160,6 +1160,44 @@ int main(int argc, char** argv) {
                 }
             }
             app.open_plugin_store();
+            app.open_plugin_app("prayer");
+            std::vector<lv_obj_t*> st3{lv_screen_active()};
+            while (!st3.empty()) {
+                lv_obj_t* o = st3.back(); st3.pop_back();
+                if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+                    lv_obj_t* ch = lv_obj_get_child(o, 0);
+                    const char* txt = ch ? lv_label_get_text(ch) : nullptr;
+                    if (txt && std::strcmp(txt, "\xEE\x8A\xB9") == 0) {
+                        lv_obj_send_event(o, LV_EVENT_CLICKED, nullptr);
+                        lv_refr_now(disp);
+                        apply_eink_postprocess(hal, 3401);
+                        save_bmp("build-sim/prayer_cal_preview.bmp", g_disp.eink_argb);
+                        std::vector<lv_obj_t*> st4{lv_screen_active()};
+                        while (!st4.empty()) {
+                            lv_obj_t* d = st4.back(); st4.pop_back();
+                            if (lv_obj_check_type(d, &lv_button_class) && lv_obj_get_child_count(d) > 0) {
+                                lv_obj_t* dch = lv_obj_get_child(d, 0);
+                                const char* dt = dch ? lv_label_get_text(dch) : nullptr;
+                                if (dt && std::strcmp(dt, "15") == 0) {
+                                    lv_obj_send_event(d, LV_EVENT_CLICKED, nullptr);
+                                    lv_refr_now(disp);
+                                    apply_eink_postprocess(hal, 3401);
+                                    save_bmp("build-sim/prayer_date_preview.bmp", g_disp.eink_argb);
+                                    break;
+                                }
+                            }
+                            for (uint32_t ci = 0; ci < lv_obj_get_child_count(d); ++ci) {
+                                st4.push_back(lv_obj_get_child(d, ci));
+                            }
+                        }
+                        break;
+                    }
+                }
+                for (uint32_t ci = 0; ci < lv_obj_get_child_count(o); ++ci) {
+                    st3.push_back(lv_obj_get_child(o, ci));
+                }
+            }
+            app.open_plugin_store();
         }
 
         // Footnote popup sheet preview over Reader (English + Bangla shaping)

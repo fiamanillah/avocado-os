@@ -25,6 +25,17 @@ namespace {
 // when monochrome mode is active (keeps FreeType's cached A8 bitmaps intact for instant AA toggles).
 std::atomic<bool> s_lvgl_glyphs_mono{false};
 const void* (*s_ft_orig_get_glyph_bitmap)(lv_font_glyph_dsc_t*, lv_draw_buf_t*) = nullptr;
+lv_draw_buf_t s_mono_buf[4]{};
+std::vector<uint8_t> s_mono_pixels[4];
+size_t s_mono_slot = 0;
+
+void release_mono_glyph_scratch() {
+    for (auto& buf : s_mono_pixels) {
+        std::vector<uint8_t>().swap(buf);
+    }
+    for (auto& d : s_mono_buf) d = {};
+    s_mono_slot = 0;
+}
 
 const void* avocado_ft_get_glyph_bitmap_cb(lv_font_glyph_dsc_t* g_dsc, lv_draw_buf_t* draw_buf) {
     if (!s_ft_orig_get_glyph_bitmap) return nullptr;
@@ -34,9 +45,6 @@ const void* avocado_ft_get_glyph_bitmap_cb(lv_font_glyph_dsc_t* g_dsc, lv_draw_b
         src->header.h == 0 || src->header.stride == 0) {
         return src;
     }
-    static lv_draw_buf_t s_mono_buf[4]{};
-    static std::vector<uint8_t> s_mono_pixels[4];
-    static size_t s_mono_slot = 0;
     const size_t slot = s_mono_slot;
     s_mono_slot = (s_mono_slot + 1u) & 3u;
     const size_t total = static_cast<size_t>(src->header.h) * static_cast<size_t>(src->header.stride);
@@ -179,6 +187,7 @@ void AvocadoApp::free_ui_fonts() {
     del(font_count_big_);
     for (auto*& fb : ui_fallback_fonts_) del(fb);
     ui_fallback_fonts_.clear();
+    release_mono_glyph_scratch();
 }
 
 void AvocadoApp::free_icon_fonts() {
@@ -221,7 +230,7 @@ void AvocadoApp::reload_icon_fonts() {
     font_icon_md_ = load_icon(34);
     font_icon_lg_ = load_icon(40);
     font_icon_back_ = load_icon(44);
-    font_icon_xl_ = load_icon(52);
+    font_icon_xl_ = load_icon(58);
 }
 
 std::string AvocadoApp::resolve_font_file(const std::string& filename) const {
@@ -334,15 +343,51 @@ void AvocadoApp::reload_ui_fonts() {
         resolved_ui_bold_path_ = resolve_font_file("NotoSerif-Bold.ttf");
         if (resolved_ui_bold_path_.empty()) resolved_ui_bold_path_ = resolved_ui_primary_path_;
     }
-    const std::string& primary_path = resolved_ui_primary_path_;
-    const std::string& bold_path = resolved_ui_bold_path_;
-
+    const std::string primary_path = resolved_ui_primary_path_;
     font_ui_xs_ = load_ttf_path(primary_path, 16);
-    font_ui_sm_ = load_ttf_path(primary_path, 20);
-    font_ui_md_ = load_ttf_path(primary_path, 24);
-    font_ui_lg_ = load_ttf_path(primary_path, 30);
-    font_serif_title_ = load_ttf_path(bold_path, 38);
-    font_count_big_ = load_ttf_path(bold_path, 54);
+    if (!font_ui_xs_) {
+        // Primary TTF missing or corrupt on SD: fall back to a working bundled/SD font instead of failing 5 more times.
+        const std::string failed = primary_path;
+        auto try_alt = [&](const std::string& alt) -> bool {
+            if (alt.empty() || alt == failed) return false;
+            lv_font_t* probe = load_ttf_path(alt, 16);
+            if (!probe) return false;
+            font_ui_xs_ = probe;
+            resolved_ui_primary_path_ = alt;
+            return true;
+        };
+        if (!try_alt(resolve_font_file("UnifiedReader-AllInOne.ttf")) &&
+            !try_alt(resolve_font_file("NotoSans-Regular.ttf"))) {
+            for (const auto& entry : get_font_entries()) {
+                if (try_alt(entry.full_path)) break;
+            }
+        }
+        if (resolved_ui_bold_path_ == failed && font_ui_xs_) {
+            resolved_ui_bold_path_ = resolved_ui_primary_path_;
+        }
+    }
+    if (font_ui_xs_) {
+        font_ui_sm_ = load_ttf_path(resolved_ui_primary_path_, 20);
+        font_ui_md_ = load_ttf_path(resolved_ui_primary_path_, 24);
+        font_ui_lg_ = load_ttf_path(resolved_ui_primary_path_, 30);
+    } else {
+        font_ui_sm_ = nullptr;
+        font_ui_md_ = nullptr;
+        font_ui_lg_ = nullptr;
+    }
+    const std::string& eff_primary = font_ui_xs_ ? resolved_ui_primary_path_ : std::string();
+    const bool bold_same = (resolved_ui_bold_path_ == primary_path || resolved_ui_bold_path_ == eff_primary);
+    if (!resolved_ui_bold_path_.empty() && (!bold_same || font_ui_xs_)) {
+        font_serif_title_ = load_ttf_path(resolved_ui_bold_path_, 38);
+        if (!font_serif_title_ && !eff_primary.empty() && resolved_ui_bold_path_ != eff_primary) {
+            resolved_ui_bold_path_ = eff_primary;
+            font_serif_title_ = load_ttf_path(resolved_ui_bold_path_, 38);
+        }
+        font_count_big_ = font_serif_title_ ? load_ttf_path(resolved_ui_bold_path_, 54) : nullptr;
+    } else {
+        font_serif_title_ = nullptr;
+        font_count_big_ = nullptr;
+    }
 
     // Only chain extra fallback fonts when primary is NOT UnifiedReader-AllInOne (except ALWAYS chain real OpenType Bengali/Arabic!)
     static bool (*s_ft_orig_get_glyph_dsc)(const lv_font_t*, lv_font_glyph_dsc_t*, uint32_t, uint32_t) = nullptr;
@@ -364,10 +409,12 @@ void AvocadoApp::reload_ui_fonts() {
 
     auto attach_script_fallbacks = [&](lv_font_t* base, uint32_t sz, bool is_bold) {
         if (!base) return;
-        if (!s_ft_orig_get_glyph_dsc) s_ft_orig_get_glyph_dsc = base->get_glyph_dsc;
+        if (!s_ft_orig_get_glyph_dsc && base->get_glyph_dsc != ft_fallback_cb) {
+            s_ft_orig_get_glyph_dsc = base->get_glyph_dsc;
+        }
         // English-only fallback for LVGL UI chrome (cuts up to 15 extra open FreeType handles).
         // Shaped Bangla/Arabic/English book text & titles still resolve custom SD fonts via HarfBuzz.
-        const std::string& own = is_bold ? bold_path : primary_path;
+        const std::string& own = is_bold ? resolved_ui_bold_path_ : resolved_ui_primary_path_;
         // Skip redundant NotoSans fallback when primary already is UnifiedReader-AllInOne.
         if (!resolved_noto_sans_font_.empty() && resolved_noto_sans_font_ != own &&
             own != resolved_unified_font_) {
@@ -386,11 +433,11 @@ void AvocadoApp::reload_ui_fonts() {
     attach_script_fallbacks(font_ui_sm_, 20, false);
     attach_script_fallbacks(font_ui_md_, 24, false);
     attach_script_fallbacks(font_ui_lg_, 30, false);
-    attach_script_fallbacks(font_serif_title_, 38, bold_path != primary_path);
+    attach_script_fallbacks(font_serif_title_, 38, resolved_ui_bold_path_ != resolved_ui_primary_path_);
 
     // Configure HarfBuzz UI shaper (strictly prefer real OpenType Noto Bengali over cmap-only UnifiedReader)
-    std::string p_lat = primary_path;
-    std::string p_bold = bold_path;
+    std::string p_lat = resolved_ui_primary_path_;
+    std::string p_bold = resolved_ui_bold_path_;
     std::string p_bn = !resolved_bn_font_.empty() ? resolved_bn_font_
                        : (!resolved_serif_bn_font_.empty() ? resolved_serif_bn_font_ : resolved_unified_font_);
     std::string p_ar = !resolved_ar_font_.empty() ? resolved_ar_font_ : resolved_unified_font_;

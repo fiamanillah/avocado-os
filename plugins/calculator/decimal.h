@@ -16,8 +16,23 @@ static void AppFormatNumber(double value, char out[32]) {
     size_t n = 0;
     if (value < 0) { out[n++] = '-'; value = -value; }
     int exponent = 0;
-    while (value >= 10 && exponent < 308) { value /= 10; ++exponent; }
-    while (value < 1 && exponent > -308) { value *= 10; --exponent; }
+    if (value >= 1.0) {
+        if (value >= 1e64) { value /= 1e64; exponent += 64; }
+        if (value >= 1e32) { value /= 1e32; exponent += 32; }
+        if (value >= 1e16) { value /= 1e16; exponent += 16; }
+        if (value >= 1e8)  { value /= 1e8;  exponent += 8; }
+        if (value >= 1e4)  { value /= 1e4;  exponent += 4; }
+        if (value >= 1e2)  { value /= 1e2;  exponent += 2; }
+        while (value >= 10.0 && exponent < 308) { value /= 10.0; ++exponent; }
+    } else {
+        if (value < 1e-64) { value *= 1e64; exponent -= 64; }
+        if (value < 1e-32) { value *= 1e32; exponent -= 32; }
+        if (value < 1e-16) { value *= 1e16; exponent -= 16; }
+        if (value < 1e-8)  { value *= 1e8;  exponent -= 8; }
+        if (value < 1e-4)  { value *= 1e4;  exponent -= 4; }
+        if (value < 1e-2)  { value *= 1e2;  exponent -= 2; }
+        while (value < 1.0 && exponent > -308) { value *= 10.0; --exponent; }
+    }
     uint64_t rounded = (uint64_t)(value * 100000000000.0 + 0.5);
     if (rounded >= UINT64_C(1000000000000)) { rounded /= 10; ++exponent; }
     char digits[12];

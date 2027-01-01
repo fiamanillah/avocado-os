@@ -409,16 +409,23 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
         h = s_sess.hal;
         pdir = s_sess.plugin_dir;
         gen = s_sess.session_gen.load(std::memory_order_acquire);
+        if (!h || pdir.empty()) {
+            // Join any finished previous worker outside lock below.
+        } else if (h->wifi_enabled()) {
+            s_sess.dl_busy.store(true, std::memory_order_release);
+            s_sess.dl_result = 0;
+        }
     }
     if (old_worker.joinable()) old_worker.join();
     if (!h || pdir.empty()) return -1;
-    if (!h->wifi_enabled()) return -2;
+    if (!h->wifi_enabled()) {
+        s_sess.dl_busy.store(false, std::memory_order_release);
+        return -2;
+    }
 
     const std::string dst = pdir + "/" + rel;
-    s_sess.dl_busy.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(s_sess.mu);
-        s_sess.dl_result = 0;
         s_sess.dl_worker = std::thread([h, u, dst, is_csv, gen]() {
             int rc = -1;
             if (h->wifi_enabled()) {
@@ -521,6 +528,10 @@ PluginLvglHost& PluginLvglHost::instance() {
 }
 
 PluginLvglHost::~PluginLvglHost() {
+    wait_downloads();
+}
+
+void PluginLvglHost::wait_downloads() {
     std::thread w;
     {
         std::lock_guard<std::mutex> lk(s_sess.mu);

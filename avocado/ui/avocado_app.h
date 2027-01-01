@@ -1093,7 +1093,7 @@ private:
         int ifb_margin = 1;
         int use_csv = 1;
         int done_mask = 0;
-        int jamat_offs[5]{20, 30, 15, 5, 30};
+        int jamat_offs[6]{20, 30, 15, 5, 30, 60};
         int today_mins[6]{};
         int tomorrow_fajr = 0;
     } home_prayer_cache_{};

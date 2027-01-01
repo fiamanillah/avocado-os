@@ -4,17 +4,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Pure icon glyphs rendered ONLY inside icon-font widgets (avocado_icons.ttf) */
-#define ICO_CHECK   "\xEE\x81\xAC" /* U+E06C check */
-#define ICO_SUN     "\xEE\x85\xb8" /* U+E178 sun */
+/* Pure icon glyphs — matching assets/icons/avocado_icons.ttf */
+#define ICO_CHECK    "\xEE\x81\xAC" /* U+E06C check */
+#define ICO_SUN      "\xEE\x85\xB8" /* U+E178 sun */
+#define ICO_SUNRISE  "\xEE\x85\xB9" /* U+E179 sunrise */
+#define ICO_SUNSET   "\xEE\x85\xBA" /* U+E17A sunset */
+#define ICO_MOON     "\xEE\x84\x9E" /* U+E11E moon */
+#define ICO_CALENDAR "\xEE\x8A\xB9" /* U+E2B9 calendar-days */
 #define ICO_SETTINGS "\xEE\x85\x94" /* U+E154 settings */
-#define ICO_CHEVRON "\xEE\x81\xAF" /* U+E06F chevron-right */
+#define ICO_CHEVRON  "\xEE\x81\xAF" /* U+E06F chevron-right */
+#define ICO_CHEV_R   ICO_CHEVRON
+#define ICO_CHEV_L   "\xEE\x81\xAE" /* U+E06E chevron-left */
 
 enum {
     VIEW_MAIN = 0,
     VIEW_PICKER = 1,
     VIEW_OPTIONS = 2,
     VIEW_JAMAT = 3,
+    VIEW_CALENDAR = 4,
 };
 
 enum {
@@ -23,9 +30,6 @@ enum {
     SRC_ROOT_CSV = 2,
 };
 
-static const char* const kSlotNames[6] = {
-    "Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"
-};
 static const char* const kHijriMonths[12] = {
     "Muharram", "Safar", "Rabi I", "Rabi II", "Jumada I", "Jumada II",
     "Rajab", "Sha'ban", "Ramadan", "Shawwal", "Dhu al-Q", "Dhu al-H"
@@ -33,6 +37,13 @@ static const char* const kHijriMonths[12] = {
 static const char* const kGregMonths[12] = {
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+};
+static const char* const kFullMonths[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+static const char* const kWeekDays[7] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
 };
 
 static const avocado_plugin_api_t* api;
@@ -44,12 +55,18 @@ static int clock_mode; /* -1 = system default, 0 = 12h, 1 = 24h */
 static int ifb_margin; /* 1 = IFB safety margin, 0 = raw Karachi 18/18 */
 static int use_csv;    /* 1 = prefer SD card CSV if present, 0 = force built-in math */
 static int done_date;  /* YYYYMMDD */
-static int done_mask;  /* bits 0..4 -> Fajr, Dhuhr, Asr, Maghrib, Isha */
-static int jamat_offs[5]; /* minutes after Adhan for Fajr, Dhuhr, Asr, Maghrib, Isha */
+static int done_mask;  /* bits 0..4 -> Fajr, Dhuhr/Jumu'ah, Asr, Maghrib, Isha */
+static int jamat_offs[6]; /* minutes after Adhan: Fajr, Dhuhr, Asr, Maghrib, Isha, Jumu'ah */
 
 /* Runtime state */
-static int view_mode;  /* VIEW_MAIN, VIEW_PICKER, VIEW_OPTIONS, VIEW_JAMAT */
+static int view_mode;  /* VIEW_MAIN, VIEW_PICKER, VIEW_OPTIONS, VIEW_JAMAT, VIEW_CALENDAR */
 static int picker_div;
+static int view_y, view_m, view_d; /* Displayed schedule date on Main view */
+static int cal_y, cal_m;           /* Visible month/year in Calendar view */
+static int m_cache_y, m_cache_m, m_cache_zila, m_cache_ifb, m_cache_use_csv, m_cache_src;
+static uint32_t m_valid_mask;
+static int m_next_d1_fajr;
+static int month_mins[31][6];
 static int cache_y, cache_m, cache_d, cache_zila, cache_ifb, cache_use_csv;
 static int today_mins[6];
 static int tomorrow_fajr;
@@ -58,20 +75,19 @@ static int last_next_slot;
 static int last_next_is_jamat;
 static int last_next_is_tom;
 static int last_min_of_day;
+static int last_is_fri;
 static int dl_pending;
 static int dl_zila;
 static int jamat_dirty;
 static char status_msg[72];
 
 /* Live widget handles for flicker-free updates */
-static void* hero_hdr_lbl;
 static void* hero_title_lbl;
 static void* hero_cd_lbl;
-static void* hero_cnt_lbl;
 static void* main_status_lbl;
 static void* row_cbs[6];
-static void* jamat_val_lbls[5];
-static void* jamat_prev_lbls[5];
+static void* jamat_val_lbls[6];
+static void* jamat_prev_lbls[6];
 
 static size_t str_len(const char* s) {
     size_t n = 0;
@@ -94,7 +110,7 @@ static void set_status(const char* s) {
 static char* put_int(char* p, char* end, int v) {
     char tmp[16];
     int n = 0;
-    unsigned u = (v < 0) ? (unsigned)(-v) : (unsigned)v;
+    unsigned u = (v < 0) ? (0u - (unsigned)v) : (unsigned)v;
     if (v < 0 && p + 1 < end) *p++ = '-';
     do {
         tmp[n++] = (char)('0' + (u % 10u));
@@ -149,7 +165,7 @@ static void fmt_time_str(char* out, size_t cap, int mins, int use_24h) {
 }
 
 static void fmt_hero_sub(char* out, size_t cap, int rem_mins, int next_s,
-                         int is_jamat, int is_tom, int use_24h) {
+                         int is_jamat, int is_tom, int is_fri, int use_24h) {
     if (rem_mins < 0) rem_mins = 0;
     int hrs = rem_mins / 60;
     int mins = rem_mins % 60;
@@ -161,41 +177,26 @@ static void fmt_hero_sub(char* out, size_t cap, int rem_mins, int next_s,
     }
     p = put_int(p, end, mins);
     p = put_str(p, end, "m");
-    if (next_s != 1) {
-        char alt[20];
-        if (is_jamat) {
-            fmt_time_str(alt, sizeof(alt), today_mins[next_s], use_24h);
-            p = put_str(p, end, "  \xC2\xB7  Adhan ");
+    char alt[20];
+    if (next_s == 1) {
+        fmt_time_str(alt, sizeof(alt), today_mins[2], use_24h);
+        p = put_str(p, end, "  \xC2\xB7  Dhuhr ");
+        p = put_str(p, end, alt);
+    } else if (is_jamat) {
+        fmt_time_str(alt, sizeof(alt), pr_adhan_min(next_s, today_mins), use_24h);
+        p = put_str(p, end, "  \xC2\xB7  Adhan ");
+        p = put_str(p, end, alt);
+    } else {
+        int f = pr_slot_to_fard(next_s);
+        if (f >= 0) {
+            int jm = is_tom ? ((tomorrow_fajr + jamat_offs[0]) % 1440)
+                            : pr_jamat_min_ex(next_s, today_mins, jamat_offs, is_fri);
+            fmt_time_str(alt, sizeof(alt), jm, use_24h);
+            p = put_str(p, end, "  \xC2\xB7  Jamat ");
             p = put_str(p, end, alt);
-        } else {
-            int f = pr_slot_to_fard(next_s);
-            if (f >= 0) {
-                int jm = is_tom ? ((tomorrow_fajr + jamat_offs[0]) % 1440)
-                                : pr_jamat_min(next_s, today_mins, jamat_offs);
-                fmt_time_str(alt, sizeof(alt), jm, use_24h);
-                p = put_str(p, end, "  \xC2\xB7  Jamat ");
-                p = put_str(p, end, alt);
-            }
         }
     }
     *p = '\0';
-}
-
-static void fmt_prayed_count(char* out, size_t cap) {
-    int cnt = 0;
-    for (int i = 0; i < 5; ++i) {
-        if (done_mask & (1 << i)) ++cnt;
-    }
-    char* p = put_int(out, out + cap, cnt);
-    p = put_str(p, out + cap, " / 5 Prayed");
-    *p = '\0';
-}
-
-static int days_in_month(int y, int m) {
-    static const int kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (m < 1 || m > 12) return 30;
-    int leap = ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) ? 1 : 0;
-    return kMd[m - 1] + ((m == 2) ? leap : 0);
 }
 
 /* Returns 1 when host returned a valid synced date (>= 2024), 0 otherwise. */
@@ -209,7 +210,7 @@ static int current_ymd_hms(int* y, int* m, int* d, int* hr, int* mi, int* se) {
     }
     int date_ok = (rc_d == 0 && yy >= 2024 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) ? 1 : 0;
     if (mo < 1 || mo > 12) mo = 1;
-    int dim = days_in_month(yy, mo);
+    int dim = pr_days_in_month(yy, mo);
     if (dy < 1) dy = 1;
     if (dy > dim) dy = dim;
     if (hh < 0) hh = 0;
@@ -227,15 +228,36 @@ static int current_ymd_hms(int* y, int* m, int* d, int* hr, int* mi, int* se) {
     return date_ok;
 }
 
-static void next_day_ymd(int y, int m, int d, int* ny, int* nm, int* nd) {
-    int dim = days_in_month(y, m);
-    if (d < dim) {
-        *ny = y; *nm = m; *nd = d + 1;
-    } else if (m < 12) {
-        *ny = y; *nm = m + 1; *nd = 1;
-    } else {
-        *ny = y + 1; *nm = 1; *nd = 1;
+static void ensure_view_date(int ry, int rm, int rd) {
+    if (view_y <= 0 || view_m < 1 || view_m > 12 || view_d < 1) {
+        view_y = ry;
+        view_m = rm;
+        view_d = rd;
     }
+    int dim = pr_days_in_month(view_y, view_m);
+    if (view_d > dim) view_d = dim;
+}
+
+static void fmt_date_hijri(int y, int m, int d, char* out, size_t cap) {
+    int dow = pr_day_of_week(y, m, d);
+    int hy, hm, hd;
+    gregorian_to_hijri(y, m, d, &hy, &hm, &hd);
+    if (hm < 1 || hm > 12) hm = 1;
+    char* end = out + cap;
+    char* dp = put_str(out, end, kWeekDays[dow]);
+    dp = put_str(dp, end, ", ");
+    dp = put_int(dp, end, d);
+    if (dp + 1 < end) *dp++ = ' ';
+    dp = put_str(dp, end, kGregMonths[m - 1]);
+    if (dp + 1 < end) *dp++ = ' ';
+    dp = put_int(dp, end, y);
+    dp = put_str(dp, end, "  \xC2\xB7  ");
+    dp = put_int(dp, end, hd);
+    if (dp + 1 < end) *dp++ = ' ';
+    dp = put_str(dp, end, kHijriMonths[hm - 1]);
+    if (dp + 1 < end) *dp++ = ' ';
+    dp = put_int(dp, end, hy);
+    *dp = '\0';
 }
 
 static void save_state(void) {
@@ -252,7 +274,7 @@ static void save_state(void) {
     p = put_int(p, buf + sizeof(buf), done_mask);
     if (p + 1 < buf + sizeof(buf)) *p++ = '\t';
     p = put_int(p, buf + sizeof(buf), use_csv);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (p + 1 < buf + sizeof(buf)) *p++ = '\t';
         p = put_int(p, buf + sizeof(buf), jamat_offs[i]);
     }
@@ -274,7 +296,7 @@ static void load_state(int today_ymd, int date_ok) {
     use_csv = st.use_csv;
     done_date = st.done_date;
     done_mask = st.done_mask;
-    for (int i = 0; i < 5; ++i) jamat_offs[i] = st.jamat_offs[i];
+    for (int i = 0; i < 6; ++i) jamat_offs[i] = st.jamat_offs[i];
     if (rolled) save_state();
     picker_div = kBdZilas[zila_idx].div;
 }
@@ -284,6 +306,62 @@ static void load_schedule(int y, int m, int d, int force) {
         cache_zila == zila_idx && cache_ifb == ifb_margin && cache_use_csv == use_csv) {
         return;
     }
+    const BdZila* z = &kBdZilas[zila_idx];
+    const int dim = pr_days_in_month(y, m);
+    if (d < 1) d = 1;
+    if (d > dim) d = dim;
+
+    int ny = y, nm = m, nd = d;
+    pr_next_day_ymd(y, m, d, &ny, &nm, &nd);
+
+    if (force || m_cache_y != y || m_cache_m != m || m_cache_zila != zila_idx ||
+        m_cache_ifb != ifb_margin || m_cache_use_csv != use_csv) {
+        m_cache_y = y;
+        m_cache_m = m;
+        m_cache_zila = zila_idx;
+        m_cache_ifb = ifb_margin;
+        m_cache_use_csv = use_csv;
+        m_cache_src = SRC_CALC;
+        m_valid_mask = 0;
+        m_next_d1_fajr = -1;
+
+        if (use_csv) {
+            char zpath[64];
+            char* zp = put_str(zpath, zpath + sizeof(zpath), "data/");
+            zp = put_str(zp, zpath + sizeof(zpath), z->slug);
+            zp = put_str(zp, zpath + sizeof(zpath), ".csv");
+            *zp = '\0';
+
+            const char* paths[3] = {zpath, "apps/prayer/prayer_bd.csv", "prayer_bd.csv"};
+            const int srcs[3] = {SRC_SD_CSV, SRC_ROOT_CSV, SRC_ROOT_CSV};
+            int next_mon = (m == 12) ? 1 : (m + 1);
+            for (int i = 0; i < 3; ++i) {
+                int nd1 = -1;
+                uint32_t mask = lookup_sd_csv_month(api, paths[i], z->name, z->slug,
+                                                    m, dim, next_mon, month_mins, &nd1);
+                if (mask) {
+                    m_cache_src = srcs[i];
+                    m_valid_mask = mask;
+                    m_next_d1_fajr = nd1;
+                    break;
+                }
+            }
+        }
+        for (int dy = 1; dy <= dim; ++dy) {
+            if (!(m_valid_mask & (1u << (dy - 1)))) {
+                compute_hanafi_times(y, m, dy, z->lat_e4, z->lon_e4, 6.0, ifb_margin,
+                                     month_mins[dy - 1]);
+            }
+        }
+        if (m_next_d1_fajr < 0) {
+            int tom[6];
+            int nmy = (m == 12) ? (y + 1) : y;
+            int nmm = (m == 12) ? 1 : (m + 1);
+            compute_hanafi_times(nmy, nmm, 1, z->lat_e4, z->lon_e4, 6.0, ifb_margin, tom);
+            m_next_d1_fajr = tom[0];
+        }
+    }
+
     cache_y = y;
     cache_m = m;
     cache_d = d;
@@ -291,41 +369,9 @@ static void load_schedule(int y, int m, int d, int force) {
     cache_ifb = ifb_margin;
     cache_use_csv = use_csv;
 
-    const BdZila* z = &kBdZilas[zila_idx];
-    int ny = y, nm = m, nd = d;
-    next_day_ymd(y, m, d, &ny, &nm, &nd);
-
-    if (use_csv) {
-        char zpath[64];
-        char* zp = put_str(zpath, zpath + sizeof(zpath), "data/");
-        zp = put_str(zp, zpath + sizeof(zpath), z->slug);
-        zp = put_str(zp, zpath + sizeof(zpath), ".csv");
-        *zp = '\0';
-
-        const char* paths[3] = {zpath, "apps/prayer/prayer_bd.csv", "prayer_bd.csv"};
-        const int srcs[3] = {SRC_SD_CSV, SRC_ROOT_CSV, SRC_ROOT_CSV};
-        for (int i = 0; i < 3; ++i) {
-            int tom[6];
-            int mask = lookup_sd_csv_pair(api, paths[i], z->name, z->slug,
-                                          m, d, today_mins, nm, nd, tom);
-            if (mask & 1) {
-                data_src = srcs[i];
-                if (mask & 2) {
-                    tomorrow_fajr = tom[0];
-                } else {
-                    compute_hanafi_times(ny, nm, nd, z->lat_e4, z->lon_e4, 6.0, ifb_margin, tom);
-                    tomorrow_fajr = tom[0];
-                }
-                return;
-            }
-        }
-    }
-
-    data_src = SRC_CALC;
-    compute_hanafi_times(y, m, d, z->lat_e4, z->lon_e4, 6.0, ifb_margin, today_mins);
-    int tom[6];
-    compute_hanafi_times(ny, nm, nd, z->lat_e4, z->lon_e4, 6.0, ifb_margin, tom);
-    tomorrow_fajr = tom[0];
+    for (int k = 0; k < 6; ++k) today_mins[k] = month_mins[d - 1][k];
+    data_src = (m_valid_mask & (1u << (d - 1))) ? m_cache_src : SRC_CALC;
+    tomorrow_fajr = (d < dim) ? month_mins[d][0] : m_next_d1_fajr;
 }
 
 static void render(void);
@@ -391,19 +437,88 @@ static void on_open_jamat(void* ctx) {
     render();
 }
 
-static void fmt_jamat_row_texts(int f, char* pv, size_t pv_cap, char* vbuf, size_t v_cap) {
-    static const int kFardSlots[5] = {0, 2, 3, 4, 5};
-    int k = kFardSlots[f];
+static void on_open_calendar(void* ctx) {
+    (void)ctx;
+    flush_jamat_dirty();
+    int y, m, d, hr, mi, se;
+    current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
+    ensure_view_date(y, m, d);
+    cal_y = view_y;
+    cal_m = view_m;
+    view_mode = VIEW_CALENDAR;
+    status_msg[0] = '\0';
+    render();
+}
+
+static void on_prev_day(void* ctx) {
+    (void)ctx;
+    int y, m, d, hr, mi, se;
+    current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
+    ensure_view_date(y, m, d);
+    pr_prev_day_ymd(view_y, view_m, view_d, &view_y, &view_m, &view_d);
+    status_msg[0] = '\0';
+    render();
+}
+
+static void on_next_day(void* ctx) {
+    (void)ctx;
+    int y, m, d, hr, mi, se;
+    current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
+    ensure_view_date(y, m, d);
+    pr_next_day_ymd(view_y, view_m, view_d, &view_y, &view_m, &view_d);
+    status_msg[0] = '\0';
+    render();
+}
+
+static void on_jump_today(void* ctx) {
+    (void)ctx;
+    int y, m, d, hr, mi, se;
+    current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
+    view_y = y;
+    view_m = m;
+    view_d = d;
+    cal_y = y;
+    cal_m = m;
+    view_mode = VIEW_MAIN;
+    status_msg[0] = '\0';
+    render();
+}
+
+static void on_cal_shift(void* ctx) {
+    int delta_m = (int)(intptr_t)ctx;
+    int m0 = cal_y * 12 + (cal_m - 1) + delta_m;
+    if (m0 < 1900 * 12) m0 = 1900 * 12;
+    if (m0 > 2199 * 12 + 11) m0 = 2199 * 12 + 11;
+    cal_y = m0 / 12;
+    cal_m = (m0 % 12) + 1;
+    render();
+}
+
+static void on_cal_pick_day(void* ctx) {
+    int day = (int)(intptr_t)ctx;
+    int dim = pr_days_in_month(cal_y, cal_m);
+    if (day < 1 || day > dim) return;
+    view_y = cal_y;
+    view_m = cal_m;
+    view_d = day;
+    view_mode = VIEW_MAIN;
+    status_msg[0] = '\0';
+    render();
+}
+
+static void fmt_jamat_row_texts(int ji, char* pv, size_t pv_cap, char* vbuf, size_t v_cap) {
+    static const int kJamatSlots[6] = {0, 2, 3, 4, 5, 2};
+    int k = kJamatSlots[ji];
     int use_24h = effective_24h();
     char a_s[16], j_s[16];
     fmt_time_str(a_s, sizeof(a_s), today_mins[k], use_24h);
-    fmt_time_str(j_s, sizeof(j_s), pr_jamat_min(k, today_mins, jamat_offs), use_24h);
+    fmt_time_str(j_s, sizeof(j_s), pr_jamat_min_ex(k, today_mins, jamat_offs, ji == 5), use_24h);
     char* pp = put_str(pv, pv + pv_cap, a_s);
     pp = put_str(pp, pv + pv_cap, " \xE2\x86\x92 ");
     pp = put_str(pp, pv + pv_cap, j_s);
     *pp = '\0';
     char* vp = put_str(vbuf, vbuf + v_cap, "+");
-    vp = put_int(vp, vbuf + v_cap, jamat_offs[f]);
+    vp = put_int(vp, vbuf + v_cap, jamat_offs[ji]);
     vp = put_str(vp, vbuf + v_cap, "m");
     *vp = '\0';
 }
@@ -412,7 +527,7 @@ static void on_adj_jamat(void* ctx) {
     int code = (int)(intptr_t)ctx;
     int f = code >> 8;
     int delta = (int)(int8_t)(code & 0xFF);
-    if (f < 0 || f >= 5) return;
+    if (f < 0 || f >= 6) return;
     int nv = pr_clamp_jamat_offset(jamat_offs[f] + delta);
     if (nv == jamat_offs[f]) return;
     jamat_offs[f] = nv;
@@ -455,16 +570,20 @@ static void on_toggle_prayer(void* ctx) {
     int ymd = y * 10000 + m * 100 + d;
     int rolled = (date_ok && ymd != done_date);
     if (rolled) {
+        if (view_y * 10000 + view_m * 100 + view_d == done_date) {
+            view_y = y; view_m = m; view_d = d;
+        }
         done_date = ymd;
         done_mask = 0;
     }
     load_schedule(y, m, d, 0);
 
     int now_min = hr * 60 + mi;
+    int is_fri = pr_is_friday(y, m, d);
     int was_checked = (done_mask & (1 << f)) != 0;
-    if (!was_checked && !pr_can_mark_prayer(k, now_min, today_mins, has_ext3)) {
+    if (!was_checked && !pr_can_mark_prayer(k, now_min, today_mins, date_ok && has_ext3)) {
         char msg[64];
-        char* mp = put_str(msg, msg + sizeof(msg), kSlotNames[k]);
+        char* mp = put_str(msg, msg + sizeof(msg), pr_slot_name(k, is_fri));
         mp = put_str(mp, msg + sizeof(msg), " has not started yet");
         *mp = '\0';
         set_status(msg);
@@ -482,21 +601,18 @@ static void on_toggle_prayer(void* ctx) {
     save_state();
 
     int next_s = 0, rem = 0, is_jamat = 0, is_tom = 0;
-    pr_compute_next_event(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask,
-                          &next_s, &rem, &is_jamat, &is_tom);
+    pr_compute_next_event_ex(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask, is_fri,
+                             &next_s, &rem, &is_jamat, &is_tom);
 
-    if (!rolled && view_mode == VIEW_MAIN && row_cbs[k] && hero_cnt_lbl &&
-        next_s == last_next_slot && is_jamat == last_next_is_jamat && is_tom == last_next_is_tom &&
-        (!had_status || main_status_lbl)) {
+    if (!rolled && view_mode == VIEW_MAIN && view_y == y && view_m == m && view_d == d &&
+        row_cbs[f] && next_s == last_next_slot && is_jamat == last_next_is_jamat &&
+        is_tom == last_next_is_tom && is_fri == last_is_fri &&
+        status_msg[0] == '\0' && (!had_status || main_status_lbl)) {
         if (had_status && main_status_lbl) api->set_text(main_status_lbl, "");
         int checked = (done_mask & (1 << f)) != 0;
-        api->set_text(row_cbs[k], checked ? ICO_CHECK : "");
-        api->set_button_style(row_cbs[k], checked ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
-        if (checked) api->set_font_size(row_cbs[k], AVOCADO_FONT_ICON);
-
-        char cnt[24];
-        fmt_prayed_count(cnt, sizeof(cnt));
-        api->set_text(hero_cnt_lbl, cnt);
+        api->set_text(row_cbs[f], checked ? ICO_CHECK : "");
+        api->set_button_style(row_cbs[f], checked ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
+        if (checked) api->set_font_size(row_cbs[f], AVOCADO_FONT_ICON);
         return;
     }
     render();
@@ -522,7 +638,8 @@ static void on_set_use_csv(void* ctx) {
     use_csv = ((int)(intptr_t)ctx) ? 1 : 0;
     int y, m, d, hr, mi, se;
     current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
-    load_schedule(y, m, d, 1);
+    ensure_view_date(y, m, d);
+    load_schedule(view_y, view_m, view_d, 1);
     set_status(use_csv ? "Using SD card timetable when available" : "Switched to built-in calculation");
     save_state();
     render();
@@ -548,7 +665,8 @@ static void finish_fetch_csv(int rc) {
             use_csv = 1;
             int y, m, d, hr, mi, se;
             current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
-            load_schedule(y, m, d, 1);
+            ensure_view_date(y, m, d);
+            load_schedule(view_y, view_m, view_d, 1);
             save_state();
         }
         if (tz != zila_idx || data_src == SRC_SD_CSV) {
@@ -629,26 +747,32 @@ static void on_minute_tick(void* ctx) {
     int date_ok = current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
     int ymd = y * 10000 + m * 100 + d;
     if (date_ok && ymd != done_date) {
+        if (view_y * 10000 + view_m * 100 + view_d == done_date) {
+            view_y = y; view_m = m; view_d = d;
+        }
         done_date = ymd;
         done_mask = 0;
         save_state();
         render();
         return;
     }
+    ensure_view_date(y, m, d);
+    if (view_y != y || view_m != m || view_d != d) return;
     int now_min = hr * 60 + mi;
     if (now_min == last_min_of_day) return;
     last_min_of_day = now_min;
 
+    int is_fri = pr_is_friday(y, m, d);
     int next_s = 0, rem = 0, is_jamat = 0, is_tom = 0;
-    pr_compute_next_event(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask,
-                          &next_s, &rem, &is_jamat, &is_tom);
+    pr_compute_next_event_ex(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask, is_fri,
+                             &next_s, &rem, &is_jamat, &is_tom);
     if (next_s != last_next_slot || is_jamat != last_next_is_jamat ||
-        is_tom != last_next_is_tom || !hero_cd_lbl) {
+        is_tom != last_next_is_tom || is_fri != last_is_fri || !hero_cd_lbl) {
         render();
         return;
     }
     char cd[48];
-    fmt_hero_sub(cd, sizeof(cd), rem, next_s, is_jamat, is_tom, effective_24h());
+    fmt_hero_sub(cd, sizeof(cd), rem, next_s, is_jamat, is_tom, is_fri, effective_24h());
     api->set_text(hero_cd_lbl, cd);
 }
 
@@ -667,6 +791,23 @@ static void hrule(int x, int y, int w) {
 static void card(int x, int y, int w, int h, int bw) {
     void* l = api->label(api->root, x, y, w, h, "");
     api->set_border(l, RAD_MD, bw);
+}
+
+/* Vertically & horizontally centered borderless icon cell. */
+static void* vicon(int x, int y, int w, int h, const char* ico, int font) {
+    void* b = api->button(api->root, x, y, w, h, ico, NULL, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(b, 0, 0);
+    api->set_font_size(b, font);
+    return b;
+}
+
+/* Vertically centered borderless text cell (inherits p_button LV_ALIGN_*_MID). */
+static void* vtext(int x, int y, int w, int h, const char* txt, int font, int align) {
+    void* b = api->button(api->root, x, y, w, h, txt, NULL, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(b, 0, 0);
+    api->set_font_size(b, font);
+    api->set_align(b, align);
+    return b;
 }
 
 /* Small uppercase section caption. */
@@ -874,13 +1015,13 @@ static void render_options(int w, int h) {
     cy += 24 + (compact ? 8 : 12);
 
     /* Jamat offsets button */
-    char jline[64];
+    char jline[72];
     char* jp = put_str(jline, jline + sizeof(jline), "Jamat offsets: +");
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (i > 0) jp = put_str(jp, jline + sizeof(jline), "/");
         jp = put_int(jp, jline + sizeof(jline), jamat_offs[i]);
     }
-    jp = put_str(jp, jline + sizeof(jline), " min");
+    jp = put_str(jp, jline + sizeof(jline), "m (incl. Jumu'ah)");
     *jp = '\0';
     void* jb = api->button(api->root, pad, cy, w - 2 * pad, bh, jline, on_open_jamat, NULL,
                            AVOCADO_BTN_NORMAL);
@@ -893,10 +1034,7 @@ static void render_options(int w, int h) {
     cy += bh + sec_gap;
 
     /* Section 3: Today's Tracking */
-    char tline[40];
-    char* tp = put_str(tline, tline + sizeof(tline), "TODAY  \xC2\xB7  ");
-    fmt_prayed_count(tp, (size_t)(tline + sizeof(tline) - tp));
-    caption(pad, cy, w - 2 * pad, tline);
+    caption(pad, cy, w - 2 * pad, "TODAY'S CHECKMARKS");
     cy += cap_h;
     pill_button(pad, cy, w - 2 * pad, bh, "Clear today's checkmarks", on_reset_checkmarks, NULL, 0,
                 AVOCADO_FONT_SM);
@@ -911,7 +1049,7 @@ static void render_options(int w, int h) {
 static void render_jamat(int w, int h) {
     const int compact = (h < 700) ? 1 : 0;
     const int pad = 12;
-    const int bh = compact ? 38 : 46;
+    const int bh = compact ? 36 : 44;
     int cy = sub_header(w, compact, "Jamat Offsets", on_open_options);
 
     int y, m, d, hr, mi, se;
@@ -919,37 +1057,38 @@ static void render_jamat(int w, int h) {
     load_schedule(y, m, d, 0);
 
     caption(pad, cy, w - 2 * pad, "MINUTES ADDED AFTER ADHAN");
-    cy += compact ? 24 : 30;
+    cy += compact ? 22 : 28;
 
-    static const int kFardSlots[5] = {0, 2, 3, 4, 5};
-    const int rh = compact ? 54 : 74;
-    const int gap = compact ? 6 : 10;
-    const int step_w = (w >= 500) ? 52 : 42;
+    static const char* const kJamatNames[6] = {
+        "Fajr", "Dhuhr", "Asr", "Maghrib", "Isha", "Jumu'ah (Fri)"
+    };
+    const int rh = compact ? 50 : 70;
+    const int gap = compact ? 6 : 8;
+    const int step_w = (w >= 500) ? 50 : 40;
     const int val_w = (w >= 500) ? 68 : 54;
     const int ctrl_w = step_w * 4 + val_w + 16;
 
-    for (int f = 0; f < 5; ++f) {
-        int k = kFardSlots[f];
-        int ry = cy + f * (rh + gap);
+    for (int ji = 0; ji < 6; ++ji) {
+        int ry = cy + ji * (rh + gap);
         card(pad, ry, w - 2 * pad, rh, 2);
 
         const int left_x = pad + 12;
         const int left_w = w - 2 * pad - ctrl_w - 24;
-        void* nl = api->label(api->root, left_x, ry + (compact ? 6 : 10), left_w, 28, kSlotNames[k]);
-        api->set_font_size(nl, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
+        void* nl = api->label(api->root, left_x, ry + (compact ? 4 : 8), left_w, 26, kJamatNames[ji]);
+        api->set_font_size(nl, (compact || ji == 1 || ji == 5) ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
 
         char pv[36], vbuf[12];
-        fmt_jamat_row_texts(f, pv, sizeof(pv), vbuf, sizeof(vbuf));
-        void* pl = api->label(api->root, left_x, ry + (compact ? 28 : 40), left_w, 22, pv);
+        fmt_jamat_row_texts(ji, pv, sizeof(pv), vbuf, sizeof(vbuf));
+        void* pl = api->label(api->root, left_x, ry + (compact ? 26 : 38), left_w, 22, pv);
         api->set_font_size(pl, AVOCADO_FONT_XS);
-        jamat_prev_lbls[f] = pl;
+        jamat_prev_lbls[ji] = pl;
 
         int bx = w - pad - 10 - ctrl_w;
         int by = ry + (rh - bh) / 2;
         const int deltas[4] = {-5, -1, 1, 5};
         const char* dlbls[4] = {"-5", "-1", "+1", "+5"};
         for (int b = 0; b < 2; ++b) {
-            int code = (f << 8) | (deltas[b] & 0xFF);
+            int code = (ji << 8) | (deltas[b] & 0xFF);
             pill_button(bx, by, step_w, bh, dlbls[b], on_adj_jamat, (void*)(intptr_t)code,
                         0, AVOCADO_FONT_XS);
             bx += step_w + 4;
@@ -957,19 +1096,19 @@ static void render_jamat(int w, int h) {
         void* vl = api->label(api->root, bx, ry + (rh - 26) / 2, val_w, 26, vbuf);
         api->set_align(vl, AVOCADO_ALIGN_CENTER);
         api->set_font_size(vl, AVOCADO_FONT_SM);
-        jamat_val_lbls[f] = vl;
+        jamat_val_lbls[ji] = vl;
         bx += val_w + 4;
         for (int b = 2; b < 4; ++b) {
-            int code = (f << 8) | (deltas[b] & 0xFF);
+            int code = (ji << 8) | (deltas[b] & 0xFF);
             pill_button(bx, by, step_w, bh, dlbls[b], on_adj_jamat, (void*)(intptr_t)code,
                         0, AVOCADO_FONT_XS);
             bx += step_w + 4;
         }
     }
 
-    int rst_y = cy + 5 * (rh + gap) + (compact ? 4 : 12);
-    if (rst_y + bh <= h - 36) {
-        pill_button(pad, rst_y, w - 2 * pad, bh, "Reset defaults (20 / 30 / 15 / 5 / 30m)",
+    int rst_y = cy + 6 * (rh + gap) + (compact ? 2 : 10);
+    if (rst_y + bh <= h - 34) {
+        pill_button(pad, rst_y, w - 2 * pad, bh, "Reset defaults (20/30/15/5/30/60m)",
                     on_reset_jamat, NULL, 0, AVOCADO_FONT_XS);
     }
     if (status_msg[0]) {
@@ -979,17 +1118,145 @@ static void render_jamat(int w, int h) {
     }
 }
 
+static void render_calendar(int w, int h) {
+    const int compact = (h < 700) ? 1 : 0;
+    const int pad = 12;
+    const int top_bar_h = compact ? 46 : 56;
+    flat_button(0, 4, 112, top_bar_h - 6, "< Back",
+                on_back_main, NULL, AVOCADO_FONT_SM, AVOCADO_ALIGN_LEFT);
+    vtext(112, 4, w - 224, top_bar_h - 6, "Calendar", AVOCADO_FONT_MD, AVOCADO_ALIGN_CENTER);
+    pill_button(w - pad - 82, (top_bar_h - (compact ? 32 : 36)) / 2, 82, compact ? 32 : 36,
+                "Today", on_jump_today, NULL, 0, AVOCADO_FONT_XS);
+    hrule(pad, top_bar_h, w - 2 * pad);
+    int cy = top_bar_h + (compact ? 8 : 14);
+
+    int rtc_y, rtc_m, rtc_d, hr, mi, se;
+    int date_ok = current_ymd_hms(&rtc_y, &rtc_m, &rtc_d, &hr, &mi, &se);
+    ensure_view_date(rtc_y, rtc_m, rtc_d);
+    if (cal_y <= 0 || cal_m < 1 || cal_m > 12) {
+        cal_y = view_y;
+        cal_m = view_m;
+    }
+
+    /* Month / Year navigation bar */
+    const int nav_h = compact ? 38 : 46;
+    const int nb_w = compact ? 44 : 50;
+    const int gap = 6;
+    pill_button(pad, cy, nb_w, nav_h, "-1Y", on_cal_shift, (void*)(intptr_t)-12, 0, AVOCADO_FONT_XS);
+    pill_button(pad + nb_w + gap, cy, nb_w, nav_h, ICO_CHEV_L, on_cal_shift, (void*)(intptr_t)-1, 0, AVOCADO_FONT_ICON);
+    pill_button(w - pad - 2 * nb_w - gap, cy, nb_w, nav_h, ICO_CHEV_R, on_cal_shift, (void*)(intptr_t)1, 0, AVOCADO_FONT_ICON);
+    pill_button(w - pad - nb_w, cy, nb_w, nav_h, "+1Y", on_cal_shift, (void*)(intptr_t)12, 0, AVOCADO_FONT_XS);
+
+    char mtitle[36];
+    char* mp = put_str(mtitle, mtitle + sizeof(mtitle), kFullMonths[cal_m - 1]);
+    mp = put_str(mp, mtitle + sizeof(mtitle), " ");
+    mp = put_int(mp, mtitle + sizeof(mtitle), cal_y);
+    *mp = '\0';
+    const int tx = pad + 2 * (nb_w + gap);
+    const int tw = w - 2 * pad - 4 * (nb_w + gap);
+    vtext(tx, cy, tw, nav_h, mtitle, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD, AVOCADO_ALIGN_CENTER);
+    cy += nav_h + (compact ? 4 : 8);
+
+    /* Hijri month span for visible Gregorian month */
+    const int dim = pr_days_in_month(cal_y, cal_m);
+    int hy1, hm1, hd1, hy2, hm2, hd2;
+    gregorian_to_hijri(cal_y, cal_m, 1, &hy1, &hm1, &hd1);
+    gregorian_to_hijri(cal_y, cal_m, dim, &hy2, &hm2, &hd2);
+    if (hm1 < 1 || hm1 > 12) hm1 = 1;
+    if (hm2 < 1 || hm2 > 12) hm2 = 1;
+    char hline[48];
+    char* hp = put_str(hline, hline + sizeof(hline), kHijriMonths[hm1 - 1]);
+    if (hm2 != hm1) {
+        hp = put_str(hp, hline + sizeof(hline), " \xE2\x80\x93 ");
+        hp = put_str(hp, hline + sizeof(hline), kHijriMonths[hm2 - 1]);
+    }
+    hp = put_str(hp, hline + sizeof(hline), " ");
+    hp = put_int(hp, hline + sizeof(hline), hy2);
+    *hp = '\0';
+    vtext(pad, cy, w - 2 * pad, 24, hline, AVOCADO_FONT_XS, AVOCADO_ALIGN_CENTER);
+    cy += compact ? 26 : 34;
+
+    /* 7-column calendar card */
+    const int sum_h = compact ? 72 : 112;
+    const int foot_gap = compact ? 8 : 14;
+    const int grid_h_avail = h - cy - sum_h - foot_gap - 14;
+    const int wh = compact ? 28 : 36;
+    int cell_h = (grid_h_avail - wh - 16) / 6;
+    if (cell_h < 32) cell_h = 32;
+    if (cell_h > (compact ? 38 : 68)) cell_h = compact ? 38 : 68;
+    const int box_h = wh + cell_h * 6 + 12;
+    card(pad, cy, w - 2 * pad, box_h, 2);
+
+    const int inner_x = pad + 8;
+    const int inner_w = w - 2 * pad - 16;
+    const int cgap = 4;
+    const int cell_w = (inner_w - 6 * cgap) / 7;
+    const int grid_x0 = inner_x + (inner_w - (7 * cell_w + 6 * cgap)) / 2;
+
+    for (int c = 0; c < 7; ++c) {
+        vtext(grid_x0 + c * (cell_w + cgap), cy + 5, cell_w, wh - 6,
+              kWeekDays[c], AVOCADO_FONT_XS, AVOCADO_ALIGN_CENTER);
+    }
+    hrule(pad + 2, cy + wh, w - 2 * pad - 4);
+
+    const int first_dow = pr_day_of_week(cal_y, cal_m, 1);
+    const int cells_y0 = cy + wh + 5;
+    for (int day = 1; day <= dim; ++day) {
+        const int idx = first_dow + (day - 1);
+        const int row = idx / 7;
+        const int col = idx % 7;
+        const int cx = grid_x0 + col * (cell_w + cgap);
+        const int rcy = cells_y0 + row * cell_h + 2;
+        const int is_sel = (cal_y == view_y && cal_m == view_m && day == view_d);
+        const int is_tod = (date_ok && cal_y == rtc_y && cal_m == rtc_m && day == rtc_d);
+        char dbuf[8];
+        *put_int(dbuf, dbuf + sizeof(dbuf), day) = '\0';
+        void* db = api->button(api->root, cx, rcy, cell_w, cell_h - 4, dbuf,
+                               on_cal_pick_day, (void*)(intptr_t)day,
+                               is_sel ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
+        api->set_border(db, RAD_SM, (is_sel || is_tod) ? 2 : 0);
+        api->set_font_size(db, compact ? AVOCADO_FONT_XS : AVOCADO_FONT_SM);
+    }
+
+    /* Selected date quick summary footer (clean 2x2 grid — never truncates) */
+    const int sum_y = cy + box_h + foot_gap;
+    card(pad, sum_y, w - 2 * pad, sum_h, 2);
+    load_schedule(view_y, view_m, view_d, 0);
+    int use_24h = effective_24h();
+    char dline[64], sr_t[16], ss_t[16], fh_t[16], mg_t[16];
+    char b1[32], b2[32], b3[32], b4[32];
+    fmt_date_hijri(view_y, view_m, view_d, dline, sizeof(dline));
+    const int sunset_min = pr_sunset_min(today_mins, data_src != SRC_CALC || ifb_margin);
+    fmt_time_str(sr_t, sizeof(sr_t), today_mins[1], use_24h);
+    fmt_time_str(ss_t, sizeof(ss_t), sunset_min, use_24h);
+    fmt_time_str(fh_t, sizeof(fh_t), today_mins[0], use_24h);
+    fmt_time_str(mg_t, sizeof(mg_t), today_mins[4], use_24h);
+
+    char* p = put_str(b1, b1 + sizeof(b1), "Sunrise  "); *put_str(p, b1 + sizeof(b1), sr_t) = '\0';
+    p = put_str(b2, b2 + sizeof(b2), "Sunset  "); *put_str(p, b2 + sizeof(b2), ss_t) = '\0';
+    p = put_str(b3, b3 + sizeof(b3), "Sehri  "); *put_str(p, b3 + sizeof(b3), fh_t) = '\0';
+    p = put_str(b4, b4 + sizeof(b4), "Iftar  "); *put_str(p, b4 + sizeof(b4), mg_t) = '\0';
+
+    const int hdr_rh = compact ? 22 : 34;
+    const int sub_rh = compact ? 20 : 28;
+    const int col_half = (w - 2 * pad - 28) / 2;
+    vtext(pad + 10, sum_y + 4, w - 2 * pad - 20, hdr_rh, dline, AVOCADO_FONT_XS, AVOCADO_ALIGN_CENTER);
+    hrule(pad + 14, sum_y + 4 + hdr_rh, w - 2 * pad - 28);
+    const int sr1_y = sum_y + (compact ? 28 : 44);
+    const int sr2_y = sr1_y + sub_rh;
+    vtext(pad + 10, sr1_y, col_half, sub_rh, b1, AVOCADO_FONT_XS, AVOCADO_ALIGN_LEFT);
+    vtext(w - pad - 10 - col_half, sr1_y, col_half, sub_rh, b2, AVOCADO_FONT_XS, AVOCADO_ALIGN_RIGHT);
+    vtext(pad + 10, sr2_y, col_half, sub_rh, b3, AVOCADO_FONT_XS, AVOCADO_ALIGN_LEFT);
+    vtext(w - pad - 10 - col_half, sr2_y, col_half, sub_rh, b4, AVOCADO_FONT_XS, AVOCADO_ALIGN_RIGHT);
+}
+
 static void render(void) {
     api->clear(api->root);
-    hero_hdr_lbl = NULL;
     hero_title_lbl = NULL;
     hero_cd_lbl = NULL;
-    hero_cnt_lbl = NULL;
     main_status_lbl = NULL;
     for (int i = 0; i < 6; ++i) {
         row_cbs[i] = NULL;
-    }
-    for (int i = 0; i < 5; ++i) {
         jamat_val_lbls[i] = NULL;
         jamat_prev_lbls[i] = NULL;
     }
@@ -1008,23 +1275,39 @@ static void render(void) {
         render_jamat(w, h);
         return;
     }
+    if (view_mode == VIEW_CALENDAR) {
+        render_calendar(w, h);
+        return;
+    }
 
-    int y, m, d, hr, mi, se;
-    int date_ok = current_ymd_hms(&y, &m, &d, &hr, &mi, &se);
-    int ymd = y * 10000 + m * 100 + d;
+    int rtc_y, rtc_m, rtc_d, hr, mi, se;
+    int date_ok = current_ymd_hms(&rtc_y, &rtc_m, &rtc_d, &hr, &mi, &se);
+    int ymd = rtc_y * 10000 + rtc_m * 100 + rtc_d;
     if (date_ok && ymd != done_date) {
+        if (view_y * 10000 + view_m * 100 + view_d == done_date) {
+            view_y = rtc_y;
+            view_m = rtc_m;
+            view_d = rtc_d;
+        }
         done_date = ymd;
         done_mask = 0;
         save_state();
     }
-    load_schedule(y, m, d, 0);
+    ensure_view_date(rtc_y, rtc_m, rtc_d);
+    const int is_today = (view_y == rtc_y && view_m == rtc_m && view_d == rtc_d);
+    load_schedule(view_y, view_m, view_d, 0);
 
     int use_24h = effective_24h();
     int now_min = hr * 60 + mi;
     last_min_of_day = now_min;
+    int dow = pr_day_of_week(view_y, view_m, view_d);
+    int is_fri = (dow == 5) ? 1 : 0;
+    last_is_fri = is_fri;
     int next_s = 0, rem = 0, is_jamat = 0, is_tom = 0;
-    pr_compute_next_event(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask,
-                          &next_s, &rem, &is_jamat, &is_tom);
+    if (is_today) {
+        pr_compute_next_event_ex(now_min, today_mins, tomorrow_fajr, jamat_offs, done_mask, is_fri,
+                                 &next_s, &rem, &is_jamat, &is_tom);
+    }
     last_next_slot = next_s;
     last_next_is_jamat = is_jamat;
     last_next_is_tom = is_tom;
@@ -1033,182 +1316,257 @@ static void render(void) {
     const int compact = (h < 700) ? 1 : 0;
     const int pad = 12;
 
-    /* 1. Header: district (tap to change) + full date beneath; settings icon on the right */
-    const int top_h = compact ? 58 : 72;
-    const int gear = compact ? 42 : 50;
-    void* zb = api->button(api->root, 0, 0, w - gear - 2 * pad, compact ? 34 : 40, z->name,
+    /* 1. Two-tier Header:
+       Row 1: District name (left) + Calendar & Settings buttons (right)
+       Row 2: Full-width Date Nav [<] Date/Hijri [>] [Today] */
+    const int row1_y = compact ? 4 : 6;
+    const int act_sz = compact ? 36 : 44;
+    const int act_gap = compact ? 6 : 8;
+    const int act_tot = act_sz * 2 + act_gap;
+    const int left_w = w - 2 * pad - act_tot - 8;
+
+    void* zb = api->button(api->root, 0, row1_y, left_w, act_sz, z->name,
                            on_open_picker, NULL, AVOCADO_BTN_NORMAL);
     api->set_border(zb, RAD_SM, 0);
-    api->set_font_size(zb, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
+    api->set_font_size(zb, compact ? AVOCADO_FONT_MD : AVOCADO_FONT_LG);
     api->set_align(zb, AVOCADO_ALIGN_LEFT);
 
-    int hy, hm, hd;
-    gregorian_to_hijri(y, m, d, &hy, &hm, &hd);
-    if (hm < 1 || hm > 12) hm = 1;
-    char dline[72];
-    char* dp = put_int(dline, dline + sizeof(dline), d);
-    if (dp + 1 < dline + sizeof(dline)) *dp++ = ' ';
-    dp = put_str(dp, dline + sizeof(dline), kGregMonths[m - 1]);
-    if (dp + 1 < dline + sizeof(dline)) *dp++ = ' ';
-    dp = put_int(dp, dline + sizeof(dline), y);
-    dp = put_str(dp, dline + sizeof(dline), "   \xC2\xB7   ");
-    dp = put_int(dp, dline + sizeof(dline), hd);
-    if (dp + 1 < dline + sizeof(dline)) *dp++ = ' ';
-    dp = put_str(dp, dline + sizeof(dline), kHijriMonths[hm - 1]);
-    if (dp + 1 < dline + sizeof(dline)) *dp++ = ' ';
-    dp = put_int(dp, dline + sizeof(dline), hy);
-    *dp = '\0';
-    void* dlbl = api->label(api->root, pad, compact ? 34 : 42, w - gear - 3 * pad, 24, dline);
-    api->set_font_size(dlbl, AVOCADO_FONT_XS);
+    void* cb_cal = api->button(api->root, w - pad - act_tot, row1_y, act_sz, act_sz, ICO_CALENDAR,
+                               on_open_calendar, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(cb_cal, RAD_SM, 2);
+    api->set_font_size(cb_cal, AVOCADO_FONT_ICON);
 
-    void* gb = api->button(api->root, w - pad - gear, (top_h - gear) / 2, gear, gear, ICO_SETTINGS,
+    void* gb = api->button(api->root, w - pad - act_sz, row1_y, act_sz, act_sz, ICO_SETTINGS,
                            on_open_options, NULL, AVOCADO_BTN_NORMAL);
     api->set_border(gb, RAD_SM, 2);
     api->set_font_size(gb, AVOCADO_FONT_ICON);
 
-    /* 2. Hero card: next event (Adhan or active-waqt Jamat) + countdown + counter */
-    const int hero_y = top_h + (compact ? 4 : 8);
-    const int hero_h = compact ? 104 : 150;
+    const int drow_y = row1_y + act_sz + (compact ? 4 : 8);
+    const int drow_h = compact ? 30 : 34;
+    const int arrow_w = compact ? 32 : 36;
+    const int tod_w = is_today ? 0 : (compact ? 68 : 76);
+    const int tod_gap = is_today ? 0 : 6;
+    const int date_x = pad + arrow_w + 4;
+    const int date_w = w - 2 * pad - (arrow_w * 2 + 8) - tod_w - tod_gap;
+
+    void* pb = api->button(api->root, pad, drow_y, arrow_w, drow_h, ICO_CHEV_L,
+                           on_prev_day, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(pb, RAD_SM, 1);
+    api->set_font_size(pb, AVOCADO_FONT_ICON);
+
+    char dline[64];
+    fmt_date_hijri(view_y, view_m, view_d, dline, sizeof(dline));
+    void* dlbl = api->button(api->root, date_x, drow_y, date_w, drow_h, dline,
+                             on_open_calendar, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(dlbl, RAD_SM, 0);
+    api->set_font_size(dlbl, AVOCADO_FONT_XS);
+
+    void* nxb = api->button(api->root, date_x + date_w + 4, drow_y, arrow_w, drow_h, ICO_CHEV_R,
+                            on_next_day, NULL, AVOCADO_BTN_NORMAL);
+    api->set_border(nxb, RAD_SM, 1);
+    api->set_font_size(nxb, AVOCADO_FONT_ICON);
+
+    if (!is_today) {
+        pill_button(w - pad - tod_w, drow_y, tod_w, drow_h,
+                    "Today", on_jump_today, NULL, 1, AVOCADO_FONT_XS);
+    }
+
+    const int top_h = drow_y + drow_h + (compact ? 2 : 4);
+
+    /* 2. Hero Info Card: Next Prayer + time on top; Sehri & Iftar aligned below right time (no icons) */
+    const int hero_y = top_h + (compact ? 4 : 6);
+    const int hero_h = compact ? 98 : 124;
     card(pad, hero_y, w - 2 * pad, hero_h, 2);
-    const int ix = pad + 16;
-    const int iw = w - 2 * pad - 32;
-    const char* hhdr = !has_ext3 ? "OFFLINE SCHEDULE (UPDATE OS FOR LIVE RTC)"
-                       : (is_jamat ? "WAQT ACTIVE  \xC2\xB7  JAMAT NEXT"
-                                   : (next_s == 1 ? "FAJR WINDOW ENDS AT SUNRISE"
-                                                  : (is_tom ? "NEXT PRAYER  \xC2\xB7  TOMORROW" : "NEXT PRAYER")));
-    hero_hdr_lbl = api->label(api->root, ix, hero_y + (compact ? 8 : 14), iw - 150, 24, hhdr);
-    api->set_font_size(hero_hdr_lbl, AVOCADO_FONT_XS);
+    const int ix = pad + 18;
+    const int rx_edge = w - pad - 18;
+    const int sr_box_w = compact ? 148 : 164;
+    const int sr_x = rx_edge - sr_box_w;
 
-    char cnt_str[24];
-    fmt_prayed_count(cnt_str, sizeof(cnt_str));
-    hero_cnt_lbl = api->label(api->root, ix + iw - 150, hero_y + (compact ? 8 : 14), 150, 24, cnt_str);
-    api->set_align(hero_cnt_lbl, AVOCADO_ALIGN_RIGHT);
-    api->set_font_size(hero_cnt_lbl, AVOCADO_FONT_XS);
+    const int title_h = compact ? 36 : 48;
+    const int title_y = hero_y + (compact ? 6 : 10);
+    const int r1_y = title_y + title_h + (compact ? 2 : 4);
+    const int row_h_s = compact ? 22 : 24;
+    const int r2_y = r1_y + row_h_s;
 
-    const int title_h = compact ? 40 : 56;
-    const int title_y = hero_y + (compact ? 32 : 44);
-    char tname[32];
-    if (is_jamat) {
-        char* tp = put_str(tname, tname + sizeof(tname), kSlotNames[next_s]);
-        tp = put_str(tp, tname + sizeof(tname), " Jamat");
-        *tp = '\0';
+    char sr_t[16], ss_t[16], fh_t[16], mg_t[16];
+    const int sunset_min = pr_sunset_min(today_mins, data_src != SRC_CALC || ifb_margin);
+    const int sehri_min = (is_today && is_tom) ? tomorrow_fajr : today_mins[0];
+    fmt_time_str(sr_t, sizeof(sr_t), today_mins[1], use_24h);
+    fmt_time_str(ss_t, sizeof(ss_t), sunset_min, use_24h);
+    fmt_time_str(fh_t, sizeof(fh_t), sehri_min, use_24h);
+    fmt_time_str(mg_t, sizeof(mg_t), today_mins[4], use_24h);
+
+    if (is_today) {
+        const char* sname = pr_slot_name(next_s, is_fri);
+        char tname[32];
+        if (is_jamat) {
+            char* tp = put_str(tname, tname + sizeof(tname), sname);
+            tp = put_str(tp, tname + sizeof(tname), " Jamat");
+            *tp = '\0';
+        } else {
+            *put_str(tname, tname + sizeof(tname), sname) = '\0';
+        }
+        hero_title_lbl = vtext(ix - 12, title_y, (sr_x - 4) - (ix - 12), title_h, tname,
+                               compact ? AVOCADO_FONT_LG : AVOCADO_FONT_XL, AVOCADO_ALIGN_LEFT);
+
+        int hero_min = is_tom ? tomorrow_fajr
+                              : (is_jamat ? pr_jamat_min_ex(next_s, today_mins, jamat_offs, is_fri)
+                                          : pr_adhan_min(next_s, today_mins));
+        char nt_str[20];
+        fmt_time_str(nt_str, sizeof(nt_str), hero_min, use_24h);
+        vtext(sr_x - 24, title_y, sr_box_w + 36, title_h, nt_str,
+              compact ? AVOCADO_FONT_LG : AVOCADO_FONT_XL, AVOCADO_ALIGN_RIGHT);
+
+        char cd_str[56];
+        if (has_ext3) {
+            fmt_hero_sub(cd_str, sizeof(cd_str), rem, next_s, is_jamat, is_tom, is_fri, use_24h);
+        } else {
+            *put_str(cd_str, cd_str + sizeof(cd_str), "Live clock needs newer OS") = '\0';
+        }
+        hero_cd_lbl = vtext(ix - 12, r1_y, (sr_x - 4) - (ix - 12), row_h_s * 2, cd_str,
+                            compact ? AVOCADO_FONT_XS : AVOCADO_FONT_SM, AVOCADO_ALIGN_LEFT);
     } else {
-        *put_str(tname, tname + sizeof(tname), kSlotNames[next_s]) = '\0';
+        int hy, hm, hd;
+        gregorian_to_hijri(view_y, view_m, view_d, &hy, &hm, &hd);
+        if (hm < 1 || hm > 12) hm = 1;
+        char sel_t[36], sel_sub[40];
+        char* sp = put_str(sel_t, sel_t + sizeof(sel_t), kWeekDays[dow]);
+        sp = put_str(sp, sel_t + sizeof(sel_t), ", ");
+        sp = put_int(sp, sel_t + sizeof(sel_t), view_d);
+        sp = put_str(sp, sel_t + sizeof(sel_t), " ");
+        sp = put_str(sp, sel_t + sizeof(sel_t), kGregMonths[view_m - 1]);
+        *sp = '\0';
+
+        char* hp = put_int(sel_sub, sel_sub + sizeof(sel_sub), hd);
+        hp = put_str(hp, sel_sub + sizeof(sel_sub), " ");
+        hp = put_str(hp, sel_sub + sizeof(sel_sub), kHijriMonths[hm - 1]);
+        hp = put_str(hp, sel_sub + sizeof(sel_sub), " ");
+        hp = put_int(hp, sel_sub + sizeof(sel_sub), hy);
+        *hp = '\0';
+
+        vtext(ix - 12, title_y, (sr_x - 4) - (ix - 12), title_h, sel_t,
+              compact ? AVOCADO_FONT_LG : AVOCADO_FONT_XL, AVOCADO_ALIGN_LEFT);
+        vtext(sr_x - 24, title_y, sr_box_w + 36, title_h, is_fri ? "Jumu'ah" : "Schedule",
+              compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD, AVOCADO_ALIGN_RIGHT);
+        vtext(ix - 12, r1_y, (sr_x - 4) - (ix - 12), row_h_s * 2, sel_sub,
+              compact ? AVOCADO_FONT_XS : AVOCADO_FONT_SM, AVOCADO_ALIGN_LEFT);
     }
-    hero_title_lbl = api->label(api->root, ix, title_y, (iw * 6) / 10, title_h, tname);
-    api->set_font_size(hero_title_lbl, compact ? AVOCADO_FONT_LG : AVOCADO_FONT_XL);
 
-    int hero_min = is_tom ? tomorrow_fajr
-                          : (is_jamat ? pr_jamat_min(next_s, today_mins, jamat_offs)
-                                      : today_mins[next_s]);
-    char nt_str[20];
-    fmt_time_str(nt_str, sizeof(nt_str), hero_min, use_24h);
-    void* ht = api->label(api->root, ix + (iw * 6) / 10, title_y, (iw * 4) / 10, title_h, nt_str);
-    api->set_align(ht, AVOCADO_ALIGN_RIGHT);
-    api->set_font_size(ht, compact ? AVOCADO_FONT_LG : AVOCADO_FONT_XL);
+    /* Sehri & Iftar aligned cleanly directly below the top-right hero time (no icons) */
+    vtext(sr_x - 12, r1_y, 76, row_h_s, "Sehri", AVOCADO_FONT_XS, AVOCADO_ALIGN_LEFT);
+    vtext(rx_edge - 96, r1_y, 108, row_h_s, fh_t, AVOCADO_FONT_XS, AVOCADO_ALIGN_RIGHT);
 
-    char cd_str[48];
-    if (has_ext3) {
-        fmt_hero_sub(cd_str, sizeof(cd_str), rem, next_s, is_jamat, is_tom, use_24h);
-    } else {
-        *put_str(cd_str, cd_str + sizeof(cd_str), "Live clock needs newer OS") = '\0';
-    }
-    hero_cd_lbl = api->label(api->root, ix, title_y + title_h, iw, 30, cd_str);
-    api->set_font_size(hero_cd_lbl, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
+    vtext(sr_x - 12, r2_y, 76, row_h_s, "Iftar", AVOCADO_FONT_XS, AVOCADO_ALIGN_LEFT);
+    vtext(rx_edge - 96, r2_y, 108, row_h_s, mg_t, AVOCADO_FONT_XS, AVOCADO_ALIGN_RIGHT);
 
-    /* 3. Timetable: column headers (PRAYER / ADHAN / JAMAT) + framed 6-row schedule */
-    const int col_w = (w >= 500) ? 132 : 106;
-    const int jamat_x = w - pad - 10 - col_w;
+    /* 3. Dedicated Solar Bar: Sunrise | Sunset with crisp subsetted sunrise/sunset icons */
+    const int fast_y = hero_y + hero_h + (compact ? 6 : 10);
+    const int fast_h = compact ? 42 : 54;
+    const int f_iy = fast_y + 4;
+    const int f_ih = fast_h - 8;
+    const int sun_sz = compact ? 30 : 34;
+    card(pad, fast_y, w - 2 * pad, fast_h, 2);
+    void* fdiv = api->label(api->root, w / 2, fast_y + 8, 1, fast_h - 16, "");
+    api->set_border(fdiv, 0, 1);
+
+    vicon(pad + 14, fast_y + (fast_h - sun_sz) / 2, sun_sz, sun_sz, ICO_SUNRISE, AVOCADO_FONT_ICON);
+    vtext(pad + 14 + sun_sz - 6, f_iy, 110, f_ih, "Sunrise",
+          compact ? AVOCADO_FONT_XS : AVOCADO_FONT_SM, AVOCADO_ALIGN_LEFT);
+    vtext((w / 2) - 134, f_iy, 130, f_ih, sr_t,
+          compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD, AVOCADO_ALIGN_RIGHT);
+
+    vicon((w / 2) + 14, fast_y + (fast_h - sun_sz) / 2, sun_sz, sun_sz, ICO_SUNSET, AVOCADO_FONT_ICON);
+    vtext((w / 2) + 14 + sun_sz - 6, f_iy, 110, f_ih, "Sunset",
+          compact ? AVOCADO_FONT_XS : AVOCADO_FONT_SM, AVOCADO_ALIGN_LEFT);
+    vtext(rx_edge - 118, f_iy, 130, f_ih, ss_t,
+          compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD, AVOCADO_ALIGN_RIGHT);
+
+    /* 4. Timetable Card: PRAYER / ADHAN / JAMAT header + 5 rows (or 6 incl. Jumu'ah on Friday) */
+    const int col_w = (w >= 500) ? 136 : 108;
+    const int jamat_x = w - pad - 14 - col_w;
     const int adhan_x = jamat_x - 8 - col_w;
-    const int hdr_y = hero_y + hero_h + (compact ? 4 : 10);
-    const int hdr_h = 22;
-    void* ch_p = api->label(api->root, pad + 14, hdr_y, 120, hdr_h, "PRAYER");
-    api->set_font_size(ch_p, AVOCADO_FONT_XS);
-    void* ch_a = api->label(api->root, adhan_x, hdr_y, col_w, hdr_h, "ADHAN");
-    api->set_align(ch_a, AVOCADO_ALIGN_CENTER);
-    api->set_font_size(ch_a, AVOCADO_FONT_XS);
-    void* ch_j = api->label(api->root, jamat_x, hdr_y, col_w, hdr_h, "JAMAT");
-    api->set_align(ch_j, AVOCADO_ALIGN_CENTER);
-    api->set_font_size(ch_j, AVOCADO_FONT_XS);
+    const int tbl_y = fast_y + fast_h + (compact ? 6 : 10);
+    const int th_h = compact ? 28 : 38;
+    const int foot_h = compact ? 26 : 34;
 
-    const int foot_h = 36;
-    const int tbl_y = hdr_y + hdr_h + 4;
-    int rh = (h - tbl_y - foot_h - 4) / 6;
-    if (rh < 40) rh = 40;
+    static const int kWeekSlots[5] = {0, 2, 3, 4, 5};
+    static const int kFriSlots[6] = {0, 2, 6, 3, 4, 5};
+    const int* slots = is_fri ? kFriSlots : kWeekSlots;
+    const int n_rows = is_fri ? 6 : 5;
+
+    int rh = (h - tbl_y - foot_h - th_h - 6) / n_rows;
+    if (rh < 42) rh = 42;
     if (rh > 120) rh = 120;
-    const int tbl_h = rh * 6 + 4;
+    const int tbl_h = th_h + rh * n_rows + 4;
     card(pad, tbl_y, w - 2 * pad, tbl_h, 2);
 
-    for (int k = 0; k < 6; ++k) {
-        const int ry = tbl_y + 2 + k * rh;
-        const int is_next = (!is_tom && k == next_s) || (is_tom && k == 0);
+    vtext(pad + 6, tbl_y + 4, adhan_x - pad - 10, th_h - 7, "PRAYER", AVOCADO_FONT_XS, AVOCADO_ALIGN_LEFT);
+    vtext(adhan_x, tbl_y + 4, col_w, th_h - 7, "ADHAN", AVOCADO_FONT_XS, AVOCADO_ALIGN_CENTER);
+    vtext(jamat_x - 2, tbl_y + 4, col_w, th_h - 7, "JAMAT", AVOCADO_FONT_XS, AVOCADO_ALIGN_CENTER);
+    void* th_rule = api->label(api->root, pad + 2, tbl_y + 2 + th_h - 1, w - 2 * pad - 4, 2, "");
+    api->set_border(th_rule, 0, 1);
+
+    for (int row_i = 0; row_i < n_rows; ++row_i) {
+        const int k = slots[row_i];
+        const int ry = tbl_y + 2 + th_h + row_i * rh;
+        const int is_next = is_today && ((!is_tom && k == next_s) || (is_tom && k == 0));
         const int fard = pr_slot_to_fard(k);
-        const int checked = (fard >= 0) && ((done_mask & (1 << fard)) != 0);
-        const int can_mark = pr_can_mark_prayer(k, now_min, today_mins, has_ext3);
-        const int inner_h = rh - (compact ? 8 : 16);
+        const int checked = is_today && ((done_mask & (1 << fard)) != 0);
+        const int can_mark = is_today && pr_can_mark_prayer(k, now_min, today_mins, date_ok && has_ext3);
+        int inner_h = rh - (compact ? 6 : 16);
+        if (!compact && inner_h > 64) inner_h = 64;
         const int iy = ry + (rh - inner_h) / 2;
 
-        if (k > 0) hrule(pad + 2, ry, w - 2 * pad - 4);
+        if (row_i > 0) hrule(pad + 2, ry, w - 2 * pad - 4);
 
-        int cb_sz = compact ? 28 : 36;
+        const int cb_x = pad + 16;
+        int cb_sz = compact ? 28 : 34;
         if (cb_sz > inner_h) cb_sz = inner_h;
-        const int cb_x = pad + 12;
-        const int cb_y = ry + (rh - cb_sz) / 2;
-        if (fard >= 0) {
-            const char* cb_txt = checked ? ICO_CHECK : (can_mark ? "" : "\xC2\xB7");
-            void* cb = api->button(api->root, cb_x, cb_y, cb_sz, cb_sz,
-                                   cb_txt,
-                                   on_toggle_prayer, (void*)(intptr_t)k,
-                                   checked ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
-            api->set_border(cb, RAD_SM, (can_mark || checked) ? 2 : 1);
-            if (checked) api->set_font_size(cb, AVOCADO_FONT_ICON);
-            row_cbs[k] = cb;
-        } else {
-            void* sun_l = api->label(api->root, cb_x, ry + (rh - 32) / 2, cb_sz, 32, ICO_SUN);
-            api->set_align(sun_l, AVOCADO_ALIGN_CENTER);
-            api->set_font_size(sun_l, AVOCADO_FONT_ICON);
+        int name_x = pad + 4;
+        if (is_today) {
+            if (k != 6) {
+                const int cb_y = ry + (rh - cb_sz) / 2;
+                const char* cb_txt = checked ? ICO_CHECK : (can_mark ? "" : "\xC2\xB7");
+                void* cb = api->button(api->root, cb_x, cb_y, cb_sz, cb_sz, cb_txt,
+                                       on_toggle_prayer, (void*)(intptr_t)k,
+                                       checked ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
+                api->set_border(cb, RAD_SM, (can_mark || checked) ? 2 : 1);
+                if (checked) api->set_font_size(cb, AVOCADO_FONT_ICON);
+                row_cbs[fard] = cb;
+            } else {
+                vtext(cb_x - 10, iy, cb_sz + 20, inner_h, "\xE2\x80\xA2",
+                      compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD, AVOCADO_ALIGN_CENTER);
+            }
+            name_x = cb_x + cb_sz + 4;
         }
-
-        const int name_x = cb_x + cb_sz + 4;
         const int name_w = adhan_x - name_x - 4;
-        if (fard >= 0) {
-            void* nb = api->button(api->root, name_x, iy, name_w, inner_h,
-                                   kSlotNames[k], on_toggle_prayer, (void*)(intptr_t)k, AVOCADO_BTN_NORMAL);
-            api->set_border(nb, RAD_SM, 0);
-            api->set_font_size(nb, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
-            api->set_align(nb, AVOCADO_ALIGN_LEFT);
-        } else {
-            void* nl = api->label(api->root, name_x + 12, ry + (rh - 24) / 2, name_w - 12, 24,
-                                  "Sunrise");
-            api->set_font_size(nl, AVOCADO_FONT_SM);
-        }
+        void (*row_cb)(void*) = is_today ? on_toggle_prayer : NULL;
+        void* nb = api->button(api->root, name_x, iy, name_w, inner_h,
+                               pr_slot_name(k, is_fri), row_cb, (void*)(intptr_t)k, AVOCADO_BTN_NORMAL);
+        api->set_border(nb, RAD_SM, 0);
+        api->set_font_size(nb, compact ? AVOCADO_FONT_SM : AVOCADO_FONT_MD);
+        api->set_align(nb, AVOCADO_ALIGN_LEFT);
 
         char abuf[20];
-        fmt_time_str(abuf, sizeof(abuf), today_mins[k], use_24h);
+        fmt_time_str(abuf, sizeof(abuf), pr_adhan_min(k, today_mins), use_24h);
         const int adhan_active = is_next && !is_jamat;
         void* ab = api->button(api->root, adhan_x, iy, col_w, inner_h, abuf,
-                               on_toggle_prayer, (void*)(intptr_t)k,
+                               row_cb, (void*)(intptr_t)k,
                                adhan_active ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
         api->set_border(ab, RAD_SM, 0);
         api->set_font_size(ab, compact ? AVOCADO_FONT_XS : AVOCADO_FONT_MD);
 
-        if (fard >= 0) {
-            char jbuf[20];
-            fmt_time_str(jbuf, sizeof(jbuf), pr_jamat_min(k, today_mins, jamat_offs), use_24h);
-            const int jamat_active = is_next && is_jamat;
-            void* jb = api->button(api->root, jamat_x, iy, col_w, inner_h, jbuf,
-                                   on_toggle_prayer, (void*)(intptr_t)k,
-                                   jamat_active ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
-            api->set_border(jb, RAD_SM, 0);
-            api->set_font_size(jb, compact ? AVOCADO_FONT_XS : AVOCADO_FONT_MD);
-        } else {
-            void* jl = api->label(api->root, jamat_x, ry + (rh - 24) / 2, col_w, 24, "\xE2\x80\x94");
-            api->set_align(jl, AVOCADO_ALIGN_CENTER);
-            api->set_font_size(jl, AVOCADO_FONT_XS);
-        }
+        char jbuf[20];
+        fmt_time_str(jbuf, sizeof(jbuf), pr_jamat_min_ex(k, today_mins, jamat_offs, is_fri), use_24h);
+        const int jamat_active = is_next && is_jamat;
+        void* jb = api->button(api->root, jamat_x, iy, col_w, inner_h, jbuf,
+                               row_cb, (void*)(intptr_t)k,
+                               jamat_active ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
+        api->set_border(jb, RAD_SM, 0);
+        api->set_font_size(jb, compact ? AVOCADO_FONT_XS : AVOCADO_FONT_MD);
     }
 
-    main_status_lbl = api->label(api->root, 8, h - 30, w - 16, 24, status_msg);
+    main_status_lbl = api->label(api->root, 8, h - (compact ? 24 : 30), w - 16, 22, status_msg);
     api->set_align(main_status_lbl, AVOCADO_ALIGN_CENTER);
     api->set_font_size(main_status_lbl, AVOCADO_FONT_XS);
 }
@@ -1225,6 +1583,9 @@ int app_main(int argc, char** argv) {
     }
     has_ext3 = (api->ext3_magic == AVOCADO_PLUGIN_EXT3_MAGIC) ? 1 : 0;
     view_mode = VIEW_MAIN;
+    view_y = 0; view_m = 0; view_d = 0;
+    cal_y = 0; cal_m = 0;
+    m_cache_y = -1; m_cache_m = -1;
     cache_y = -1;
     dl_pending = 0;
     dl_zila = 0;

@@ -13,7 +13,12 @@ inline constexpr const char* ICON_WIFI_LOW = "\xee\x97\xb8";  // U+E5F8 wifi-low
 inline constexpr const char* ICON_WIFI_OFF = "\xee\x86\xaf";  // U+E1AF wifi-off
 inline constexpr const char* ICON_BLUETOOTH = "\xee\x81\x9c";  // U+E05C bluetooth
 inline constexpr const char* ICON_SUN = "\xee\x85\xb8";  // U+E178 sun
+inline constexpr const char* ICON_SUNRISE = "\xee\x85\xb9";  // U+E179 sunrise
+inline constexpr const char* ICON_SUNSET = "\xee\x85\xba";  // U+E17A sunset
 inline constexpr const char* ICON_MOON = "\xee\x84\x9e";  // U+E11E moon
+inline constexpr const char* ICON_MOON_STAR = "\xee\x90\x90";  // U+E410 moon-star
+inline constexpr const char* ICON_CALENDAR_DAYS = "\xee\x8a\xb9";  // U+E2B9 calendar-days
+inline constexpr const char* ICON_MOSQUE = "\xee\xa4\x80";  // U+E900 building-mosque (Fluent UI MIT)
 inline constexpr const char* ICON_BATTERY = "\xee\x81\x93";  // U+E053 battery
 inline constexpr const char* ICON_BATTERY_CHARGING = "\xee\x81\x94";  // U+E054 battery-charging
 inline constexpr const char* ICON_REFRESH = "\xee\x85\x85";  // U+E145 refresh-cw
@@ -79,5 +84,11 @@ inline constexpr const char* ICON_BACKSPACE = "\xee\x82\xae";  // U+E0AE delete
 inline constexpr const char* ICON_CLEAR_CIRCLE = "\xee\x82\x84";  // U+E084 circle-x
 inline constexpr const char* ICON_LEAF = "\xee\x8b\x9e";  // U+E2DE leaf (Light Mode)
 inline constexpr const char* ICON_ZAP = "\xee\x86\xb4";  // U+E1B4 zap (Full Mode)
+inline constexpr const char* ICON_CALCULATOR = "\xee\x86\xbc";  // U+E1BC calculator
+inline constexpr const char* ICON_LIST_TODO = "\xee\x93\x83";  // U+E4C3 list-todo
+inline constexpr const char* ICON_LAYERS = "\xee\x94\xaa";  // U+E52A layers-2
+inline constexpr const char* ICON_STATS_CHART = "\xee\x98\x8c";  // U+E60C chart-no-axes-combined
+inline constexpr const char* ICON_BLOCKS = "\xee\x93\xba";  // U+E4FA blocks
+inline constexpr const char* ICON_BOOKMARK_CHECK = "\xee\x94\x9f";  // U+E51F bookmark-check
 
 }  // namespace avocado::icons

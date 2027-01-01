@@ -30,11 +30,14 @@ static inline double pr_fix_deg(double d) {
 
 static inline double pr_sqrt(double x) {
     if (x <= 0.0) return 0.0;
-    double g = (x > 1.0) ? (x * 0.5) : 0.75;
-    for (int i = 0; i < 12; ++i) {
+    double scale = 1.0;
+    while (x < 0.25) { x *= 4.0; scale *= 0.5; }
+    while (x >= 4.0) { x *= 0.25; scale *= 2.0; }
+    double g = 0.5 * (x + 1.0);
+    for (int i = 0; i < 6; ++i) {
         g = 0.5 * (g + x / g);
     }
-    return g;
+    return g * scale;
 }
 
 static inline double pr_sin_rad(double r) {
@@ -159,8 +162,9 @@ static inline void compute_hanafi_times(int year, int month, int day,
     double t_sun  = pr_acos(pr_clamp((-0.01453808050249695 - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
     double t_isha = t_fajr;
 
-    double asr_alt = pr_atan(1.0 / (2.0 + pr_tan_rad(pr_abs(lat * PR_D2R - decl))));
-    double t_asr = pr_acos(pr_clamp((pr_sin_rad(asr_alt) - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
+    double v_asr = 2.0 + pr_tan_rad(pr_abs(lat * PR_D2R - decl));
+    double sin_asr = 1.0 / pr_sqrt(1.0 + v_asr * v_asr);
+    double t_asr = pr_acos(pr_clamp((sin_asr - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
 
     out_mins[0] = pr_round_min(dhuhr - t_fajr);
     out_mins[1] = pr_round_min(dhuhr - t_sun);
@@ -177,46 +181,118 @@ static inline void compute_hanafi_times(int year, int month, int day,
     }
 }
 
+static inline int pr_days_in_month(int y, int m) {
+    static const int kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return 30;
+    int leap = ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) ? 1 : 0;
+    return kMd[m - 1] + ((m == 2) ? leap : 0);
+}
+
+static inline void pr_next_day_ymd(int y, int m, int d, int* ny, int* nm, int* nd) {
+    int dim = pr_days_in_month(y, m);
+    if (d < dim) {
+        *ny = y; *nm = m; *nd = d + 1;
+    } else if (m < 12) {
+        *ny = y; *nm = m + 1; *nd = 1;
+    } else {
+        *ny = y + 1; *nm = 1; *nd = 1;
+    }
+}
+
+static inline void pr_prev_day_ymd(int y, int m, int d, int* py, int* pm, int* pd) {
+    if (d > 1) {
+        *py = y; *pm = m; *pd = d - 1;
+    } else if (m > 1) {
+        *py = y; *pm = m - 1; *pd = pr_days_in_month(y, m - 1);
+    } else {
+        int ny = (y > 1900) ? (y - 1) : 1900;
+        *py = ny; *pm = 12; *pd = 31;
+    }
+}
+
+static inline int pr_sunset_min(const int mins[6], int has_ifb_margin) {
+    if (!mins) return 0;
+    return has_ifb_margin ? ((mins[4] + 1438) % 1440) : mins[4];
+}
+
+static inline int pr_day_of_week(int y, int m, int d) {
+    static const int t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 1 || m > 12) return 0;
+    if (m < 3) --y;
+    int dow = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    if (dow < 0) dow += 7;
+    return dow; /* 0=Sun .. 5=Fri .. 6=Sat */
+}
+
+static inline int pr_is_friday(int y, int m, int d) {
+    return pr_day_of_week(y, m, d) == 5;
+}
+
+static inline const char* pr_slot_name(int k, int is_friday) {
+    static const char* const kNames[7] = {
+        "Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha", "Jumu'ah"
+    };
+    (void)is_friday;
+    if (k < 0 || k >= 7) return "";
+    return kNames[k];
+}
+
 static inline int pr_slot_to_fard(int k) {
     if (k == 0) return 0;
-    if (k >= 2 && k <= 5) return k - 1;
+    if (k == 2 || k == 6) return 1;
+    if (k >= 3 && k <= 5) return k - 1;
     return -1;
 }
 
-static inline int pr_default_jamat_offset(int fard) {
-    static const int kDef[5] = {20, 30, 15, 5, 30};
-    return (fard >= 0 && fard < 5) ? kDef[fard] : 0;
+static inline int pr_slot_to_jamat_idx(int k, int is_friday) {
+    (void)is_friday;
+    if (k == 6) return 5;
+    return pr_slot_to_fard(k);
+}
+
+static inline int pr_adhan_min(int k, const int adhan_mins[6]) {
+    if (!adhan_mins) return 0;
+    if (k == 6) return adhan_mins[2];
+    return (k >= 0 && k < 6) ? adhan_mins[k] : 0;
+}
+
+static inline int pr_default_jamat_offset(int idx) {
+    static const int kDef[6] = {20, 30, 15, 5, 30, 60};
+    return (idx >= 0 && idx < 6) ? kDef[idx] : 0;
 }
 
 static inline int pr_clamp_jamat_offset(int off) {
     if (off < 0) return 0;
-    if (off > 90) return 90;
+    if (off > 120) return 120;
     return off;
 }
 
-static inline int pr_jamat_min(int k, const int adhan_mins[6], const int jamat_offs[5]) {
-    int f = pr_slot_to_fard(k);
-    if (f < 0) return -1;
-    int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[f]) : pr_default_jamat_offset(f);
-    return (adhan_mins[k] + off) % 1440;
+static inline int pr_jamat_min_ex(int k, const int adhan_mins[6], const int jamat_offs[6], int is_friday) {
+    int ji = pr_slot_to_jamat_idx(k, is_friday);
+    if (ji < 0) return -1;
+    int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[ji]) : pr_default_jamat_offset(ji);
+    return (pr_adhan_min(k, adhan_mins) + off) % 1440;
 }
 
 /* Future prayers (before Adhan start) cannot be marked completed. */
 static inline int pr_can_mark_prayer(int k, int now_min, const int today_mins[6], int has_rtc) {
     if (pr_slot_to_fard(k) < 0) return 0;
-    if (has_rtc && now_min < today_mins[k]) return 0;
+    if (has_rtc && now_min < pr_adhan_min(k, today_mins)) return 0;
     return 1;
 }
 
 /*
- * Computes the next upcoming prayer event (Adhan, Sunrise, or active-waqt Jamat).
- * Between Adhan and Jamat (while prayer is not marked done), targets Jamat.
+ * Computes the next upcoming prayer event (Adhan, Fajr-end Sunrise, or active-waqt Jamat).
+ * Dhuhr stays slot 2 every day; on Fridays, Jumu'ah is tracked alongside Dhuhr as slot 6
+ * (whichever valid Jamat arrives next wins; Jumu'ah takes priority on equal offset).
  */
-static inline void pr_compute_next_event(int now_min, const int today_mins[6],
-                                         int tomorrow_fajr, const int jamat_offs[5],
-                                         int done_mask, int* out_slot, int* out_rem,
-                                         int* out_is_jamat, int* out_is_tom) {
+static inline void pr_compute_next_event_ex(int now_min, const int today_mins[6],
+                                            int tomorrow_fajr, const int jamat_offs[6],
+                                            int done_mask, int is_friday,
+                                            int* out_slot, int* out_rem,
+                                            int* out_is_jamat, int* out_is_tom) {
     for (int k = 0; k < 6; ++k) {
+        if (k == 1 && (done_mask & 1)) continue;
         if (now_min < today_mins[k]) {
             *out_slot = k;
             *out_rem = today_mins[k] - now_min;
@@ -225,11 +301,25 @@ static inline void pr_compute_next_event(int now_min, const int today_mins[6],
             return;
         }
         int f = pr_slot_to_fard(k);
-        if (f >= 0 && ((done_mask & (1 << f)) == 0)) {
-            int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[f]) : pr_default_jamat_offset(f);
+        int ji = pr_slot_to_jamat_idx(k, is_friday);
+        if (f >= 0 && ji >= 0 && ((done_mask & (1 << f)) == 0)) {
+            int off = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[ji]) : pr_default_jamat_offset(ji);
             int jm_raw = today_mins[k] + off;
             int waqt_end = (k < 5) ? today_mins[k + 1] : 1440;
-            if (off > 0 && now_min < jm_raw && (k == 5 || (now_min < waqt_end && jm_raw < waqt_end))) {
+            int d_ok = (off > 0 && now_min < jm_raw && (k == 5 || (now_min < waqt_end && jm_raw < waqt_end)));
+            if (k == 2 && is_friday) {
+                int joff = jamat_offs ? pr_clamp_jamat_offset(jamat_offs[5]) : pr_default_jamat_offset(5);
+                int jraw = today_mins[2] + joff;
+                int j_ok = (joff > 0 && now_min < jraw && now_min < waqt_end && jraw < waqt_end);
+                if (j_ok && (!d_ok || jraw <= jm_raw)) {
+                    *out_slot = 6;
+                    *out_rem = jraw - now_min;
+                    *out_is_jamat = 1;
+                    *out_is_tom = 0;
+                    return;
+                }
+            }
+            if (d_ok) {
                 *out_slot = k;
                 *out_rem = jm_raw - now_min;
                 *out_is_jamat = 1;
@@ -251,7 +341,7 @@ typedef struct {
     int done_date;
     int done_mask;
     int use_csv;
-    int jamat_offs[5];
+    int jamat_offs[6];
 } PrayerState;
 
 static inline int pr_parse_int_field(const char** pp, const char* end, int* out) {
@@ -275,8 +365,8 @@ static inline int pr_parse_int_field(const char** pp, const char* end, int* out)
     return 1;
 }
 
-static inline void pr_reset_jamat_defaults(int jamat_offs[5]) {
-    for (int i = 0; i < 5; ++i) jamat_offs[i] = pr_default_jamat_offset(i);
+static inline void pr_reset_jamat_defaults(int jamat_offs[6]) {
+    for (int i = 0; i < 6; ++i) jamat_offs[i] = pr_default_jamat_offset(i);
 }
 
 /* Parses "p1\t..." into st. Returns 1 when date_ok && stored date differs from today_ymd. */
@@ -299,7 +389,7 @@ static inline int pr_parse_state_tsv(const char* buf, int n, int today_ymd, int 
         if (pr_parse_int_field(&p, end, &dd)) st->done_date = dd;
         if (pr_parse_int_field(&p, end, &dm)) st->done_mask = dm & 0x1F;
         if (pr_parse_int_field(&p, end, &uc)) st->use_csv = uc ? 1 : 0;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             int jv = 0;
             if (pr_parse_int_field(&p, end, &jv)) st->jamat_offs[i] = pr_clamp_jamat_offset(jv);
         }
@@ -388,20 +478,12 @@ static inline void fmt_mmdd(int month, int day, char out[6]) {
     out[5] = '\0';
 }
 
-/*
- * Parse single row: "zila,MM-DD,HH:MM,HH:MM,HH:MM,HH:MM,HH:MM,HH:MM"
- * (also accepts YYYY-MM-DD in column 2, quoted cells, and 12h AM/PM).
- * Matches against two dates (today and tomorrow) in one pass: returns bitmask
- * (bit 0 = date 1 matched, bit 1 = date 2 matched).
- */
-static inline int match_csv_line_pair(const char* line, size_t len, const char* zila_name,
-                               const char* zila_slug, const char expect1[6],
-                               const char expect2[6], int out1[6], int out2[6]) {
-    const char* cols[8];
-    size_t clens[8];
+/* Split comma-separated fields up to max_cols, trimming spaces and surrounding quotes. */
+static inline int pr_split_csv_cols(const char* line, size_t len, int max_cols,
+                                    const char** cols, size_t* clens) {
     int nc = 0;
     size_t start = 0;
-    for (size_t i = 0; i <= len && nc < 8; ++i) {
+    for (size_t i = 0; i <= len && nc < max_cols; ++i) {
         if (i == len || line[i] == ',') {
             size_t s = start;
             size_t e = i;
@@ -417,10 +499,42 @@ static inline int match_csv_line_pair(const char* line, size_t len, const char* 
             start = i + 1;
         }
     }
+    return nc;
+}
+
+static inline int pr_extract_mmdd(const char* dp, size_t dl, int* out_m, int* out_d) {
+    if (dl >= 10 && dp[4] == '-' && dp[7] == '-') {
+        dp += 5;
+        dl -= 5;
+    }
+    if (dl != 5 || dp[2] != '-') return 0;
+    if (dp[0] < '0' || dp[0] > '9' || dp[1] < '0' || dp[1] > '9' ||
+        dp[3] < '0' || dp[3] > '9' || dp[4] < '0' || dp[4] > '9') {
+        return 0;
+    }
+    int mo = (dp[0] - '0') * 10 + (dp[1] - '0');
+    int dy = (dp[3] - '0') * 10 + (dp[4] - '0');
+    if (mo < 1 || mo > 12 || dy < 1 || dy > 31) return 0;
+    if (out_m) *out_m = mo;
+    if (out_d) *out_d = dy;
+    return 1;
+}
+
+/*
+ * Parse single row: "zila,MM-DD,HH:MM,HH:MM,HH:MM,HH:MM,HH:MM,HH:MM"
+ * (also accepts YYYY-MM-DD in column 2, quoted cells, and 12h AM/PM).
+ * Matches against two dates (today and tomorrow) in one pass: returns bitmask
+ * (bit 0 = date 1 matched, bit 1 = date 2 matched).
+ */
+static inline int match_csv_line_pair(const char* line, size_t len, const char* zila_name,
+                               const char* zila_slug, const char expect1[6],
+                               const char expect2[6], int out1[6], int out2[6]) {
+    const char* cols[8];
+    size_t clens[8];
+    int nc = pr_split_csv_cols(line, len, 8, cols, clens);
     if (nc < 8) return 0;
     if (!(pr_ci_eq(cols[0], clens[0], zila_name) || pr_ci_eq(cols[0], clens[0], zila_slug))) return 0;
 
-    /* Date match: MM-DD or suffix -MM-DD from YYYY-MM-DD */
     const char* dp = cols[1];
     size_t dl = clens[1];
     if (dl >= 10 && dp[4] == '-' && dp[7] == '-') {
@@ -435,6 +549,7 @@ static inline int match_csv_line_pair(const char* line, size_t len, const char* 
     int parsed[6];
     for (int k = 0; k < 6; ++k) {
         if (!parse_hhmm(cols[2 + k], clens[2 + k], &parsed[k])) return 0;
+        if (k > 0 && parsed[k] <= parsed[k - 1]) return 0;
     }
     if (mask & 1) {
         for (int k = 0; k < 6; ++k) out1[k] = parsed[k];
@@ -445,39 +560,17 @@ static inline int match_csv_line_pair(const char* line, size_t len, const char* 
     return mask;
 }
 
-/*
- * Re-entrant 2 KB stack-buffered CSV stream matcher shared by plugin and Home screen.
- * Finds both (m1,d1) and (m2,d2) in one pass; returns bitmask (1 = today, 2 = tomorrow).
- */
 typedef int (*pr_chunk_read_fn)(void* ctx, int off, char* buf, int cap);
 
 static inline int pr_parse_row_zila_mmdd(const char* line, size_t len, const char* zila_name,
                                          const char* zila_slug, char out_mmdd[6]) {
     const char* cols[2];
     size_t clens[2];
-    int nc = 0;
-    size_t start = 0;
-    for (size_t i = 0; i <= len && nc < 2; ++i) {
-        if (i == len || line[i] == ',') {
-            size_t s = start;
-            size_t e = i;
-            while (s < e && (line[s] == ' ' || line[s] == '\t')) ++s;
-            while (e > s && (line[e - 1] == ' ' || line[e - 1] == '\r' || line[e - 1] == '\t')) --e;
-            if (e >= s + 2 && line[s] == '"' && line[e - 1] == '"') { ++s; --e; }
-            cols[nc] = line + s;
-            clens[nc] = e - s;
-            ++nc;
-            start = i + 1;
-        }
-    }
-    if (nc < 2) return 0;
+    if (pr_split_csv_cols(line, len, 2, cols, clens) < 2) return 0;
     if (!(pr_ci_eq(cols[0], clens[0], zila_name) || pr_ci_eq(cols[0], clens[0], zila_slug))) return 0;
-    const char* dp = cols[1];
-    size_t dl = clens[1];
-    if (dl >= 10 && dp[4] == '-' && dp[7] == '-') { dp += 5; dl -= 5; }
-    if (dl != 5 || dp[2] != '-') return 0;
-    for (int i = 0; i < 5; ++i) out_mmdd[i] = dp[i];
-    out_mmdd[5] = '\0';
+    int mo = 0, dy = 0;
+    if (!pr_extract_mmdd(cols[1], clens[1], &mo, &dy)) return 0;
+    fmt_mmdd(mo, dy, out_mmdd);
     return 1;
 }
 
@@ -488,21 +581,46 @@ static inline int pr_cmp_mmdd(const char* a, const char* b) {
     return 0;
 }
 
-static inline int pr_scan_csv_stream(pr_chunk_read_fn read_fn, void* ctx,
-                                     const char* zila_name, const char* zila_slug,
-                                     int m1, int d1, int out1[6],
-                                     int m2, int d2, int out2[6]) {
-    if (!read_fn) return 0;
-    char expect1[6], expect2[6];
-    fmt_mmdd(m1, d1, expect1);
-    fmt_mmdd(m2, d2, expect2);
+/* Safe sorted-CSV fast-seek starting from month >= 2. */
+static inline void pr_try_seek_csv(pr_chunk_read_fn read_fn, void* ctx,
+                                   const char* zila_name, const char* zila_slug,
+                                   int m1, int d1, const char expect1[6],
+                                   int* io_off, size_t* io_carry_len, int* io_tried_seek) {
+    if (*io_tried_seek || m1 < 2) return;
+    *io_tried_seek = 1;
+    int est = ((m1 - 1) * 28 + (d1 - 1)) * 44;
+    if (est <= *io_off) return;
+    char probe[256];
+    int pg = read_fn(ctx, est, probe, (int)sizeof(probe));
+    if (pg <= 0) return;
+    int nl = 0;
+    while (nl < pg && probe[nl] != '\n') ++nl;
+    if (nl + 1 >= pg) return;
+    int nl2 = nl + 1;
+    while (nl2 < pg && probe[nl2] != '\n') ++nl2;
+    char mmdd[6];
+    if (pr_parse_row_zila_mmdd(probe + nl + 1, (size_t)(nl2 - (nl + 1)), zila_name, zila_slug, mmdd) &&
+        pr_cmp_mmdd(mmdd, expect1) <= 0) {
+        *io_off = est + nl + 1;
+        *io_carry_len = 0;
+    }
+}
 
+typedef int (*pr_csv_line_fn)(const char* line, size_t len, void* udata, int* out_primary_found);
+
+/* Shared streaming CSV scanner (~2.6 KB stack, unified across pair + month lookups). */
+static inline void pr_scan_csv_lines(pr_chunk_read_fn read_fn, void* ctx,
+                                     const char* zila_name, const char* zila_slug,
+                                     int seek_m, int seek_d,
+                                     pr_csv_line_fn on_line, void* udata) {
+    char expect1[6];
+    fmt_mmdd(seek_m, seek_d, expect1);
     char chunk[2049];
     char carry[256];
     size_t carry_len = 0;
     int off = 0;
-    int found = 0;
     int tried_seek = 0;
+    int primary_found = 0;
     for (;;) {
         int got = read_fn(ctx, off, chunk, (int)sizeof(chunk));
         if (got <= 0) break;
@@ -513,9 +631,7 @@ static inline int pr_scan_csv_stream(pr_chunk_read_fn read_fn, void* ctx,
                 size_t seg = (size_t)(i - pos);
                 if (carry_len + seg < sizeof(carry)) {
                     for (size_t j = 0; j < seg; ++j) carry[carry_len++] = chunk[pos + (int)j];
-                    found |= match_csv_line_pair(carry, carry_len, zila_name, zila_slug,
-                                                 expect1, expect2, out1, out2);
-                    if (found == 3) return found;
+                    if (on_line(carry, carry_len, udata, &primary_found)) return;
                 }
                 carry_len = 0;
                 pos = i + 1;
@@ -524,41 +640,123 @@ static inline int pr_scan_csv_stream(pr_chunk_read_fn read_fn, void* ctx,
         int rem = got - pos;
         if (rem > 0) {
             if (carry_len + (size_t)rem >= sizeof(carry)) {
-                carry_len = 0; /* oversized malformed line: discard */
+                carry_len = 0;
             } else {
                 for (int j = 0; j < rem; ++j) carry[carry_len++] = chunk[pos + j];
             }
         }
-        /* Sorted single-district fast-path: skip ahead on months >= 3 instead of scanning Jan..target linearly. */
-        if (!tried_seek && !(found & 1) && got == (int)sizeof(chunk) - 1 && m1 >= 3) {
-            tried_seek = 1;
-            int est = ((m1 - 1) * 28 + (d1 - 1)) * 44;
-            if (est > off) {
-                char probe[256];
-                int pg = read_fn(ctx, est, probe, (int)sizeof(probe));
-                if (pg > 0) {
-                    int nl = 0;
-                    while (nl < pg && probe[nl] != '\n') ++nl;
-                    if (nl + 1 < pg) {
-                        int nl2 = nl + 1;
-                        while (nl2 < pg && probe[nl2] != '\n') ++nl2;
-                        char mmdd[6];
-                        if (pr_parse_row_zila_mmdd(probe + nl + 1, (size_t)(nl2 - (nl + 1)),
-                                                   zila_name, zila_slug, mmdd) &&
-                            pr_cmp_mmdd(mmdd, expect1) <= 0) {
-                            off = est + nl + 1;
-                            carry_len = 0;
-                        }
-                    }
-                }
-            }
+        if (!primary_found && got == (int)sizeof(chunk) - 1) {
+            pr_try_seek_csv(read_fn, ctx, zila_name, zila_slug, seek_m, seek_d, expect1,
+                            &off, &carry_len, &tried_seek);
         }
     }
     if (carry_len > 0) {
-        found |= match_csv_line_pair(carry, carry_len, zila_name, zila_slug,
-                                     expect1, expect2, out1, out2);
+        (void)on_line(carry, carry_len, udata, &primary_found);
     }
-    return found;
+}
+
+typedef struct {
+    const char* zila_name;
+    const char* zila_slug;
+    char expect1[6];
+    char expect2[6];
+    int* out1;
+    int* out2;
+    int found;
+} PrScanPairCtx;
+
+static inline int pr_on_pair_line(const char* line, size_t len, void* udata, int* out_primary_found) {
+    PrScanPairCtx* s = (PrScanPairCtx*)udata;
+    s->found |= match_csv_line_pair(line, len, s->zila_name, s->zila_slug,
+                                    s->expect1, s->expect2, s->out1, s->out2);
+    if (s->found & 1) *out_primary_found = 1;
+    return s->found == 3;
+}
+
+static inline int pr_scan_csv_stream(pr_chunk_read_fn read_fn, void* ctx,
+                                     const char* zila_name, const char* zila_slug,
+                                     int m1, int d1, int out1[6],
+                                     int m2, int d2, int out2[6]) {
+    if (!read_fn) return 0;
+    PrScanPairCtx st;
+    st.zila_name = zila_name;
+    st.zila_slug = zila_slug;
+    fmt_mmdd(m1, d1, st.expect1);
+    fmt_mmdd(m2, d2, st.expect2);
+    st.out1 = out1;
+    st.out2 = out2;
+    st.found = 0;
+    pr_scan_csv_lines(read_fn, ctx, zila_name, zila_slug, m1, d1, pr_on_pair_line, &st);
+    return st.found;
+}
+
+static inline void pr_store_month_row(const char* line, size_t len,
+                                      const char* zila_name, const char* zila_slug,
+                                      int target_m, int dim, int next_m,
+                                      int month_mins[31][6], uint32_t* io_mask,
+                                      int* out_next_d1_fajr) {
+    const char* cols[8];
+    size_t clens[8];
+    if (pr_split_csv_cols(line, len, 8, cols, clens) < 8) return;
+    if (!(pr_ci_eq(cols[0], clens[0], zila_name) || pr_ci_eq(cols[0], clens[0], zila_slug))) return;
+    int mo = 0, dy = 0;
+    if (!pr_extract_mmdd(cols[1], clens[1], &mo, &dy)) return;
+    int want_cur = (mo == target_m && dy >= 1 && dy <= dim);
+    int want_nxt = (out_next_d1_fajr && mo == next_m && dy == 1);
+    if (!want_cur && !want_nxt) return;
+
+    int parsed[6];
+    for (int k = 0; k < 6; ++k) {
+        if (!parse_hhmm(cols[2 + k], clens[2 + k], &parsed[k])) return;
+        if (k > 0 && parsed[k] <= parsed[k - 1]) return;
+    }
+    if (want_cur) {
+        for (int k = 0; k < 6; ++k) month_mins[dy - 1][k] = parsed[k];
+        *io_mask |= (1u << (dy - 1));
+    }
+    if (want_nxt) *out_next_d1_fajr = parsed[0];
+}
+
+typedef struct {
+    const char* zila_name;
+    const char* zila_slug;
+    int target_m;
+    int dim;
+    int next_m;
+    int (*month_mins)[6];
+    uint32_t valid_mask;
+    uint32_t full_mask;
+    int* out_next_d1_fajr;
+} PrScanMonthCtx;
+
+static inline int pr_on_month_line(const char* line, size_t len, void* udata, int* out_primary_found) {
+    PrScanMonthCtx* s = (PrScanMonthCtx*)udata;
+    pr_store_month_row(line, len, s->zila_name, s->zila_slug,
+                       s->target_m, s->dim, s->next_m,
+                       s->month_mins, &s->valid_mask, s->out_next_d1_fajr);
+    if (s->valid_mask != 0) *out_primary_found = 1;
+    return s->valid_mask == s->full_mask && (!s->out_next_d1_fajr || *s->out_next_d1_fajr >= 0);
+}
+
+/* Single-pass month loader: populates month_mins[0..dim-1] + optional next_m day-1 Fajr. */
+static inline uint32_t pr_scan_csv_month(pr_chunk_read_fn read_fn, void* ctx,
+                                         const char* zila_name, const char* zila_slug,
+                                         int target_m, int dim, int next_m,
+                                         int month_mins[31][6], int* out_next_d1_fajr) {
+    if (!read_fn || dim < 28 || dim > 31) return 0;
+    if (out_next_d1_fajr) *out_next_d1_fajr = -1;
+    PrScanMonthCtx st;
+    st.zila_name = zila_name;
+    st.zila_slug = zila_slug;
+    st.target_m = target_m;
+    st.dim = dim;
+    st.next_m = next_m;
+    st.month_mins = month_mins;
+    st.valid_mask = 0;
+    st.full_mask = (dim == 31) ? 0x7FFFFFFFu : ((1u << dim) - 1u);
+    st.out_next_d1_fajr = out_next_d1_fajr;
+    pr_scan_csv_lines(read_fn, ctx, zila_name, zila_slug, target_m, 1, pr_on_month_line, &st);
+    return st.valid_mask;
 }
 
 typedef struct {
@@ -581,4 +779,16 @@ static inline int lookup_sd_csv_pair(const avocado_plugin_api_t* api, const char
     ctx.rel_sd_path = rel_sd_path;
     return pr_scan_csv_stream(pr_plugin_read_chunk, &ctx, zila_name, zila_slug,
                               m1, d1, out1, m2, d2, out2);
+}
+
+static inline uint32_t lookup_sd_csv_month(const avocado_plugin_api_t* api, const char* rel_sd_path,
+                                           const char* zila_name, const char* zila_slug,
+                                           int target_m, int dim, int next_m,
+                                           int month_mins[31][6], int* out_next_d1_fajr) {
+    if (!api || api->ext3_magic != AVOCADO_PLUGIN_EXT3_MAGIC || !api->read_sd_file) return 0;
+    PrSdReadCtx ctx;
+    ctx.api = api;
+    ctx.rel_sd_path = rel_sd_path;
+    return pr_scan_csv_month(pr_plugin_read_chunk, &ctx, zila_name, zila_slug,
+                             target_m, dim, next_m, month_mins, out_next_d1_fajr);
 }

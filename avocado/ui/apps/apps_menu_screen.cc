@@ -23,13 +23,13 @@ std::vector<DrawerItemSpec> build_drawer_items(const DeviceConfig& cfg,
         {"library", icons::ICON_LIBRARY, "Library", 0, false},
         {"dict", icons::ICON_BOOK_A, "Dictionary", 1, false},
         {"highlights", icons::ICON_HIGHLIGHTER, "Highlights", 3, false},
-        {"flashcards", icons::ICON_ZAP, "Flashcards", 9, false},
-        {"stats", icons::ICON_FLAME, "Stats", 8, false},
-        {"transfer", icons::ICON_SHARE, "Transfer", 4, false},
+        {"flashcards", icons::ICON_LAYERS, "Flashcards", 9, false},
+        {"stats", icons::ICON_STATS_CHART, "Stats", 8, false},
+        {"transfer", icons::ICON_SYNC_ARROWS, "Transfer", 4, false},
         {"audio", icons::ICON_HEADPHONES, "Audiobooks", 2, false},
         {"sync", icons::ICON_REFRESH, "Sync", 5, false},
         {"recorder", icons::ICON_AUDIO_LINES, "Recorder", 6, false},
-        {"plugins", icons::ICON_DOWNLOAD, "Plugins", 10, false},
+        {"plugins", icons::ICON_BLOCKS, "Plugins", 10, false},
         {"settings", icons::ICON_SETTINGS, "Settings", 7, false},
     };
     for (size_t pi = 0; pi < plugins.size(); ++pi) {
@@ -523,18 +523,23 @@ void AvocadoApp::render_apps_drawer_body() {
 
         lv_obj_t* card = lv_button_create(grid);
         lv_obj_set_size(card, tile_w, tile_h);
-        lv_obj_add_style(card, solid_card ? &st_btn_solid_ : &st_card_, 0);
-        if (apps_drawer_editing_ && app.hidden && !solid_card) {
-            lv_obj_set_style_bg_color(card, lv_color_hex(0xEEEEEE), 0);
-            lv_obj_set_style_border_width(card, 1, 0);
-            lv_obj_set_style_border_color(card, lv_color_hex(0x9A9A9A), 0);
-        } else {
+        lv_obj_add_style(card, solid_card ? &st_btn_solid_ : &st_flat_, 0);
+        if (solid_card) {
             lv_obj_set_style_border_width(card, is_moving ? 3 : 2, 0);
             lv_obj_set_style_border_color(card, ac_ink(), 0);
+        } else if (apps_drawer_editing_) {
+            lv_obj_set_style_bg_color(card, app.hidden ? lv_color_hex(0xEEEEEE) : ac_paper(), 0);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(card, 1, 0);
+            lv_obj_set_style_border_color(card, app.hidden ? lv_color_hex(0x9A9A9A) : lv_color_hex(0xCCCCCC), 0);
+        } else {
+            lv_obj_set_style_bg_color(card, ac_paper(), 0);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(card, 0, 0);
         }
-        lv_obj_set_style_radius(card, 14, 0);
-        lv_obj_set_style_pad_ver(card, 10, 0);
-        lv_obj_set_style_pad_hor(card, 8, 0);
+        lv_obj_set_style_radius(card, 16, 0);
+        lv_obj_set_style_pad_ver(card, 4, 0);
+        lv_obj_set_style_pad_hor(card, 6, 0);
         lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -545,15 +550,15 @@ void AvocadoApp::render_apps_drawer_body() {
                                                                      : ac_ink();
 
         lv_obj_t* badge = lv_obj_create(card);
-        lv_obj_set_size(badge, 64, 64);
+        lv_obj_set_size(badge, 80, 80);
         lv_obj_add_style(badge, &st_row_, 0);
-        lv_obj_set_style_bg_color(badge, solid_card ? ac_ink() : lv_color_hex(0xF3F3F3), 0);
+        lv_obj_set_style_bg_color(badge, solid_card ? ac_ink() : lv_color_hex(0xD8D8D8), 0);
         lv_obj_set_style_border_width(badge, solid_card ? 2 : 1, 0);
         lv_obj_set_style_border_color(
             badge,
-            solid_card ? ac_paper() : (app.hidden && apps_drawer_editing_ ? lv_color_hex(0xA8A8A8) : lv_color_hex(0xCCCCCC)),
+            solid_card ? ac_paper() : (app.hidden && apps_drawer_editing_ ? lv_color_hex(0x6E6E6E) : lv_color_hex(0x7A7A7A)),
             0);
-        lv_obj_set_style_radius(badge, 16, 0);
+        lv_obj_set_style_radius(badge, 20, 0);
         lv_obj_set_style_pad_all(badge, 0, 0);
         lv_obj_clear_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(badge, LV_OBJ_FLAG_CLICKABLE);

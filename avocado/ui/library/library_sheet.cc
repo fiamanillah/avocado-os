@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 
+#include "avocado/ui/apps/plugin_lvgl_host.h"
 #include "avocado/ui/theme/avocado_icons.h"
 
 namespace fs = std::filesystem;
@@ -45,14 +46,11 @@ void AvocadoApp::enqueue_book_precache(const std::string& book_path) {
 
 AvocadoApp::~AvocadoApp() {
     stop_cover_worker();
+    PluginLvglHost::instance().wait_downloads();
     gdrive_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_job_.worker.joinable()) gdrive_job_.worker.join();
     gdrive_list_job_.cancel.store(true, std::memory_order_relaxed);
     if (gdrive_list_job_.worker.joinable()) gdrive_list_job_.worker.join();
-    kosync_pull_job_.cancel.store(true, std::memory_order_relaxed);
-    if (kosync_pull_job_.worker.joinable()) kosync_pull_job_.worker.join();
-    kosync_push_job_.cancel.store(true, std::memory_order_relaxed);
-    if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
     if (wifi_scan_job_.worker.joinable()) wifi_scan_job_.worker.join();
     if (wifi_connect_job_.worker.joinable()) wifi_connect_job_.worker.join();
     if (bt_job_.worker.joinable()) bt_job_.worker.join();
@@ -73,6 +71,7 @@ AvocadoApp::~AvocadoApp() {
     if (kosync_pull_job_.worker.joinable()) kosync_pull_job_.worker.join();
     kosync_pull_job_.active.store(false, std::memory_order_release);
     kosync_pull_job_.done.store(false, std::memory_order_release);
+    kosync_push_job_.cancel.store(true, std::memory_order_relaxed);
     if (kosync_push_job_.worker.joinable()) kosync_push_job_.worker.join();
     kosync_push_job_.active.store(false, std::memory_order_release);
     kosync_push_job_.done.store(false, std::memory_order_release);
@@ -80,7 +79,6 @@ AvocadoApp::~AvocadoApp() {
     if (transfer_start_job_.worker.joinable()) transfer_start_job_.worker.join();
     transfer_start_job_.active.store(false, std::memory_order_release);
     transfer_start_job_.done.store(false, std::memory_order_release);
-    wait_wifi_off_worker();
     transfer_start_pending_ = false;
     keyboard_.close();
     close_kosync_resume_dialog();

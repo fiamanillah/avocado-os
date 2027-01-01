@@ -28,6 +28,7 @@ public:
                          int w, int h, avocado_plugin_api_t** out_api);
     void mark_failed();
     void cleanup_session(bool clear_prompt = false);
+    void wait_downloads();
     bool is_plugin_open(const std::string& id) const;
 
     // Invoke registered periodic/minute callback on main UI thread when !epd_busy().

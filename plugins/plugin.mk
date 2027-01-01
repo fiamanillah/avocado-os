@@ -1,6 +1,7 @@
 RISCV_CC ?= $(shell command -v riscv32-esp-elf-gcc 2>/dev/null || ls -1 /home/*/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-gcc 2>/dev/null | head -n 1)
 CFLAGS := -mabi=ilp32f -march=rv32imafc_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv \
           -nostdlib -nostartfiles -ffreestanding -fPIC -shared \
+          -Wall -Wextra -Werror=implicit-function-declaration \
           -fdata-sections -ffunction-sections -fvisibility=hidden -Os \
           -I../../avocado/hal -I.
 LDFLAGS := -Wl,--gc-sections,-e,app_main,--strip-all

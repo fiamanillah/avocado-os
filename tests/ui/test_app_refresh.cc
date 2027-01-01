@@ -1847,7 +1847,7 @@ static void test_plugin_entry_validation_and_home_prayer() {
         return walk(obj);
     };
 
-    TEST_CHECK(has_substr(lv_screen_active(), "Next: Asr"));
+    TEST_CHECK(has_substr(lv_screen_active(), "Asr"));
     TEST_CHECK(has_substr(lv_screen_active(), "J 16:02"));
     TEST_CHECK(has_substr(lv_screen_active(), "in 47m"));
 
@@ -1862,11 +1862,31 @@ static void test_plugin_entry_validation_and_home_prayer() {
     TEST_CHECK(has_substr(lv_screen_active(), "16:02"));
     TEST_CHECK(has_substr(lv_screen_active(), "in 10m"));
 
+    // Friday keeps Dhuhr (12:03 -> 12:33) and also tracks Jumu'ah Jamat (+60m -> 13:03) on Home
+    hal.custom_time.hour = 11;
+    hal.custom_time.minute = 30;
+    app.tick(5500);
+    TEST_CHECK(has_substr(lv_screen_active(), "Dhuhr"));
+    TEST_CHECK(has_substr(lv_screen_active(), "J 12:33"));
+
+    hal.custom_time.hour = 12;
+    hal.custom_time.minute = 40;
+    app.tick(6500);
+    TEST_CHECK(has_substr(lv_screen_active(), "Jumu'ah Jamat"));
+    TEST_CHECK(has_substr(lv_screen_active(), "13:03"));
+    TEST_CHECK(has_substr(lv_screen_active(), "in 23m"));
+
+    // Unsynced pre-2024 RTC falls back cleanly to static offline Home strip instead of hiding
+    hal.custom_time.year = 2020;
+    hal.custom_time.minute = 41;
+    app.tick(7500);
+    TEST_CHECK(has_substr(lv_screen_active(), "Daily Salah"));
+
     TEST_CHECK(app.uninstall_plugin("prayer"));
     app.open_plugin_store();
     app.go_back();
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Home);
-    TEST_CHECK(!has_substr(lv_screen_active(), "Next: Asr"));
+    TEST_CHECK(!has_substr(lv_screen_active(), "Jumu'ah Jamat"));
 }
 
 int main() {

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -34,6 +35,7 @@ struct MockHost {
     std::string storage;
     int save_calls = 0;
     int read_calls = 0;
+    bool fail_save = false;
     bool prompt_opened = false;
     std::string prompt_title;
     void (*prompt_cb)(void*, const char*) = nullptr;
@@ -126,7 +128,7 @@ struct MockHost {
 
     static int s_save_data(void* host, const char* data, int len) {
         auto* mh = from(host);
-        if (!mh) return -1;
+        if (!mh || mh->fail_save) return -1;
         mh->storage.assign(data ? data : "", (len > 0) ? static_cast<size_t>(len) : 0);
         ++mh->save_calls;
         return len;
@@ -216,6 +218,7 @@ struct MockHost {
     void init(int w, int h) {
         active_host = this;
         widgets.clear();
+        fail_save = false;
         prompt_opened = false;
         prompt_cb = nullptr;
         prompt_ctx = nullptr;
@@ -355,6 +358,19 @@ static void test_calculator_plugin_layout_and_math() {
         if (w.text == "\xEE\x82\xAE" && w.font_size == AVOCADO_FONT_ICON) saw_sm_icon_back = true;
     }
     TEST_CHECK(saw_lg_btn && saw_sm_icon_back);
+
+    // Binary exponent formatting & negate overflow guard
+    char fmt[32]{};
+    AppFormatNumber(1e75, fmt);
+    TEST_CHECK(std::string(fmt) == "1e+75");
+    AppFormatNumber(-1e-50, fmt);
+    TEST_CHECK(std::string(fmt) == "-1e-50");
+    Calculator c{};
+    CalcReset(&c);
+    std::memset(c.input, '9', 31);
+    c.input[31] = '\0';
+    CalcInput(&c, 'N');
+    TEST_CHECK(c.input[0] == '9' && std::strlen(c.input) == 31);
 }
 
 static void test_tasks_plugin_sorting_icons_and_limit() {
@@ -391,6 +407,13 @@ static void test_tasks_plugin_sorting_icons_and_limit() {
     TEST_CHECK(host.widgets.size() == twcnt);
     TEST_CHECK(host.has_text("1 open"));
     TEST_CHECK(host.has_text("2 done"));
+
+    // Filtered Open tab must immediately remove a newly checked task on toggle
+    TEST_CHECK(host.click_button_text("Open (1)"));
+    TEST_CHECK(host.has_text("Buy E-Ink Stylus"));
+    TEST_CHECK(host.click_button_text("Buy E-Ink Stylus"));
+    TEST_CHECK(host.has_text("0 open"));
+    TEST_CHECK(!host.has_text("Buy E-Ink Stylus"));
 
     // Verify MAX_TASKS (80) loads and enforces polite status banner instead of silent no-op
     std::string full_tsv;
@@ -429,11 +452,54 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     char* argv_ptr[1] = {reinterpret_cast<char*>(&host.api)};
     TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
     TEST_CHECK(host.has_text("Dhaka"));
-    TEST_CHECK(host.has_text("Dhaka"));
+    TEST_CHECK(host.has_text("Fri, 1 Jan 2027"));
+    TEST_CHECK(!host.has_text("WAQT ACTIVE"));
+    TEST_CHECK(!host.has_text("Prayed"));
+    TEST_CHECK(host.has_text("Sunrise"));
+    TEST_CHECK(host.has_text("06:41"));
+    TEST_CHECK(host.has_text("Sunset"));
+    TEST_CHECK(host.has_text("17:22"));
+    TEST_CHECK(host.has_text("Sehri"));
+    TEST_CHECK(host.has_text("05:22"));
+    TEST_CHECK(host.has_text("Iftar"));
+    TEST_CHECK(host.has_text("17:24"));
+    TEST_CHECK(host.has_text("Dhuhr"));
+    TEST_CHECK(host.has_text("12:33"));  // Friday Dhuhr preserves its +30m Jamat
+    TEST_CHECK(host.has_text("Jumu'ah"));
+    TEST_CHECK(host.has_text("13:03"));  // Friday Jumu'ah 12:03 + 60m Jamat shown alongside Dhuhr
     TEST_CHECK(host.has_text("Asr"));
     TEST_CHECK(host.has_text("15:47"));  // Dhaka Jan 1 Hanafi Asr
     TEST_CHECK(host.has_text("in 47m"));
     TEST_CHECK(host.tick_cb != nullptr);
+
+    // Calendar view allows browsing & picking another date (e.g., Feb 12, 2027 Friday) and returning via Today
+    TEST_CHECK(host.click_button_text("\xEE\x8A\xB9"));  // calendar-days icon (U+E2B9)
+    TEST_CHECK(host.has_text("Calendar"));
+    TEST_CHECK(host.has_text("January 2027"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAF"));  // next month -> February 2027
+    TEST_CHECK(host.has_text("February 2027"));
+    TEST_CHECK(host.click_button_text("12"));
+    TEST_CHECK(host.has_text("Fri, 12 Feb 2027"));
+    TEST_CHECK(host.has_text("Dhuhr"));
+    TEST_CHECK(host.has_text("Jumu'ah"));
+    TEST_CHECK(host.click_button_text("Today"));
+    TEST_CHECK(host.has_text("Fri, 1 Jan 2027"));
+    TEST_CHECK(host.has_text("in 47m"));
+
+    // Day-by-day navigation checks leap year (Feb 29, 2028) & Dec 31 -> Jan 1 year rollover
+    TEST_CHECK(host.click_button_text("\xEE\x8A\xB9"));
+    TEST_CHECK(host.click_button_text("+1Y"));
+    TEST_CHECK(host.has_text("January 2028"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAF"));
+    TEST_CHECK(host.has_text("February 2028"));
+    TEST_CHECK(host.has_text("29"));
+    TEST_CHECK(host.click_button_text("29"));
+    TEST_CHECK(host.has_text("Tue, 29 Feb 2028"));
+    TEST_CHECK(host.click_button_text("Today"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAE"));  // Prev day -> Dec 31, 2026
+    TEST_CHECK(host.has_text("Thu, 31 Dec 2026"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAF"));  // Next day -> Jan 1, 2027
+    TEST_CHECK(host.has_text("Fri, 1 Jan 2027"));
 
     // Minute tick updates countdown in-place without tearing down widgets
     const size_t wcnt = host.widgets.size();
@@ -442,19 +508,18 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.widgets.size() == wcnt);
     TEST_CHECK(host.has_text("in 46m"));
 
-    // Toggle Fajr checkbox in-place -> 1 / 5 Prayed saved to storage; future Maghrib must be blocked
+    // Toggle Fajr checkbox in-place -> done_mask=1 saved to storage; future Maghrib must be blocked
     TEST_CHECK(host.click_button_text("Fajr"));
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
-    TEST_CHECK(host.storage.find("p1\t") == 0);
+    TEST_CHECK(host.storage.find("\t20270101\t1\t") != std::string::npos);
     TEST_CHECK(host.click_button_text("Maghrib"));
     TEST_CHECK(host.has_text("Maghrib has not started yet"));
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270101\t1\t") != std::string::npos);
     // Subsequent valid toggle clears the stale error banner on the fast path
-    TEST_CHECK(host.click_button_text("Dhuhr"));
-    TEST_CHECK(host.has_text("2 / 5 Prayed"));
+    TEST_CHECK(host.click_button_text("Jumu'ah"));
+    TEST_CHECK(host.storage.find("\t20270101\t3\t") != std::string::npos);
     TEST_CHECK(!host.has_text("Maghrib has not started yet"));
-    TEST_CHECK(host.click_button_text("Dhuhr"));
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.click_button_text("Jumu'ah"));
+    TEST_CHECK(host.storage.find("\t20270101\t1\t") != std::string::npos);
 
     // Active waqt (between Asr Adhan 15:47 and Jamat 16:02) counts down to Jamat until marked done
     host.rtc_hour = 15;
@@ -464,10 +529,10 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.has_text("16:02"));
     TEST_CHECK(host.has_text("in 10m"));
     TEST_CHECK(host.click_button_text("Asr"));
-    TEST_CHECK(host.has_text("2 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270101\t5\t") != std::string::npos);
     TEST_CHECK(host.has_text("Maghrib"));
     TEST_CHECK(host.click_button_text("Asr"));  // toggle back before Settings test
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270101\t1\t") != std::string::npos);
     host.rtc_hour = 15;
     host.rtc_min = 1;
     host.tick_cb(host.tick_ctx);
@@ -511,22 +576,27 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     host.rtc_hour = 22;
     host.rtc_min = 10;
     host.tick_cb(host.tick_ctx);
-    TEST_CHECK(host.has_text("TOMORROW"));
+    TEST_CHECK(host.has_text("05:23"));
+    TEST_CHECK(host.has_text("in 7h 13m"));
     host.rtc_day = 2;
     host.rtc_hour = 13;
     host.rtc_min = 0;
     host.tick_cb(host.tick_ctx);
-    TEST_CHECK(host.has_text("0 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270102\t0\t") != std::string::npos);
 
     // Mark Dhuhr (started at 12:03), switch to 12h & adjust Asr Jamat offset, reload -> persisted
+    TEST_CHECK(host.has_text("Sat, 2 Jan 2027"));
     TEST_CHECK(host.click_button_text("Dhuhr"));
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270102\t2\t") != std::string::npos);
     TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
     TEST_CHECK(host.click_button_text("12-hour"));
     TEST_CHECK(host.click_button_contains("Jamat offsets"));
     TEST_CHECK(host.has_text("Jamat Offsets"));
+    TEST_CHECK(host.has_text("Jumu'ah (Fri)"));
     TEST_CHECK(host.click_button_text("+5", 2));  // Asr row (+15m -> +20m)
     TEST_CHECK(host.has_text("+20m"));
+    TEST_CHECK(host.click_button_text("+5", 5));  // Jumu'ah row (+60m -> +65m)
+    TEST_CHECK(host.has_text("+65m"));
     TEST_CHECK(host.click_button_text("< Back"));
     TEST_CHECK(host.has_text("Settings"));
     TEST_CHECK(host.click_button_text("< Back"));
@@ -535,7 +605,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
 
     host.init(584, 920);
     TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270102\t2\t") != std::string::npos);
     TEST_CHECK(host.has_text("12:03 PM"));
     TEST_CHECK(host.has_text("4:07 PM"));
     TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
@@ -548,7 +618,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     host.rtc_year = 2020;  // unsynced RTC must not wipe today's checkmarks
     host.init(584, 920);
     TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
-    TEST_CHECK(host.has_text("1 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270102\t2\t") != std::string::npos);
 
     // Multi-chunk (>8.5 KB) CSV with quoted fields, YYYY-MM-DD, 12h PM, and bad row rejection
     std::string big_csv = "zila,date,fajr,sunrise,dhuhr,asr,maghrib,isha\n";
@@ -571,7 +641,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.click_button_text("< Back"));
     TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
     TEST_CHECK(host.click_button_text("Clear today's checkmarks"));
-    TEST_CHECK(host.has_text("0 / 5 Prayed"));
+    TEST_CHECK(host.storage.find("\t20270101\t0\t") != std::string::npos);
 
     // Async download_sd_file (rc == 0) polls via tick_cb and updates Settings on completion
     host.async_dl_polls = 2;
@@ -622,7 +692,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     for (int mo = 1; mo <= 12; ++mo) {
         static const int md[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
         for (int dy = 1; dy <= md[mo - 1]; ++dy) {
-            char row[64];
+            char row[80];
             std::snprintf(row, sizeof(row),
                           "Dhaka,%02d-%02d,05:22,06:41,12:03,15:47,17:24,18:43\n", mo, dy);
             sorted_csv += row;
@@ -636,16 +706,73 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(smask == 3);
     TEST_CHECK(host.read_calls <= 4);
 
+    // Non-monotonic CSV rows (e.g., Fajr > Sunrise) must be rejected cleanly
+    int bad_row[6]{};
+    int bad_tom[6]{};
+    const char* bad_line = "Dhaka,03-10,06:50,06:10,12:08,16:00,18:05,19:20";
+    TEST_CHECK(plugin_prayer::match_csv_line_pair(
+        bad_line, std::strlen(bad_line), "Dhaka", "dhaka", "03-10", "03-11", bad_row, bad_tom) == 0);
+
+    // Same-month day stepping hits the 31-day RAM month cache with zero extra SD file reads
+    host.init(584, 920);
+    host.rtc_year = 2027;
+    host.rtc_month = 3;
+    host.rtc_day = 10;
+    host.read_calls = 0;
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    const int after_open_reads = host.read_calls;
+    TEST_CHECK(after_open_reads > 0);
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAF"));  // Next day -> Mar 11 (same month cache)
+    TEST_CHECK(host.read_calls == after_open_reads);
+
     // Next-event math must never let a long Jamat offset bleed into Sunrise or Isha
     const int winter_mins[6] = {322, 401, 723, 947, 1044, 1123};
-    const int long_offs[5] = {85, 30, 15, 90, 30};
+    const int long_offs[6] = {85, 30, 15, 90, 30, 60};
     int ns = -1, rem = -1, ij = -1, it = -1;
-    plugin_prayer::pr_compute_next_event(390, winter_mins, 322, long_offs, 0, &ns, &rem, &ij, &it);
+    plugin_prayer::pr_compute_next_event_ex(390, winter_mins, 322, long_offs, 0, 0, &ns, &rem, &ij, &it);
     TEST_CHECK(ns == 1 && ij == 0);  // Sunrise, not Fajr Jamat past Sunrise
-    plugin_prayer::pr_compute_next_event(1120, winter_mins, 322, long_offs, 0, &ns, &rem, &ij, &it);
+    plugin_prayer::pr_compute_next_event_ex(1120, winter_mins, 322, long_offs, 0, 0, &ns, &rem, &ij, &it);
     TEST_CHECK(ns == 5 && ij == 0);  // Isha Adhan, not Maghrib Jamat past Isha
-    plugin_prayer::pr_compute_next_event(1125, winter_mins, 322, long_offs, 0, &ns, &rem, &ij, &it);
+    plugin_prayer::pr_compute_next_event_ex(1125, winter_mins, 322, long_offs, 0, 0, &ns, &rem, &ij, &it);
     TEST_CHECK(ns == 5 && ij == 1);  // Isha Jamat, not Maghrib Jamat
+
+    // Friday tracks both Dhuhr (+30m -> 12:33, slot 2) and Jumu'ah (+60m -> 13:03, slot 6)
+    const int fri_offs[6] = {20, 30, 15, 5, 30, 60};
+    plugin_prayer::pr_compute_next_event_ex(360, winter_mins, 322, fri_offs, 0, 1, &ns, &rem, &ij, &it);
+    TEST_CHECK(ns == 1 && ij == 0);  // Unmarked Fajr at 06:00 -> Sunrise warning
+    plugin_prayer::pr_compute_next_event_ex(360, winter_mins, 322, fri_offs, 1, 1, &ns, &rem, &ij, &it);
+    TEST_CHECK(ns == 2 && ij == 0);  // Marked Fajr -> skip Sunrise to Dhuhr
+    plugin_prayer::pr_compute_next_event_ex(735, winter_mins, 322, fri_offs, 1, 1, &ns, &rem, &ij, &it);
+    TEST_CHECK(ns == 2 && ij == 1 && rem == 18);  // 12:15 Fri -> Dhuhr Jamat at 12:33
+    plugin_prayer::pr_compute_next_event_ex(760, winter_mins, 322, fri_offs, 1, 1, &ns, &rem, &ij, &it);
+    TEST_CHECK(ns == 6 && ij == 1 && rem == 23);  // 12:40 Fri -> Jumu'ah Jamat at 13:03
+
+    // Early Jumu'ah offset (< Dhuhr offset) must never be shadowed by Dhuhr Jamat
+    const int early_j_offs[6] = {20, 45, 15, 5, 30, 25};
+    plugin_prayer::pr_compute_next_event_ex(735, winter_mins, 322, early_j_offs, 1, 1, &ns, &rem, &ij, &it);
+    TEST_CHECK(ns == 6 && ij == 1 && rem == 13);  // 12:15 Fri -> Jumu'ah 12:28 before Dhuhr 12:48
+
+    // Range-reduced pr_sqrt stays accurate across extreme magnitudes
+    const double sq_tiny = plugin_prayer::pr_sqrt(1e-8);
+    const double sq_big = plugin_prayer::pr_sqrt(1e12);
+    TEST_CHECK(std::abs(sq_tiny - 1e-4) < 1e-12);
+    TEST_CHECK(std::abs(sq_big - 1e6) < 1e-6);
+
+    // Toggle fast-path must surface SD save errors and roll view date across midnight
+    host.init(584, 920);
+    host.rtc_year = 2027;
+    host.rtc_month = 3;
+    host.rtc_day = 10;
+    host.rtc_hour = 13;
+    host.rtc_min = 0;
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    host.fail_save = true;
+    TEST_CHECK(host.click_button_text("Fajr"));
+    TEST_CHECK(host.has_text("Could not save settings to SD card"));
+    host.fail_save = false;
+    host.rtc_day = 11;
+    TEST_CHECK(host.click_button_text("Fajr"));
+    TEST_CHECK(host.has_text("11 Mar 2027"));
 }
 
 int main() {

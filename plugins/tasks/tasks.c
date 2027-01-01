@@ -51,7 +51,7 @@ static char* put_str(char* p, char* end, const char* s) {
 static char* put_int(char* p, char* end, int v) {
     char tmp[16];
     int n = 0;
-    unsigned u = (v < 0) ? (unsigned)(-v) : (unsigned)v;
+    unsigned u = (v < 0) ? (0u - (unsigned)v) : (unsigned)v;
     if (v < 0 && p + 1 < end) *p++ = '-';
     do {
         tmp[n++] = (char)('0' + (u % 10u));
@@ -63,10 +63,12 @@ static char* put_int(char* p, char* end, int v) {
 
 static void render(void);
 
+/* Single shared static serialization buffer keeps save_all/load_all off the RISC-V task stack (~5.6 KB saved). */
+static char task_io_buf[5600];
+
 static void save_all(void) {
-    char io_buf[5600];
-    char* p = io_buf;
-    char* end = io_buf + sizeof(io_buf);
+    char* p = task_io_buf;
+    char* end = task_io_buf + sizeof(task_io_buf);
     for (int i = 0; i < task_count; ++i) {
         if (p + 3 >= end) break;
         *p++ = tasks[i].done ? '1' : '0';
@@ -75,12 +77,11 @@ static void save_all(void) {
         if (p + 1 < end) *p++ = '\n';
     }
     *p = '\0';
-    api->save_data(api->host, io_buf, (int)(p - io_buf));
+    api->save_data(api->host, task_io_buf, (int)(p - task_io_buf));
 }
 
 static void load_all(void) {
-    char io_buf[5600];
-    int n = api->load_data(api->host, io_buf, (int)sizeof(io_buf));
+    int n = api->load_data(api->host, task_io_buf, (int)sizeof(task_io_buf));
     task_count = 0;
     status_msg[0] = '\0';
     if (n <= 0) {
@@ -90,8 +91,8 @@ static void load_all(void) {
         save_all();
         return;
     }
-    const char* p = io_buf;
-    const char* end = io_buf + n;
+    const char* p = task_io_buf;
+    const char* end = task_io_buf + n;
     while (p < end && task_count < MAX_TASKS) {
         const char* nl = p;
         while (nl < end && *nl != '\n') ++nl;
@@ -176,7 +177,7 @@ static void on_toggle_task(void* ctx) {
     for (int s = 0; s < row_slots; ++s) {
         if (row_tis[s] == idx) { cb = row_cbs[s]; break; }
     }
-    if (!had_status && cb && sum_lbl && tab_btns[0] && tab_btns[1] && tab_btns[2] &&
+    if (filter_mode == 0 && !had_status && cb && sum_lbl && tab_btns[0] && tab_btns[1] && tab_btns[2] &&
         ((prev_done > 0) == (done_cnt > 0))) {
         api->set_text(cb, tasks[idx].done ? ICO_CHECK : "");
         api->set_button_style(cb, tasks[idx].done ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
@@ -299,22 +300,20 @@ static void render(void) {
     int done_cnt = 0;
     int open_cnt = 0;
     int filtered[MAX_TASKS];
+    int done_indices[MAX_TASKS];
     int fcount = 0;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < task_count; ++i) {
-            if (pass == 0) {
-                if (tasks[i].done) ++done_cnt;
-                else ++open_cnt;
-            }
-            if (filter_mode == 0) {
-                if ((tasks[i].done != 0) == (pass != 0)) {
-                    filtered[fcount++] = i;
-                }
-            } else if (pass == 0 && matches_filter(&tasks[i])) {
-                filtered[fcount++] = i;
-            }
+    int dcount = 0;
+    for (int i = 0; i < task_count; ++i) {
+        if (tasks[i].done) ++done_cnt;
+        else ++open_cnt;
+        if (filter_mode == 0) {
+            if (tasks[i].done) done_indices[dcount++] = i;
+            else filtered[fcount++] = i;
+        } else if (matches_filter(&tasks[i])) {
+            filtered[fcount++] = i;
         }
     }
+    for (int i = 0; i < dcount; ++i) filtered[fcount++] = done_indices[i];
 
     char hdr[48];
     format_summary(hdr, sizeof(hdr), open_cnt, done_cnt);

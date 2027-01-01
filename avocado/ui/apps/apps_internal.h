@@ -41,9 +41,14 @@ inline lv_obj_t* make_app_section_hdr(lv_obj_t* parent, const char* title, const
 
 inline const char* plugin_icon_glyph(const std::string& id, const std::string& icon) {
     const std::string key = !icon.empty() ? icon : id;
-    if (key == "calculator") return icons::ICON_SLIDERS;
-    if (key == "tasks" || key == "check") return icons::ICON_CIRCLE_CHECK;
-    if (key == "prayer" || key == "moon") return icons::ICON_MOON;
+    if (key == "calculator") return icons::ICON_CALCULATOR;
+    if (key == "tasks" || key == "check") return icons::ICON_LIST_TODO;
+    if (key == "mosque" || key == "prayer") return icons::ICON_MOSQUE;
+    if (key == "blocks") return icons::ICON_BLOCKS;
+    if (key == "chart") return icons::ICON_STATS_CHART;
+    if (key == "layers") return icons::ICON_LAYERS;
+    if (key == "moon_star") return icons::ICON_MOON_STAR;
+    if (key == "moon") return icons::ICON_MOON;
     if (key == "clock") return icons::ICON_CLOCK;
     if (key == "timer") return icons::ICON_TIMER;
     if (key == "book") return icons::ICON_BOOK;

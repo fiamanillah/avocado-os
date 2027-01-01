@@ -20,8 +20,6 @@ namespace avocado {
 
 namespace {
 
-constexpr const char* kHomeSlotNames[6] = {"Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"};
-
 int64_t path_mtime_ns(const std::string& p) {
     std::error_code ec;
     const auto ft = fs::last_write_time(p, ec);
@@ -61,12 +59,15 @@ int scan_csv_pair_file(const std::string& path, const BdZila& z,
 
 bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
     const auto dt = hal_.get_time();
-    if (dt.year < 2024) return home_prayer_cache_.valid;
+    const bool rtc_synced = (dt.year >= 2024);
+    const int cur_y = rtc_synced ? dt.year : 2027;
+    const int cur_m = std::clamp<int>(dt.month, 1, 12);
+    const int cur_d = std::clamp<int>(dt.day, 1, pr_days_in_month(cur_y, cur_m));
 
     if (!check_disk && home_prayer_cache_.valid &&
-        home_prayer_cache_.y == dt.year &&
-        home_prayer_cache_.m == dt.month &&
-        home_prayer_cache_.d == dt.day) {
+        home_prayer_cache_.y == cur_y &&
+        home_prayer_cache_.m == cur_m &&
+        home_prayer_cache_.d == cur_d) {
         return true;
     }
 
@@ -91,7 +92,7 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
     }
 
     const std::string data_path = prayer_dir + "/data.tsv";
-    const int today_key = dt.year * 10000 + dt.month * 100 + dt.day;
+    const int today_key = cur_y * 10000 + cur_m * 100 + cur_d;
     PrayerState pst;
     {
         char buf[160]{};
@@ -100,7 +101,7 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
             n = static_cast<int>(std::fread(buf, 1, sizeof(buf) - 1, df));
             std::fclose(df);
         }
-        pr_parse_state_tsv(buf, n, today_key, 1, &pst);
+        pr_parse_state_tsv(buf, n, today_key, rtc_synced ? 1 : 0, &pst);
     }
 
     const std::string app_root_csv = paths_.sd_root() + "/apps/prayer/prayer_bd.csv";
@@ -114,9 +115,9 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
     const int64_t csv_mt = pst.use_csv ? path_mtime_ns(zcsv) : -1;
 
     if (home_prayer_cache_.valid &&
-        home_prayer_cache_.y == dt.year &&
-        home_prayer_cache_.m == dt.month &&
-        home_prayer_cache_.d == dt.day &&
+        home_prayer_cache_.y == cur_y &&
+        home_prayer_cache_.m == cur_m &&
+        home_prayer_cache_.d == cur_d &&
         home_prayer_cache_.root_csv_mtime == root_mt &&
         home_prayer_cache_.csv_mtime == csv_mt &&
         pst.zila_idx == home_prayer_cache_.zila_idx &&
@@ -124,18 +125,12 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
         pst.use_csv == home_prayer_cache_.use_csv) {
         home_prayer_cache_.clock_mode = pst.clock_mode;
         home_prayer_cache_.done_mask = pst.done_mask;
-        for (int i = 0; i < 5; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
+        for (int i = 0; i < 6; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
         return true;
     }
 
-    static const int kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    int leap = ((dt.year % 4 == 0 && dt.year % 100 != 0) || (dt.year % 400 == 0)) ? 1 : 0;
-    int dim = kMd[std::clamp<int>(dt.month, 1, 12) - 1] + ((dt.month == 2) ? leap : 0);
-    int ny = dt.year, nm = dt.month, nd = dt.day + 1;
-    if (nd > dim) {
-        nd = 1;
-        if (++nm > 12) { nm = 1; ++ny; }
-    }
+    int ny = cur_y, nm = cur_m, nd = cur_d;
+    pr_next_day_ymd(cur_y, cur_m, cur_d, &ny, &nm, &nd);
 
     const BdZila& z = kBdZilas[pst.zila_idx];
 
@@ -144,13 +139,13 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
     if (pst.use_csv) {
         const std::string cand[3] = {zcsv, app_root_csv, sd_root_csv};
         for (const auto& cp : cand) {
-            found = scan_csv_pair_file(cp, z, dt.month, dt.day, home_prayer_cache_.today_mins,
+            found = scan_csv_pair_file(cp, z, cur_m, cur_d, home_prayer_cache_.today_mins,
                                        nm, nd, tom);
             if (found & 1) break;
         }
     }
     if (!(found & 1)) {
-        compute_hanafi_times(dt.year, dt.month, dt.day, z.lat_e4, z.lon_e4, 6.0,
+        compute_hanafi_times(cur_y, cur_m, cur_d, z.lat_e4, z.lon_e4, 6.0,
                              pst.ifb_margin, home_prayer_cache_.today_mins);
     }
     if (found & 2) {
@@ -160,9 +155,9 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
         home_prayer_cache_.tomorrow_fajr = tom[0];
     }
 
-    home_prayer_cache_.y = dt.year;
-    home_prayer_cache_.m = dt.month;
-    home_prayer_cache_.d = dt.day;
+    home_prayer_cache_.y = cur_y;
+    home_prayer_cache_.m = cur_m;
+    home_prayer_cache_.d = cur_d;
     home_prayer_cache_.csv_mtime = csv_mt;
     home_prayer_cache_.root_csv_mtime = root_mt;
     home_prayer_cache_.zila_idx = pst.zila_idx;
@@ -170,29 +165,37 @@ bool AvocadoApp::refresh_home_prayer_cache(bool check_disk) {
     home_prayer_cache_.ifb_margin = pst.ifb_margin;
     home_prayer_cache_.use_csv = pst.use_csv;
     home_prayer_cache_.done_mask = pst.done_mask;
-    for (int i = 0; i < 5; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
+    for (int i = 0; i < 6; ++i) home_prayer_cache_.jamat_offs[i] = pst.jamat_offs[i];
     home_prayer_cache_.valid = true;
     return true;
 }
 
 void AvocadoApp::update_home_prayer_banner() {
     if (!home_prayer_left_lbl_ || !home_prayer_right_lbl_) return;
-    if (!refresh_home_prayer_cache()) return;
+    if (!refresh_home_prayer_cache(false)) return;
 
     const auto dt = hal_.get_time();
-    const int now_min = std::clamp<int>(dt.hour, 0, 23) * 60 + std::clamp<int>(dt.minute, 0, 59);
+    const bool rtc_synced = (dt.year >= 2024);
+    const int cur_y = rtc_synced ? dt.year : 2027;
+    const int cur_m = std::clamp<int>(dt.month, 1, 12);
+    const int cur_d = std::clamp<int>(dt.day, 1, pr_days_in_month(cur_y, cur_m));
+    const int now_min = rtc_synced
+        ? (std::clamp<int>(dt.hour, 0, 23) * 60 + std::clamp<int>(dt.minute, 0, 59))
+        : 0;
+    const int is_fri = pr_is_friday(cur_y, cur_m, cur_d);
     int next_s = 0, rem = 0, is_jamat = 0, is_tom = 0;
-    pr_compute_next_event(now_min, home_prayer_cache_.today_mins,
-                          home_prayer_cache_.tomorrow_fajr,
-                          home_prayer_cache_.jamat_offs,
-                          home_prayer_cache_.done_mask,
-                          &next_s, &rem, &is_jamat, &is_tom);
+    pr_compute_next_event_ex(now_min, home_prayer_cache_.today_mins,
+                             home_prayer_cache_.tomorrow_fajr,
+                             home_prayer_cache_.jamat_offs,
+                             home_prayer_cache_.done_mask, is_fri,
+                             &next_s, &rem, &is_jamat, &is_tom);
 
     const int adhan_min = is_tom ? home_prayer_cache_.tomorrow_fajr
-                                 : home_prayer_cache_.today_mins[next_s];
+                                 : pr_adhan_min(next_s, home_prayer_cache_.today_mins);
     const int jmin = is_tom
         ? ((adhan_min + home_prayer_cache_.jamat_offs[0]) % 1440)
-        : pr_jamat_min(next_s, home_prayer_cache_.today_mins, home_prayer_cache_.jamat_offs);
+        : pr_jamat_min_ex(next_s, home_prayer_cache_.today_mins, home_prayer_cache_.jamat_offs, is_fri);
+    const char* sname = pr_slot_name(next_s, is_fri);
 
     const bool use_24h = (home_prayer_cache_.clock_mode == 0 || home_prayer_cache_.clock_mode == 1)
                              ? (home_prayer_cache_.clock_mode == 1)
@@ -212,25 +215,32 @@ void AvocadoApp::update_home_prayer_banner() {
     fmt_clk(adhan_min, abuf, sizeof(abuf));
 
     char left_s[64];
-    if (next_s == 1) {
-        std::snprintf(left_s, sizeof(left_s), "Fajr ends (Sunrise)  \xC2\xB7  %s", abuf);
+    if (!rtc_synced) {
+        std::snprintf(left_s, sizeof(left_s), "%s  \xC2\xB7  Fajr %s",
+                      kBdZilas[home_prayer_cache_.zila_idx].name, abuf);
+    } else if (next_s == 1) {
+        std::snprintf(left_s, sizeof(left_s), "Fajr ends  \xC2\xB7  Sunrise %s", abuf);
     } else if (is_jamat && jmin >= 0) {
         fmt_clk(jmin, jbuf, sizeof(jbuf));
-        std::snprintf(left_s, sizeof(left_s), "%s Jamat  \xC2\xB7  %s", kHomeSlotNames[next_s], jbuf);
+        std::snprintf(left_s, sizeof(left_s), "%s Jamat  \xC2\xB7  %s", sname, jbuf);
     } else if (jmin >= 0) {
         fmt_clk(jmin, jbuf, sizeof(jbuf));
-        std::snprintf(left_s, sizeof(left_s), "Next: %s  \xC2\xB7  %s (J %s)",
-                      kHomeSlotNames[next_s], abuf, jbuf);
+        std::snprintf(left_s, sizeof(left_s), "%s  \xC2\xB7  %s  \xC2\xB7  J %s",
+                      sname, abuf, jbuf);
     } else {
-        std::snprintf(left_s, sizeof(left_s), "Next: %s  \xC2\xB7  %s", kHomeSlotNames[next_s], abuf);
+        std::snprintf(left_s, sizeof(left_s), "%s  \xC2\xB7  %s", sname, abuf);
     }
 
     char right_s[32];
-    const int hrs = rem / 60;
-    const int mins = rem % 60;
-    const char* pfx = (next_s == 1) ? "ends in " : "in ";
-    if (hrs > 0) std::snprintf(right_s, sizeof(right_s), "%s%dh %dm", pfx, hrs, mins);
-    else std::snprintf(right_s, sizeof(right_s), "%s%dm", pfx, mins);
+    if (!rtc_synced) {
+        std::snprintf(right_s, sizeof(right_s), "Daily Salah");
+    } else {
+        const int hrs = rem / 60;
+        const int mins = rem % 60;
+        const char* pfx = (next_s == 1) ? "ends " : "in ";
+        if (hrs > 0) std::snprintf(right_s, sizeof(right_s), "%s%dh %dm", pfx, hrs, mins);
+        else std::snprintf(right_s, sizeof(right_s), "%s%dm", pfx, mins);
+    }
 
     if (std::strcmp(lv_label_get_text(home_prayer_left_lbl_), left_s) != 0) {
         lv_label_set_text(home_prayer_left_lbl_, left_s);
@@ -793,21 +803,21 @@ void AvocadoApp::render_home() {
              is_power_saver() ? "USB Disk · Light Mode" : "Web App · Wi-Fi · USB",
              ScreenId::Transfer);
 
-    // 7. Compact Next-Prayer strip in the 62px band above the dock (only if prayer plugin installed)
+    // 7. Compact Next-Prayer strip in the 62px band above the dock (zero layout shift)
     home_prayer_left_lbl_ = nullptr;
     home_prayer_right_lbl_ = nullptr;
     if (refresh_home_prayer_cache(true)) {
         lv_obj_t* pstrip = lv_button_create(root_);
-        lv_obj_set_size(pstrip, ui::kShellContentW, 44);
-        lv_obj_align(pstrip, LV_ALIGN_TOP_MID, 0, ui::kShellStatusH + 1004);
+        lv_obj_set_size(pstrip, ui::kShellContentW, 46);
+        lv_obj_align(pstrip, LV_ALIGN_TOP_MID, 0, ui::kShellStatusH + 1003);
         lv_obj_add_style(pstrip, &st_btn_, 0);
-        lv_obj_set_style_radius(pstrip, 12, 0);
-        lv_obj_set_style_pad_hor(pstrip, 18, 0);
+        lv_obj_set_style_radius(pstrip, 14, 0);
+        lv_obj_set_style_pad_hor(pstrip, 14, 0);
         lv_obj_set_style_pad_ver(pstrip, 0, 0);
         lv_obj_clear_flag(pstrip, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t* p_left = lv_obj_create(pstrip);
-        lv_obj_set_size(p_left, LV_SIZE_CONTENT, 36);
+        lv_obj_set_size(p_left, 424, 38);
         lv_obj_align(p_left, LV_ALIGN_LEFT_MID, 0, 0);
         lv_obj_add_style(p_left, &st_flat_, 0);
         lv_obj_set_style_bg_opa(p_left, LV_OPA_TRANSP, 0);
@@ -816,11 +826,13 @@ void AvocadoApp::render_home() {
         lv_obj_set_flex_flow(p_left, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(p_left, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(p_left, 10, 0);
-        if (font_icon_xs_) ui::icon(p_left, icons::ICON_MOON, font_icon_xs_, ui::ink());
+        if (font_icon_xs_) ui::icon(p_left, icons::ICON_MOON_STAR, font_icon_xs_, ui::ink());
         home_prayer_left_lbl_ = ui::label(p_left, "", f_sm(), ui::ink());
+        lv_label_set_long_mode(home_prayer_left_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(home_prayer_left_lbl_, 390);
 
         lv_obj_t* p_right = lv_obj_create(pstrip);
-        lv_obj_set_size(p_right, LV_SIZE_CONTENT, 36);
+        lv_obj_set_size(p_right, LV_SIZE_CONTENT, 38);
         lv_obj_align(p_right, LV_ALIGN_RIGHT_MID, 0, 0);
         lv_obj_add_style(p_right, &st_flat_, 0);
         lv_obj_set_style_bg_opa(p_right, LV_OPA_TRANSP, 0);
@@ -829,7 +841,20 @@ void AvocadoApp::render_home() {
         lv_obj_set_flex_flow(p_right, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(p_right, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(p_right, 8, 0);
-        home_prayer_right_lbl_ = ui::label(p_right, "", f_sm(), ui::ink());
+
+        lv_obj_t* pill = lv_obj_create(p_right);
+        lv_obj_set_size(pill, LV_SIZE_CONTENT, 28);
+        lv_obj_add_style(pill, &st_flat_, 0);
+        lv_obj_set_style_bg_color(pill, ui::ink(), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(pill, 8, 0);
+        lv_obj_set_style_pad_hor(pill, 10, 0);
+        lv_obj_set_style_pad_ver(pill, 0, 0);
+        lv_obj_set_flex_flow(pill, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+        home_prayer_right_lbl_ = ui::label(pill, "", f_xs(), ui::paper());
         if (font_icon_xs_) ui::icon(p_right, icons::ICON_CHEVRON_RIGHT, font_icon_xs_, ui::muted());
 
         lv_obj_add_event_cb(pstrip, [](lv_event_t* e) {
