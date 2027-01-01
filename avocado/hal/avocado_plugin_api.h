@@ -21,6 +21,8 @@ enum {
     AVOCADO_FONT_MD = 2,
     AVOCADO_FONT_LG = 3,
     AVOCADO_FONT_ICON = 4,
+    AVOCADO_FONT_XL = 5,
+    AVOCADO_FONT_ICON_LG = 6,
 };
 
 enum {

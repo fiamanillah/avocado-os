@@ -772,10 +772,31 @@ void AvocadoApp::render_library_cards_content(lv_obj_t* container, bool grid_vie
 void AvocadoApp::request_open_book(const std::string& path, const std::string& title_hint,
                                    const std::string& author_hint) {
     if (path.empty()) return;
-    // Instant open if this exact book is already parsed & paginated in RAM!
-    if (book_.is_open() && book_.meta().path == path && !cur_pages_.empty()) {
-        show_screen(ScreenId::Reader);
-        return;
+    // Instant open if this exact book is already parsed, up-to-date, & paginated in RAM!
+    if (book_.is_open() && book_.meta().path == path && !cur_pages_.empty() &&
+        renderer_.has_fonts() && book_.resume_from_sleep()) {
+        BookProgress latest;
+        bool disk_newer = false;
+        {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            if (progress_store_.load(path, latest)) {
+                disk_newer = (latest.updated_ts > book_prog_.updated_ts) ||
+                             (latest.highlights.size() != book_prog_.highlights.size());
+            }
+        }
+        if (!disk_newer) {
+            const int target_ori = cfg_.landscape_mode ? 1 : 0;
+            if (reader_orient_ != target_ori) {
+                reader_orient_ = target_ori;
+                hal_.set_display_orient(target_ori);
+            }
+            const int want_h = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
+            if (renderer_.width() != reader_view_w() || renderer_.height() != want_h) {
+                reader_repaginate_keep_pos(/*force_rebuild=*/true);
+            }
+            show_screen(ScreenId::Reader);
+            return;
+        }
     }
     pending_open_book_path_ = path;
     pending_open_book_title_ = title_hint;

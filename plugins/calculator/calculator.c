@@ -39,21 +39,24 @@ int app_main(int argc, char** argv) {
     const int pad = 8;
     const int gap = 12;
     const int w = api->width - pad * 2;
+    const int disp_h = (api->height >= 720) ? 200 : 148;
 
-    void* display = api->label(api->root, pad, 8, w, 200, "");
+    void* display = api->label(api->root, pad, 8, w, disp_h, "");
     api->set_border(display, 16, 2);
 
-    expression_label = api->label(api->root, pad + 18, 28, w - 36, 44, "");
+    expression_label = api->label(api->root, pad + 18, 22, w - 36, 44, "");
     api->set_align(expression_label, AVOCADO_ALIGN_RIGHT);
-    api->set_font_size(expression_label, AVOCADO_FONT_SM);
+    api->set_font_size(expression_label, AVOCADO_FONT_MD);
 
-    result_label = api->label(api->root, pad + 18, 96, w - 36, 72, "0");
+    result_label = api->label(api->root, pad + 18, (api->height >= 720) ? 84 : 68, w - 36, 92, "0");
     api->set_align(result_label, AVOCADO_ALIGN_RIGHT);
-    api->set_font_size(result_label, AVOCADO_FONT_LG);
+    api->set_font_size(result_label, AVOCADO_FONT_XL);
 
-    const int top = 232;
+    const int top = disp_h + 24;
     const int kw = (w - gap * 3) / 4;
-    const int kh = (api->height - top - 56 - gap * 4) / 5;
+    const int kh = (api->height - top - 52 - gap * 4) / 5;
+    const int key_font = (kh >= 84 && kw >= 100) ? AVOCADO_FONT_XL : AVOCADO_FONT_LG;
+    const int icon_font = (kh >= 84 && kw >= 100) ? AVOCADO_FONT_ICON_LG : AVOCADO_FONT_ICON;
     static const char keys[] = {
         'C','N','%','/',
         '7','8','9','*',
@@ -66,7 +69,7 @@ int app_main(int argc, char** argv) {
         "7","8","9","×",
         "4","5","6","−",
         "1","2","3","+",
-        "Back","0",".","="
+        "\xEE\x82\xAE","0",".","="
     };
     for (unsigned i = 0; i < 20; ++i) {
         const char k = keys[i];
@@ -77,11 +80,12 @@ int app_main(int argc, char** argv) {
             top + (int)(i / 4) * (kh + gap),
             kw, kh, labels[i], on_key_click, (void*)(uintptr_t)k, style);
         if (!btn) return -1;
+        api->set_font_size(btn, (k == '<') ? icon_font : key_font);
     }
 
-    message_label = api->label(api->root, pad, api->height - 34, w, 28, "");
+    message_label = api->label(api->root, pad, api->height - 38, w, 32, "");
     api->set_align(message_label, AVOCADO_ALIGN_CENTER);
-    api->set_font_size(message_label, AVOCADO_FONT_XS);
+    api->set_font_size(message_label, AVOCADO_FONT_SM);
     show();
     return 0;
 }

@@ -182,7 +182,11 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     dict_attempted_ = false;
                     if (target == ScreenId::Reader && book_.is_suspended_for_sleep() &&
                         book_.resume_from_sleep() && book_.meta().path == resume_book) {
-                        configure_page_renderer();
+                        const int want_h = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
+                        if (cur_pages_.empty() || !renderer_.has_fonts() ||
+                            renderer_.width() != reader_view_w() || renderer_.height() != want_h) {
+                            configure_page_renderer();
+                        }
                         show_screen(ScreenId::Reader, -1, false);
                         opened_book = true;
                     } else if (target == ScreenId::Reader && !resume_book.empty()) {

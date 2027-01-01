@@ -5,6 +5,8 @@ namespace avocado {
 void AvocadoApp::open_flashcards_app(bool practice_all) {
     vocab_store_.load();
     flashcard_revealed_ = false;
+    flashcard_def_page_ = 0;
+    flashcard_def_total_pages_ = 1;
     flashcard_reviewed_session_ = 0;
     flashcard_queue_.clear();
 
@@ -28,6 +30,8 @@ void AvocadoApp::open_flashcards_app(bool practice_all) {
 void AvocadoApp::flashcard_flip() {
     if (flashcard_queue_.empty()) return;
     flashcard_revealed_ = !flashcard_revealed_;
+    flashcard_def_page_ = 0;
+    flashcard_def_total_pages_ = 1;
     haptic(HapticEvent::Tap, HapticSource::Touch);
     if (screen_ == ScreenId::Flashcards) {
         if (flashcard_body_) {
@@ -42,7 +46,6 @@ void AvocadoApp::flashcard_flip() {
 
 void AvocadoApp::flashcard_rate(uint8_t quality) {
     if (flashcard_queue_.empty()) return;
-    vocab_store_.load();
     const auto& entries = vocab_store_.entries();
     const size_t idx = flashcard_queue_.front();
     flashcard_queue_.erase(flashcard_queue_.begin());
@@ -50,7 +53,10 @@ void AvocadoApp::flashcard_rate(uint8_t quality) {
         const auto today = hal_.get_time();
         const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
         const std::string word = entries[idx].word;
-        vocab_store_.review_word(word, quality, today_ser);
+        if (vocab_store_.review_word(word, quality, today_ser, /*persist=*/false)) {
+            if (!vocab_dirty_) vocab_dirty_ms_ = last_tick_ms_;
+            vocab_dirty_ = true;
+        }
         if (quality == 0) {
             // Re-queue "Again" cards at the back so they are retried in the same session
             flashcard_queue_.push_back(idx);
@@ -59,6 +65,8 @@ void AvocadoApp::flashcard_rate(uint8_t quality) {
         }
     }
     flashcard_revealed_ = false;
+    flashcard_def_page_ = 0;
+    flashcard_def_total_pages_ = 1;
     haptic(quality == 0 ? HapticEvent::Tap : HapticEvent::Confirm, HapticSource::Touch);
     if (screen_ == ScreenId::Flashcards) {
         lv_obj_clean(root_);
@@ -95,7 +103,6 @@ void AvocadoApp::render_flashcards_app() {
 }
 
 void AvocadoApp::render_flashcard_content(lv_obj_t* body) {
-    vocab_store_.load();
     const auto today = hal_.get_time();
     const int64_t today_ser = ReadingStatsStore::date_to_serial(today.year, today.month, today.day);
     const auto& entries = vocab_store_.entries();
@@ -291,11 +298,50 @@ void AvocadoApp::render_flashcard_content(lv_obj_t* body) {
         if (def_txt.empty()) def_txt = "No saved definition for this word.";
 
         lv_obj_t* cwrap = lv_obj_create(card);
-        lv_obj_set_size(cwrap, kContentW - 52, 520);
+        lv_obj_set_size(cwrap, kContentW - 52, 476);
         lv_obj_align(cwrap, LV_ALIGN_TOP_MID, 0, 108);
         lv_obj_add_style(cwrap, &st_flat_, 0);
         lv_obj_clear_flag(cwrap, LV_OBJ_FLAG_SCROLLABLE);
-        render_shaped_text_canvas(cwrap, def_txt, kContentW - 52, 514, 24);
+        flashcard_def_total_pages_ = 1;
+        render_shaped_text_canvas(cwrap, def_txt, kContentW - 52, 472, 24,
+                                  flashcard_def_page_, &flashcard_def_total_pages_);
+        flashcard_def_page_ = std::clamp(flashcard_def_page_, 0, std::max(0, flashcard_def_total_pages_ - 1));
+        if (flashcard_def_total_pages_ > 1) {
+            lv_obj_t* df = lv_obj_create(card);
+            lv_obj_set_size(df, kContentW - 52, 40);
+            lv_obj_align(df, LV_ALIGN_BOTTOM_MID, 0, 4);
+            lv_obj_add_style(df, &st_flat_, 0);
+            lv_obj_clear_flag(df, LV_OBJ_FLAG_SCROLLABLE);
+            auto mk_fp = [&](const char* lbl, int delta, lv_align_t al, bool en) {
+                lv_obj_t* b = lv_button_create(df);
+                lv_obj_set_size(b, 96, 36);
+                lv_obj_align(b, al, 0, 0);
+                lv_obj_add_style(b, en ? &st_btn_ : &st_row_, 0);
+                lv_obj_set_style_border_color(b, en ? ac_ink() : ac_rule(), 0);
+                lv_obj_set_style_pad_all(b, 0, 0);
+                lv_obj_center(a_label(b, lbl, f_xs(), en ? ac_ink() : ac_muted()));
+                if (en) {
+                    lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
+                    lv_obj_add_event_cb(b, [](lv_event_t* e) {
+                        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                        const int d = static_cast<int>(reinterpret_cast<intptr_t>(
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
+                        if (a->turn_list_page(a->flashcard_def_page_, a->flashcard_def_total_pages_, d) &&
+                            a->flashcard_body_) {
+                            lv_obj_clean(a->flashcard_body_);
+                            a->render_flashcard_content(a->flashcard_body_);
+                        }
+                    }, LV_EVENT_CLICKED, this);
+                } else {
+                    lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+                }
+            };
+            mk_fp("< Prev", -1, LV_ALIGN_LEFT_MID, flashcard_def_page_ > 0);
+            char fpb[24];
+            std::snprintf(fpb, sizeof(fpb), "%d / %d", flashcard_def_page_ + 1, flashcard_def_total_pages_);
+            lv_obj_align(a_label(df, fpb, f_xs(), ac_muted()), LV_ALIGN_CENTER, 0, 0);
+            mk_fp("Next >", +1, LV_ALIGN_RIGHT_MID, flashcard_def_page_ + 1 < flashcard_def_total_pages_);
+        }
     }
 
     // 3. Bottom Action Bar
@@ -445,7 +491,8 @@ void AvocadoApp::render_active_plugin() {
     lv_obj_clear_flag(body, LV_OBJ_FLAG_SCROLLABLE);
 
     std::string err;
-    hal_.set_plugin_fonts(f_xs(), f_sm(), f_md(), f_lg(), font_icon_sm_);
+    hal_.set_plugin_fonts(f_xs(), f_sm(), f_md(), f_lg(), font_icon_sm_, f_title(),
+                          font_icon_lg_ ? font_icon_lg_ : font_icon_back_);
     hal_.set_plugin_prompt_handler([this](Hal::PluginTextPrompt p) {
         KeyboardConfig kc;
         kc.title = std::move(p.title);

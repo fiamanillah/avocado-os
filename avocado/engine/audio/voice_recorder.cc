@@ -41,7 +41,7 @@ VoiceRecorder::VoiceRecorder(Hal& hal) : hal_(hal) {}
 
 VoiceRecorder::~VoiceRecorder() { stop_all(); }
 
-void VoiceRecorder::write_wav_header(FILE* fp, uint32_t data_bytes) const {
+bool VoiceRecorder::write_wav_header(FILE* fp, uint32_t data_bytes) const {
     uint8_t hdr[44]{};
     std::memcpy(hdr, "RIFF", 4);
     wr32le(hdr + 4, 36u + data_bytes);
@@ -57,12 +57,13 @@ void VoiceRecorder::write_wav_header(FILE* fp, uint32_t data_bytes) const {
     wr16le(hdr + 34, kBitsPerSample);
     std::memcpy(hdr + 36, "data", 4);
     wr32le(hdr + 40, data_bytes);
-    std::fseek(fp, 0, SEEK_SET);
-    std::fwrite(hdr, 1, sizeof(hdr), fp);
+    if (std::fseek(fp, 0, SEEK_SET) != 0) return false;
+    return std::fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr);
 }
 
 bool VoiceRecorder::start_recording(const std::string& recordings_dir, const RtcDateTime& now) {
     stop_all();
+    last_error_.clear();
     std::error_code ec;
     fs::create_directories(recordings_dir, ec);
 
@@ -78,16 +79,24 @@ bool VoiceRecorder::start_recording(const std::string& recordings_dir, const Rtc
     }
 
     if (!hal_.audio_rec_start(kSampleRate)) {
-        hal_.log("recorder", "Microphone capture failed to start");
+        last_error_ = "Microphone capture failed to start";
+        hal_.log("recorder", last_error_);
         return false;
     }
 
     fp_ = std::fopen(dst.c_str(), "wb");
     if (!fp_) {
         hal_.audio_rec_stop();
+        last_error_ = "Cannot open recording file";
         return false;
     }
-    write_wav_header(fp_, 0);
+    if (!write_wav_header(fp_, 0)) {
+        std::fclose(fp_);
+        fp_ = nullptr;
+        hal_.audio_rec_stop();
+        last_error_ = "Failed writing WAV header";
+        return false;
+    }
     active_path_ = dst;
     rec_samples_ = 0;
     level_pct_ = 0;
@@ -111,10 +120,14 @@ std::string VoiceRecorder::stop_recording() {
     std::string saved = active_path_;
     if (fp_) {
         uint32_t data_bytes = rec_samples_ * sizeof(int16_t);
-        write_wav_header(fp_, data_bytes);
-        std::fflush(fp_);
-        std::fclose(fp_);
+        const bool hdr_ok = write_wav_header(fp_, data_bytes);
+        const bool flush_ok = (std::fflush(fp_) == 0);
+        const bool close_ok = (std::fclose(fp_) == 0);
         fp_ = nullptr;
+        if ((!hdr_ok || !flush_ok || !close_ok) && last_error_.empty()) {
+            last_error_ = "SD write error finalizing recording";
+            hal_.log("recorder", last_error_);
+        }
     }
     state_ = RecorderState::Idle;
     level_pct_ = 0;
@@ -192,6 +205,7 @@ void VoiceRecorder::tick(uint32_t now_ms) {
             size_t wrote = std::fwrite(pcm_buf_, sizeof(int16_t), got, fp_);
             rec_samples_ += static_cast<uint32_t>(wrote);
             if (wrote < got) {
+                last_error_ = "SD card full or write error";
                 hal_.log("recorder", "SD write short -> stopping recording cleanly");
                 stop_recording();
                 return;

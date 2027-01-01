@@ -69,7 +69,12 @@ std::string upper_ext_no_dot(const std::string& name) {
 
 bool matches_filters(const LibraryItem& it, const LibraryQuery& q, const std::string& search_lower) {
     if (it.kind != LibraryItemKind::Book) {
-        if (!search_lower.empty() && !ci_contains_lower(it.title, search_lower)) return false;
+        if (!search_lower.empty()) {
+            const bool hit = !it.title_lower.empty()
+                                 ? (it.title_lower.find(search_lower) != std::string::npos)
+                                 : ci_contains_lower(it.title, search_lower);
+            if (!hit) return false;
+        }
         return true;
     }
     if (q.status == LibraryStatusFilter::Unread && it.status != ReadingStatus::Unread) return false;
@@ -177,7 +182,9 @@ void sort_items(std::vector<LibraryItem>& items, const LibraryQuery& q) {
                 break;
         }
         if (cmp == 0) {
-            if (ci_less(a.title, b.title)) cmp = -1;
+            if (!a.title_lower.empty() && !b.title_lower.empty()) {
+                if (a.title_lower != b.title_lower) cmp = (a.title_lower < b.title_lower) ? -1 : 1;
+            } else if (ci_less(a.title, b.title)) cmp = -1;
             else if (ci_less(b.title, a.title)) cmp = 1;
         }
         return q.sort_asc ? (cmp < 0) : (cmp > 0);
@@ -199,37 +206,53 @@ void LibraryIndex::load() {
 
     for_each_line(raw, [&](const std::string& line) {
         if (line.empty() || line[0] == '#') return;
-        std::vector<std::string> cols;
+        std::string_view sv(line);
+        std::string_view f[10]{};
+        size_t n_cols = 0;
         size_t start = 0;
-        while (true) {
-            size_t tab = line.find('\t', start);
-            if (tab == std::string::npos) {
-                cols.push_back(line.substr(start));
+        while (n_cols < 10) {
+            size_t tab = sv.find('\t', start);
+            if (tab == std::string_view::npos) {
+                f[n_cols++] = sv.substr(start);
                 break;
             }
-            cols.push_back(line.substr(start, tab - start));
+            f[n_cols++] = sv.substr(start, tab - start);
             start = tab + 1;
         }
-        if (cols.size() < 5) return;
+        if (n_cols < 5 || f[1].empty() || f[2].empty() || f[1][0] == '-' || f[2][0] == '-') return;
+        auto parse_u64 = [](std::string_view s, uint64_t& out) -> bool {
+            if (s.empty()) return false;
+            uint64_t v = 0;
+            for (unsigned char c : s) {
+                if (c < '0' || c > '9') return false;
+                if (v > (UINT64_MAX - (c - '0')) / 10ull) return false;
+                v = v * 10ull + static_cast<uint64_t>(c - '0');
+            }
+            out = v;
+            return true;
+        };
         CachedRow row;
-        {
-            char* end1 = nullptr;
-            char* end2 = nullptr;
-            errno = 0;
-            row.size_bytes = std::strtoull(cols[1].c_str(), &end1, 10);
-            if (end1 == cols[1].c_str() || errno == ERANGE || cols[1].empty() || cols[1][0] == '-') return;
-            errno = 0;
-            row.mtime_sec = std::strtoull(cols[2].c_str(), &end2, 10);
-            if (end2 == cols[2].c_str() || errno == ERANGE || cols[2].empty() || cols[2][0] == '-') return;
+        if (!parse_u64(f[1], row.size_bytes) || !parse_u64(f[2], row.mtime_sec)) return;
+        row.title.assign(f[3].data(), f[3].size());
+        row.author.assign(f[4].data(), f[4].size());
+        if (n_cols >= 6) row.series.assign(f[5].data(), f[5].size());
+        if (n_cols >= 7 && !f[6].empty()) {
+            char fbuf[32];
+            size_t fn = std::min(f[6].size(), sizeof(fbuf) - 1);
+            std::memcpy(fbuf, f[6].data(), fn);
+            fbuf[fn] = '\0';
+            row.series_index = std::strtof(fbuf, nullptr);
         }
-        row.title = cols[3];
-        row.author = cols[4];
-        if (cols.size() >= 6) row.series = cols[5];
-        if (cols.size() >= 7) row.series_index = std::strtof(cols[6].c_str(), nullptr);
-        if (cols.size() >= 8) row.total_pages = static_cast<uint32_t>(std::strtoul(cols[7].c_str(), nullptr, 10));
-        if (cols.size() >= 9) row.chapter_count = static_cast<uint32_t>(std::strtoul(cols[8].c_str(), nullptr, 10));
-        if (cols.size() >= 10) row.genres = cols[9];
-        entries_[cols[0]] = std::move(row);
+        if (n_cols >= 8) {
+            uint64_t tp = 0;
+            if (parse_u64(f[7], tp)) row.total_pages = static_cast<uint32_t>(tp);
+        }
+        if (n_cols >= 9) {
+            uint64_t cc = 0;
+            if (parse_u64(f[8], cc)) row.chapter_count = static_cast<uint32_t>(cc);
+        }
+        if (n_cols >= 10) row.genres.assign(f[9].data(), f[9].size());
+        entries_.insert_or_assign(std::string(f[0]), std::move(row));
     });
 }
 
@@ -652,6 +675,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                 dir.kind = LibraryItemKind::Folder;
                 dir.entry = e;
                 dir.title = e.name;
+                dir.title_lower = ascii_lower(dir.title);
                 dir.author = "Folder";
                 dir.ext_upper = "FOLDER";
                 auto sit = top_stats.find(e.rel_path);
@@ -676,6 +700,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                 dir.entry.full_path = paths.books_dir() + "/" + kv.first;
                 dir.entry.is_dir = true;
                 dir.title = kv.first;
+                dir.title_lower = ascii_lower(dir.title);
                 dir.author = "Folder";
                 dir.ext_upper = "FOLDER";
                 dir.child_count = kv.second.books;
@@ -692,6 +717,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                 gen.entry.rel_path = "__root__";
                 gen.entry.is_dir = true;
                 gen.title = "General";
+                gen.title_lower = "general";
                 gen.author = "Folder";
                 gen.ext_upper = "FOLDER";
                 gen.child_count = loose_stats.books;
@@ -737,6 +763,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                     dir.entry.full_path = paths.books_dir() + "/" + kv.first;
                     dir.entry.is_dir = true;
                     dir.title = dir.entry.name;
+                    dir.title_lower = ascii_lower(dir.title);
                     dir.author = "Folder";
                     dir.ext_upper = "FOLDER";
                     dir.child_count = kv.second;
@@ -758,6 +785,7 @@ std::vector<LibraryItem> build_library_all(const PathResolver& paths,
                         dir.kind = LibraryItemKind::Folder;
                         dir.entry = e;
                         dir.title = e.name;
+                dir.title_lower = ascii_lower(dir.title);
                         dir.author = "Folder";
                         dir.ext_upper = "FOLDER";
                         auto cit = sub_counts.find(e.rel_path);

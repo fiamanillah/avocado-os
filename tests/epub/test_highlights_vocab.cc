@@ -43,7 +43,7 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
 
     std::string long_quote(420, 'A');
     long_quote += " end-of-clipping.";
-    bp.highlights.push_back({2, 4, 3, "Deep work is the ability to focus without distraction.", 4, 12, 0, ""});
+    bp.highlights.push_back({2, 4, 3, "Deep work is the ability to focus without distraction.", 4, 12, 0, "Focus note", 7, 1, 7, 9});
     bp.highlights.push_back({2, 4, 5, long_quote, 0, 40, 1735200000ull, ""});
     bp.bookmarks.push_back({1, 5, "Bookmark excerpt"});
     TEST_CHECK(ps.save(fake_book, bp));
@@ -51,6 +51,9 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     avocado::BookProgress bp2;
     TEST_CHECK(ps.load(fake_book, bp2));
     TEST_CHECK(bp2.highlights.size() == 2 && bp2.highlights[0].start_word == 4);
+    TEST_CHECK(bp2.highlights[0].note == "Focus note");
+    TEST_CHECK(bp2.highlights[0].start_para == 7 && bp2.highlights[0].start_para_word == 1 &&
+               bp2.highlights[0].end_para == 7 && bp2.highlights[0].end_para_word == 9);
     TEST_CHECK(bp2.highlights[1].text == long_quote && bp2.highlights[1].created_ts == 1735200000ull);
     TEST_CHECK(bp2.finished && bp2.fmt.enabled && bp2.fmt.font_size == 34);
     TEST_CHECK(bp2.fmt.letter_spacing_px == 2 && bp2.fmt.word_spacing == 2);
@@ -67,13 +70,20 @@ static void test_highlights_clippings_and_sdr_roundtrip() {
     TEST_CHECK(ps.remove_highlight(fake_book, 0));
     TEST_CHECK(ps.list_all_highlights().size() == 2);
 
-    // My Clippings.txt & KOReader .sdr round-trip + cleanup
+    // My Clippings.txt & KOReader .sdr round-trip (note + anchors preserved!) + cleanup
+    bp2.highlights[0].note = "Focus note";
+    bp2.highlights[0].start_para = 7;
+    bp2.highlights[0].start_para_word = 1;
+    bp2.highlights[0].end_para = 7;
+    bp2.highlights[0].end_para_word = 9;
     TEST_CHECK(ps.sync_book_clippings_files(tmp.str(), fake_book, bp2));
     std::string sdr_p = avocado::BookProgressStore::koreader_sdr_metadata_path(fake_book);
     TEST_CHECK(fs::exists(sdr_p));
     avocado::BookProgress imp;
     TEST_CHECK(avocado::BookProgressStore::import_koreader_sdr(fake_book, imp));
-    TEST_CHECK(!imp.highlights.empty());
+    TEST_CHECK(imp.highlights.size() >= 1);
+    TEST_CHECK(imp.highlights[0].note == "Focus note");
+    TEST_CHECK(imp.highlights[0].start_para == 7 && imp.highlights[0].end_para_word == 9);
 
     // Delete by chapter+text even when index shifted (bp2[1] moved to index 0 after line 63)
     TEST_CHECK(ps.remove_highlight_match(fake_book, 99, 2, long_quote));
@@ -146,6 +156,16 @@ static void test_vocabulary_store_dedup_and_sm2_srs() {
     TEST_CHECK(vs2.entries().size() == 2);
     TEST_CHECK(vs2.remove_word("lucid") && !vs2.contains("lucid"));
     TEST_CHECK(!vs2.review_word("missing_word", 1, day0));
+
+    // Deferred persistence (#11): review_word(..., persist=false) defers disk write until save()
+    TEST_CHECK(vs2.review_word("ephemeral", 1, day0 + 25, false));
+    avocado::VocabularyStore vs_disk_before(vtmp.str());
+    vs_disk_before.load();
+    TEST_CHECK(vs_disk_before.entries()[0].due_serial == day0 + 20);
+    TEST_CHECK(vs2.save());
+    avocado::VocabularyStore vs_disk_after(vtmp.str());
+    vs_disk_after.load();
+    TEST_CHECK(vs_disk_after.entries()[0].due_serial == day0 + 26);
 }
 
 int main() {

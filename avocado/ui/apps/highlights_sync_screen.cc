@@ -81,15 +81,89 @@ void AvocadoApp::render_highlights_app() {
 
                 std::string quote = gh.text.empty() ? "(Highlighted passage)" : ("\"" + gh.text + "\"");
                 lv_obj_t* ql = make_ui_text(card, quote.c_str(), f_sm(), gh.text.empty() ? ac_muted() : ac_ink(),
-                                            kContentW - 96, 2, LV_TEXT_ALIGN_LEFT);
+                                            kContentW - 154, gh.note.empty() ? 2 : 1, LV_TEXT_ALIGN_LEFT);
                 lv_obj_align(ql, LV_ALIGN_TOP_LEFT, 0, 0);
+
+                if (!gh.note.empty()) {
+                    std::string ntxt = "Note: " + gh.note;
+                    lv_obj_t* nl = make_ui_text(card, ntxt.c_str(), f_xs(), ac_ink(),
+                                                kContentW - 154, 1, LV_TEXT_ALIGN_LEFT);
+                    lv_obj_align(nl, LV_ALIGN_LEFT_MID, 0, 6);
+                }
 
                 char meta[128];
                 std::snprintf(meta, sizeof(meta), "%s  ·  Ch %d, p.%d",
                               gh.book_title.c_str(), gh.chapter_idx + 1, gh.page_idx + 1);
                 lv_obj_t* ml = make_ui_text(card, meta, f_xs(), ac_muted(),
-                                            kContentW - 96, 1, LV_TEXT_ALIGN_LEFT);
+                                            kContentW - 154, 1, LV_TEXT_ALIGN_LEFT);
                 lv_obj_align(ml, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+
+                // Edit note button
+                lv_obj_t* nbtn = lv_button_create(card);
+                lv_obj_set_size(nbtn, 48, 48);
+                lv_obj_align(nbtn, LV_ALIGN_RIGHT_MID, -60, 0);
+                lv_obj_add_style(nbtn, &st_row_, 0);
+                lv_obj_set_style_border_color(nbtn, ac_ink(), 0);
+                lv_obj_set_style_radius(nbtn, 24, 0);
+                lv_obj_set_style_pad_all(nbtn, 0, 0);
+                lv_obj_set_ext_click_area(nbtn, 8);
+                lv_obj_clear_flag(nbtn, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_clear_flag(nbtn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+                lv_obj_clear_flag(nbtn, LV_OBJ_FLAG_EVENT_BUBBLE);
+                if (font_icon_xs_) lv_obj_center(a_icon(nbtn, icons::ICON_FILE_TEXT, font_icon_xs_, ac_ink()));
+                else lv_obj_center(a_label(nbtn, "N", f_xs(), ac_ink()));
+                lv_obj_move_foreground(nbtn);
+                lv_obj_set_user_data(nbtn, reinterpret_cast<void*>(i));
+                lv_obj_add_event_cb(nbtn, [](lv_event_t* e) {
+                    lv_event_stop_bubbling(e);
+                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                    size_t idx = reinterpret_cast<size_t>(
+                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
+                    if (idx >= a->all_highlights_.size()) return;
+                    const auto item = a->all_highlights_[idx];
+                    KeyboardConfig kc;
+                    kc.title = "Highlight Note";
+                    kc.placeholder = "Add a note to this clipping...";
+                    kc.initial_text = item.note;
+                    kc.submit_label = "Save";
+                    kc.max_length = 240;
+                    kc.on_submit = [a, item](const std::string& note_val) {
+                        if (!item.book_path.empty()) {
+                            BookProgress bp;
+                            bool saved = false;
+                            {
+                                std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                if (a->progress_store_.load(item.book_path, bp)) {
+                                    for (size_t hi = 0; hi < bp.highlights.size(); ++hi) {
+                                        if ((hi == item.highlight_idx || bp.highlights[hi].text == item.text) &&
+                                            bp.highlights[hi].chapter_idx == item.chapter_idx) {
+                                            bp.highlights[hi].note = note_val;
+                                            bp.updated_ts = std::max(bp.updated_ts, a->rtc_epoch_sec());
+                                            saved = a->progress_store_.save(item.book_path, bp);
+                                            if (saved) {
+                                                BookProgressStore::export_koreader_sdr(item.book_path, bp);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (saved) {
+                                if (a->book_.is_open() &&
+                                    BookProgressStore::hash_book_filename(a->book_.meta().path) ==
+                                        BookProgressStore::hash_book_filename(item.book_path)) {
+                                    a->book_prog_.highlights = std::move(bp.highlights);
+                                }
+                                a->clippings_dirty_ = true;
+                                a->clippings_dirty_ms_ = a->last_tick_ms_;
+                                a->sync_rev_.fetch_add(1, std::memory_order_relaxed);
+                                a->refresh_highlights_cache();
+                            }
+                        }
+                        a->show_screen(ScreenId::HighlightsApp, -1, false);
+                    };
+                    a->open_keyboard(kc);
+                }, LV_EVENT_CLICKED, this);
 
                 // Delete highlight icon button (large target + foregrounded so card click never steals it)
                 lv_obj_t* del = lv_button_create(card);
@@ -132,23 +206,12 @@ void AvocadoApp::render_highlights_app() {
                                 if (loaded) {
                                     a->book_prog_.highlights = std::move(latest.highlights);
                                 }
-                                for (auto& slot : a->page_cache_) {
-                                    if (slot.chapter == item.chapter_idx) {
-                                        slot.chapter = -1;
-                                        slot.page = -1;
-                                        slot.pixels.clear();
-                                        slot.words.clear();
-                                    }
-                                }
+                                a->invalidate_page_cache_chapter(item.chapter_idx);
                             }
                             if (!item.book_path.empty()) {
+                                std::lock_guard<std::mutex> clk(a->companion_mu_);
                                 BookProgress bp;
-                                bool loaded_bp = false;
-                                {
-                                    std::lock_guard<std::mutex> clk(a->companion_mu_);
-                                    loaded_bp = a->progress_store_.load(item.book_path, bp);
-                                }
-                                if (loaded_bp) {
+                                if (a->progress_store_.load(item.book_path, bp)) {
                                     BookProgressStore::export_koreader_sdr(item.book_path, bp);
                                 }
                                 a->clippings_dirty_ = true;
@@ -161,7 +224,7 @@ void AvocadoApp::render_highlights_app() {
                     }
                 }, LV_EVENT_CLICKED, this);
 
-                // Tap card to jump directly into that book & chapter
+                // Tap card to jump directly into that book, chapter & exact reflowed text location
                 lv_obj_set_user_data(card, reinterpret_cast<void*>(i));
                 lv_obj_add_event_cb(card, [](lv_event_t* e) {
                     auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
@@ -170,7 +233,8 @@ void AvocadoApp::render_highlights_app() {
                     if (idx >= a->all_highlights_.size()) return;
                     auto item = a->all_highlights_[idx];
                     if (!item.book_path.empty()) {
-                        a->open_book_at_clipping(item.book_path, item.chapter_idx, item.page_idx);
+                        a->open_book_at_clipping(item.book_path, item.chapter_idx, item.page_idx,
+                                                 item.text, item.start_para, item.start_para_word);
                     }
                 }, LV_EVENT_CLICKED, this);
             }

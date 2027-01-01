@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -93,7 +94,8 @@ internal fun BoxScope.ReaderOverlayChrome(
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onScrubPercent: (Int) -> Unit,
-    onUndoJump: () -> Unit
+    onUndoJump: () -> Unit,
+    onPushSpotToReader: (() -> Unit)? = null
 ) {
     val chaptersCount = chapters.size.coerceAtLeast(1)
 
@@ -259,28 +261,49 @@ internal fun BoxScope.ReaderOverlayChrome(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = theme.muted
                             )
-                            if (canUndoJump) {
-                                Surface(
-                                    onClick = onUndoJump,
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = Folio.Leaf.copy(alpha = 0.16f)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (onPushSpotToReader != null) {
+                                    Surface(
+                                        onClick = onPushSpotToReader,
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Folio.Leaf.copy(alpha = 0.14f)
                                     ) {
-                                        Icon(Icons.AutoMirrored.Outlined.Undo, null, tint = Folio.Leaf, modifier = Modifier.size(14.dp))
-                                        Text("Back to spot", style = MaterialTheme.typography.labelSmall, color = Folio.Leaf)
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.Sync, null, tint = Folio.Leaf, modifier = Modifier.size(13.dp))
+                                            Text("Push spot", style = MaterialTheme.typography.labelSmall, color = Folio.Leaf)
+                                        }
                                     }
                                 }
-                            } else {
-                                Text(
-                                    text = "${scrubValue.roundToInt()}%",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Folio.Leaf
-                                )
+                                if (canUndoJump) {
+                                    Surface(
+                                        onClick = onUndoJump,
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Folio.Leaf.copy(alpha = 0.16f)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Outlined.Undo, null, tint = Folio.Leaf, modifier = Modifier.size(14.dp))
+                                            Text("Back to spot", style = MaterialTheme.typography.labelSmall, color = Folio.Leaf)
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "${scrubValue.roundToInt()}%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Folio.Leaf
+                                    )
+                                }
                             }
                         }
                         Row(

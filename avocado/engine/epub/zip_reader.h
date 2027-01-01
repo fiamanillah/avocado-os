@@ -42,6 +42,7 @@ public:
     std::vector<std::string> list_entries() const;
 
 private:
+    const ZipEntry* find_entry_ptr(const std::string& name) const;
     bool prepare_entry_read(const std::string& name, ZipEntry& out_entry) const;
     bool read_entry_raw(const ZipEntry& e, std::string* dst_str, std::vector<uint8_t>* dst_vec) const;
     FILE* fp_ = nullptr;

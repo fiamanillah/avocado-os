@@ -3,19 +3,35 @@ package com.avocado.companion.ui.screens
 import android.app.Activity
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -39,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -81,6 +98,7 @@ fun ReaderScreen(
     book: BookEntity,
     bookClippings: List<ClippingEntity>,
     isConnected: Boolean,
+    initialClipPeek: ClippingEntity? = null,
     onBack: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -158,6 +176,8 @@ fun ReaderScreen(
     var lastFlushedMs by remember(book.relPath) { mutableLongStateOf(System.currentTimeMillis()) }
     var lastDbPersistMs by remember(book.relPath) { mutableLongStateOf(0L) }
     var exitedOnBack by remember(book.relPath) { mutableStateOf(false) }
+    var clippingPeekActive by remember(book.relPath, initialClipPeek?.id) { mutableStateOf(initialClipPeek != null) }
+    var resumeAnchor by remember(book.relPath) { mutableStateOf<Triple<Int, Int, Float?>?>(null) }
     val latestConnected by rememberUpdatedState(isConnected)
     val latestBook by rememberUpdatedState(parsedBook)
 
@@ -174,6 +194,7 @@ fun ReaderScreen(
         val clampedFrac = chFrac.coerceIn(0f, 1f)
         livePara = curPara.coerceAtLeast(0)
         liveChapterFrac = clampedFrac
+        if (clippingPeekActive && !pushLive) return
         val nowMs = System.currentTimeMillis()
         if (!forceDb && (nowMs - lastDbPersistMs) < 3500L) return
         lastDbPersistMs = nowMs
@@ -195,7 +216,7 @@ fun ReaderScreen(
         targetCh: Int,
         targetPara: Int = 0,
         targetFrac: Float? = null,
-        pushLive: Boolean = isConnected,
+        pushLive: Boolean = false,
         recordUndo: Boolean = true
     ) {
         val pb = parsedBook ?: return
@@ -271,14 +292,14 @@ fun ReaderScreen(
             else -> {
                 exitedOnBack = true
                 tts.stop()
-                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
+                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = false, forceDb = true)
                 onBack()
             }
         }
     }
 
-    // Initial book load + restore saved position
-    LaunchedEffect(book.relPath, book.localFilePath) {
+    // Initial book load + restore saved primary e-reader position (or open at initialClipPeek)
+    LaunchedEffect(book.relPath, book.localFilePath, initialClipPeek?.id) {
         loadError = null
         val cached = vm.ensureBookCachedLocally(book)
         if (cached == null || !cached.exists()) {
@@ -293,7 +314,7 @@ fun ReaderScreen(
             val pb = EpubReaderEngine.loadBook(cached, book.title, book.author)
             val savedPara = vm.getSavedReaderParagraphIfCurrent(book)
             val savedFrac = vm.getSavedReaderFracIfCurrent(book)
-            val (initCh, initPara, initFrac) = when {
+            val anchor = when {
                 savedPara != null -> {
                     val ch = book.chapterIdx.coerceIn(0, pb.chapters.lastIndex)
                     Triple(ch, savedPara, savedFrac)
@@ -310,10 +331,29 @@ fun ReaderScreen(
                 }
                 else -> Triple(0, 0, 0f)
             }
-            chapterBlocksMap[initCh] = EpubReaderEngine.loadChapterBlocks(pb, initCh)
-            pendingTargetPara = if (initFrac == null) initPara else null
-            pendingTargetFrac = initFrac
-            chapterIdx = initCh
+            resumeAnchor = anchor
+            val clip = initialClipPeek
+            if (clip != null) {
+                val clipCh = clip.chapterIdx.coerceIn(0, pb.chapters.lastIndex)
+                val clipBlocks = EpubReaderEngine.loadChapterBlocks(pb, clipCh)
+                val matchedPara = EpubReaderEngine.findParagraphMatchingClip(
+                    paragraphs = clipBlocks.map { it.text },
+                    clipText = clip.text,
+                    fallbackIdx = clip.pageIdx
+                )
+                chapterBlocksMap[clipCh] = clipBlocks
+                pendingTargetPara = matchedPara
+                pendingTargetFrac = null
+                chapterIdx = clipCh
+                clippingPeekActive = true
+            } else {
+                val (initCh, initPara, initFrac) = anchor
+                chapterBlocksMap[initCh] = EpubReaderEngine.loadChapterBlocks(pb, initCh)
+                pendingTargetPara = if (initFrac == null) initPara else null
+                pendingTargetFrac = initFrac
+                chapterIdx = initCh
+                clippingPeekActive = false
+            }
             jumpSerial++
             parsedBook = pb
         }.onFailure {
@@ -344,8 +384,11 @@ fun ReaderScreen(
 
         if (!rp.pagedMode) {
             val targetP = pendingTargetFrac?.let { (it.coerceIn(0f, 1f) * (blocks.size - 1).coerceAtLeast(0)).roundToInt() }
-                ?: (pendingTargetPara ?: 0)
+                ?: pendingTargetPara
+                ?: livePara
             val safeP = targetP.coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
+            pendingTargetPara = null
+            pendingTargetFrac = null
             listState.scrollToItem(if (safeP > 0) (safeP + 1).coerceIn(0, blocks.size) else 0)
             snapshotFlow { currentScrollPara(blocks.size) }
                 .distinctUntilChanged()
@@ -361,7 +404,7 @@ fun ReaderScreen(
         onDispose {
             EpubReaderEngine.clearImageCache()
             if (!exitedOnBack && parsedBook != null) {
-                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
+                persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = false, forceDb = true)
             }
         }
     }
@@ -427,7 +470,11 @@ fun ReaderScreen(
                     val blocks = chapterBlocksMap[clip.chapterIdx]
                         ?: EpubReaderEngine.loadChapterBlocks(pb, clip.chapterIdx).also { chapterBlocksMap[clip.chapterIdx] = it }
                     val matchedPara = EpubReaderEngine.findParagraphMatchingClip(blocks.map { it.text }, clip.text, clip.pageIdx)
-                    jumpToPosition(clip.chapterIdx, matchedPara)
+                    if (!clippingPeekActive) {
+                        resumeAnchor = Triple(chapterIdx, livePara, liveChapterFrac)
+                    }
+                    clippingPeekActive = true
+                    jumpToPosition(clip.chapterIdx, matchedPara, pushLive = false)
                 }
             },
             onDeleteClipping = { clip -> vm.deleteClipping(clip) },
@@ -586,7 +633,7 @@ fun ReaderScreen(
                                     val blks = chapterBlocksMap[newCh]
                                     if (blks != null) {
                                         val approxP = (pgFrac * (blks.size - 1).coerceAtLeast(0)).roundToInt()
-                                        persistProgressFrac(newCh, approxP, pgFrac, pushLive = isConnected)
+                                        persistProgressFrac(newCh, approxP, pgFrac, pushLive = false)
                                     }
                                 },
                                 onToggleChrome = { chromeVisible = !chromeVisible },
@@ -637,6 +684,57 @@ fun ReaderScreen(
         }
 
         if (pb != null) {
+            AnimatedVisibility(
+                visible = clippingPeekActive && !chromeVisible,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 36.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Folio.PaperRaised,
+                    border = BorderStroke(1.dp, Folio.Rule),
+                    shadowElevation = 4.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.clickable {
+                                val anchor = resumeAnchor
+                                clippingPeekActive = false
+                                if (anchor != null) {
+                                    jumpToPosition(anchor.first, anchor.second, targetFrac = anchor.third, pushLive = false, recordUndo = false)
+                                }
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.Undo, null, tint = Folio.Leaf, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "Resume · ${book.progressPct}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Folio.Ink
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Stay here",
+                            tint = Folio.InkFaint,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { clippingPeekActive = false }
+                        )
+                    }
+                }
+            }
+
             ReaderOverlayChrome(
                 visible = chromeVisible,
                 theme = theme,
@@ -656,7 +754,7 @@ fun ReaderScreen(
                 onBack = {
                     exitedOnBack = true
                     tts.stop()
-                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = latestConnected, forceDb = true)
+                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = false, forceDb = true)
                     onBack()
                 },
                 onToggleBookmark = ::toggleBookmarkAtCurrentSpot,
@@ -690,6 +788,11 @@ fun ReaderScreen(
                         undoSpot = null
                         jumpToPosition(spot.first, spot.second, recordUndo = false)
                     }
+                },
+                onPushSpotToReader = {
+                    clippingPeekActive = false
+                    resumeAnchor = null
+                    persistProgressFrac(chapterIdx, livePara, liveChapterFrac, pushLive = true, forceDb = true)
                 }
             )
         }

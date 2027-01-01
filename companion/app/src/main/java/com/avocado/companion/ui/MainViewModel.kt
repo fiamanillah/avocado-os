@@ -1,10 +1,8 @@
 package com.avocado.companion.ui
 
 import android.app.Application
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +17,7 @@ import com.avocado.companion.data.local.ReaderPrefs
 import com.avocado.companion.data.sync.BookSyncRepository
 import com.avocado.companion.data.sync.DeviceDiscovery
 import com.avocado.companion.data.sync.DeviceSettingsSnapshot
+import com.avocado.companion.data.sync.DeviceStatsSummary
 import com.avocado.companion.data.sync.DeviceStatus
 import com.avocado.companion.data.sync.DeviceTransport
 import com.avocado.companion.data.sync.KoSyncConfig
@@ -32,10 +31,10 @@ import com.avocado.companion.data.sync.UsbHardwareProbe
 import com.avocado.companion.data.sync.UsbOtgDeviceTransport
 import com.avocado.companion.data.sync.WifiDeviceTransport
 import com.avocado.companion.data.sync.parseWifiUrlAndToken
-import com.avocado.companion.engine.EpubOptimizationOptions
-import com.avocado.companion.engine.EpubOptimizer
 import com.avocado.companion.engine.MediaImageDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -112,14 +111,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _wallpapers = MutableStateFlow(companionPrefs.loadCachedMediaList("cache_wallpapers"))
     val wallpapers = _wallpapers.asStateFlow()
 
+    private val _statsSummary = MutableStateFlow<DeviceStatsSummary?>(companionPrefs.loadCachedStatsSummary())
+    val statsSummary = _statsSummary.asStateFlow()
+
+    private val _activeDeviceWorkspace = MutableStateFlow(companionPrefs.lastDeviceWorkspace)
+    val activeDeviceWorkspace = _activeDeviceWorkspace.asStateFlow()
+
     private val _metadataProgress = MutableStateFlow<Pair<Int, Int>?>(null)
     val metadataProgress = _metadataProgress.asStateFlow()
 
     private val _savedKoSyncUrls = MutableStateFlow(companionPrefs.loadKoSyncUrlHistory())
     val savedKoSyncUrls = _savedKoSyncUrls.asStateFlow()
-
-    private val _fsFolders = MutableStateFlow<List<String>>(emptyList())
-    val fsFolders = _fsFolders.asStateFlow()
 
     private val _busyMessage = MutableStateFlow<String?>(null)
     val busyMessage = _busyMessage.asStateFlow()
@@ -176,12 +178,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val usbTransport = UsbOtgDeviceTransport(app) { _usbTreeUri.value }
 
-    private var connectJob: kotlinx.coroutines.Job? = null
-    private var backgroundSyncJob: kotlinx.coroutines.Job? = null
-    private var autoDetectJob: kotlinx.coroutines.Job? = null
-    private var etaTickerJob: kotlinx.coroutines.Job? = null
-    private val safScanMutex = kotlinx.coroutines.sync.Mutex()
-    private val clipDeleteMutex = kotlinx.coroutines.sync.Mutex()
+    private var connectJob: Job? = null
+    private var backgroundSyncJob: Job? = null
+    private var crossSyncJob: Job? = null
+    private var autoDetectJob: Job? = null
+    private var etaTickerJob: Job? = null
+    private val syncMutex = Mutex()
+    private val safScanMutex = Mutex()
+    private val clipDeleteMutex = Mutex()
+    private val mediaManager = DeviceMediaManager(app) { activeTransport() }
+    private val libraryImportManager by lazy {
+        LibraryImportManager(
+            context = app,
+            db = db,
+            companionPrefs = companionPrefs,
+            localLibraryStore = localLibraryStore,
+            booksCacheDir = booksCacheDir,
+            transportProvider = { activeTransport() }
+        )
+    }
     @Volatile private var lastSafScanMs = 0L
     @Volatile private var lastEnrichAllAtMs = 0L
 
@@ -201,7 +216,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             bookDao = db.bookDao(),
                             categoryDao = db.categoryDao(),
                             onProgress = ::setSyncProgress,
-                            onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) }
+                            onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                            clippingDao = db.clippingDao(),
+                            onPendingDeviceDeletes = { companionPrefs.enqueuePendingDeviceBookDeletes(it) }
                         )
                         lastSafScanMs = System.currentTimeMillis()
                     } finally {
@@ -268,16 +285,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelBackgroundSync(silent: Boolean = false) {
-        val hadActive = connectJob?.isActive == true || backgroundSyncJob?.isActive == true
+        val hadActive = connectJob?.isActive == true ||
+            backgroundSyncJob?.isActive == true ||
+            crossSyncJob?.isActive == true
         connectJob?.cancel()
         connectJob = null
         backgroundSyncJob?.cancel()
         backgroundSyncJob = null
+        crossSyncJob?.cancel()
+        crossSyncJob = null
         _busyMessage.value = null
         clearSyncProgress()
         if (!silent && hadActive) {
             _toastMessage.value = "Background sync stopped"
         }
+    }
+
+    fun setActiveDeviceWorkspace(workspaceId: String) {
+        _activeDeviceWorkspace.value = workspaceId
+        companionPrefs.lastDeviceWorkspace = workspaceId
     }
 
     private fun clearSyncDigests() {
@@ -295,19 +321,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             repo.cacheBookCoverOnly(book.relPath, activeTransport())
         }
-    }
-
-    fun previewModelForFs(root: String, fileName: String): Any? {
-        if (_transportMode.value == TransportMode.USB_OTG) {
-            return usbTransport.resolveDocumentUri(root, fileName)
-        }
-        if (_deviceStatus.value.connected) {
-            val (base, _) = parseWifiUrlAndToken(_wifiUrl.value)
-            val rEnc = java.net.URLEncoder.encode(root, "UTF-8")
-            val pEnc = java.net.URLEncoder.encode(fileName, "UTF-8")
-            return "$base/api/fs/download?root=$rEnc&path=$pEnc"
-        }
-        return null
     }
 
     fun clearToast() { _toastMessage.value = null }
@@ -448,12 +461,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         bookDao = db.bookDao(),
                         categoryDao = db.categoryDao(),
                         onProgress = ::setSyncProgress,
-                        onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) }
+                        onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                        clippingDao = db.clippingDao(),
+                        onPendingDeviceDeletes = { companionPrefs.enqueuePendingDeviceBookDeletes(it) }
                     )
                 }
                 lastSafScanMs = System.currentTimeMillis()
-                _toastMessage.value = if (res.discoveredCount > 0) {
-                    "Found ${res.discoveredCount} new books in ${res.folderLabel}"
+                val summaryParts = buildList {
+                    if (res.discoveredCount > 0) add("${res.discoveredCount} new")
+                    if (res.updatedCount > 0) add("${res.updatedCount} updated")
+                    if (res.deduplicatedCount > 0) add("${res.deduplicatedCount} deduplicated")
+                }
+                _toastMessage.value = if (summaryParts.isNotEmpty()) {
+                    "${res.folderLabel}: ${summaryParts.joinToString(", ")}"
                 } else {
                     "Scanned ${res.totalFiles} files in ${res.folderLabel}"
                 }
@@ -560,95 +580,117 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             backgroundSyncJob = viewModelScope.launch {
-                try {
-                    _syncStageLabel.value = "Checking priority delta…"
-                    tr.fetchSettings()?.let { devSettings ->
-                        _settings.value = devSettings
-                        companionPrefs.saveCachedSettings(devSettings)
-                        adoptDeviceKoSyncDefaultsIfEmpty(devSettings)
-                    }
-
-                    val deltaRes = repo.syncStagedPriorityDelta(
-                        transport = tr,
-                        status = st,
-                        lookupChapterFrac = ::getSavedReaderFracIfCurrent,
-                        localLibraryStore = localLibraryStore,
-                        drainPendingClipDeletes = ::drainPendingClipDeletes,
-                        lastBooksSig = companionPrefs.lastBooksSig,
-                        lastStateSig = companionPrefs.lastStateSig,
-                        lastClipSig = companionPrefs.lastClipSig,
-                        lastStatsSig = companionPrefs.lastStatsSig,
-                        onStage = { _syncStageLabel.value = it },
-                        onProgress = ::setSyncProgress
-                    )
-                    val outcome = deltaRes.getOrElse { err ->
-                        if (err is kotlinx.coroutines.CancellationException) throw err
-                        if (err is PairingTokenRequiredException && _wifiToken.value.trim().length >= 16) {
-                            setWifiToken("")
+                syncMutex.withLock {
+                    try {
+                        _syncStageLabel.value = "Checking priority delta…"
+                        tr.fetchSettings()?.let { devSettings ->
+                            _settings.value = devSettings
+                            companionPrefs.saveCachedSettings(devSettings)
+                            adoptDeviceKoSyncDefaultsIfEmpty(devSettings)
                         }
-                        _deviceStatus.value = _deviceStatus.value.copy(
-                            connected = false,
-                            transportLabel = if (err is PairingTokenRequiredException) "Pairing PIN required" else "Sync failed · Reconnect"
+
+                        val deltaRes = repo.syncStagedPriorityDelta(
+                            transport = tr,
+                            status = st,
+                            lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                            localLibraryStore = localLibraryStore,
+                            drainPendingClipDeletes = ::drainPendingClipDeletes,
+                            lastBooksSig = companionPrefs.lastBooksSig,
+                            lastStateSig = companionPrefs.lastStateSig,
+                            lastClipSig = companionPrefs.lastClipSig,
+                            lastStatsSig = companionPrefs.lastStatsSig,
+                            onStage = { _syncStageLabel.value = it },
+                            onProgress = ::setSyncProgress
                         )
-                        _toastMessage.value = err.message ?: "Background sync interrupted"
-                        return@launch
-                    }
+                        val outcome = deltaRes.getOrElse { err ->
+                            if (err is kotlinx.coroutines.CancellationException) throw err
+                            if (err is PairingTokenRequiredException && _wifiToken.value.trim().length >= 16) {
+                                setWifiToken("")
+                            }
+                            _deviceStatus.value = _deviceStatus.value.copy(
+                                connected = false,
+                                transportLabel = if (err is PairingTokenRequiredException) "Pairing PIN required" else "Sync failed · Reconnect"
+                            )
+                            _toastMessage.value = err.message ?: "Background sync interrupted"
+                            return@launch
+                        }
 
-                    val finalSt = if (outcome.pushedLocalChanges) tr.ping() else st
-                    val syncNow = System.currentTimeMillis()
-                    val activeSt = (finalSt ?: st).copy(booksCount = outcome.booksCount)
-                    _deviceStatus.value = activeSt
-                    _lastSyncTs.value = syncNow
-                    companionPrefs.saveCachedDeviceStatus(activeSt, syncNow)
-                    if (finalSt != null) {
-                        if (finalSt.booksSig.isNotBlank()) companionPrefs.lastBooksSig = finalSt.booksSig
-                        if (finalSt.stateSig.isNotBlank()) companionPrefs.lastStateSig = finalSt.stateSig
-                        if (finalSt.clipSig.isNotBlank() && (outcome.clippingsSynced || finalSt.clipSig == companionPrefs.lastClipSig)) {
-                            companionPrefs.lastClipSig = finalSt.clipSig
+                        if (outcome.statsSynced) {
+                            _statsSummary.value = companionPrefs.loadCachedStatsSummary()
                         }
-                        if (finalSt.statsSig.isNotBlank() && (outcome.statsSynced || finalSt.statsSig == companionPrefs.lastStatsSig)) {
-                            companionPrefs.lastStatsSig = finalSt.statsSig
-                        }
-                        if (finalSt.syncRev > 0 && finalSt.bootId > 0L) {
-                            companionPrefs.lastSyncRev = finalSt.syncRev
-                            companionPrefs.lastBootId = finalSt.bootId
-                        }
-                    } else {
-                        clearSyncDigests()
-                    }
-                    _toastMessage.value = if (outcome.skippedAligned) {
-                        "Connected (${outcome.booksCount} books · up to date)"
-                    } else {
-                        "Synced via ${tr.label}"
-                    }
 
-                    if (_localFolderUri.value != null && (System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
-                        _syncStageLabel.value = "Checking local library folder…"
-                        safScanMutex.withLock {
-                            if ((System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
-                                localLibraryStore.scanAndDiscover(
-                                    bookDao = db.bookDao(),
-                                    categoryDao = db.categoryDao(),
-                                    onProgress = ::setSyncProgress,
-                                    onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) }
+                        val finalSt = if (outcome.pushedLocalChanges) tr.ping() else st
+                        val syncNow = System.currentTimeMillis()
+                        val activeSt = (finalSt ?: st).copy(booksCount = outcome.booksCount)
+                        _deviceStatus.value = activeSt
+                        _lastSyncTs.value = syncNow
+                        companionPrefs.saveCachedDeviceStatus(activeSt, syncNow)
+                        if (finalSt != null) {
+                            if (finalSt.booksSig.isNotBlank()) companionPrefs.lastBooksSig = finalSt.booksSig
+                            if (finalSt.stateSig.isNotBlank()) companionPrefs.lastStateSig = finalSt.stateSig
+                            if (finalSt.clipSig.isNotBlank() && (outcome.clippingsSynced || finalSt.clipSig == companionPrefs.lastClipSig)) {
+                                companionPrefs.lastClipSig = finalSt.clipSig
+                            }
+                            if (finalSt.statsSig.isNotBlank() && (outcome.statsSynced || finalSt.statsSig == companionPrefs.lastStatsSig)) {
+                                companionPrefs.lastStatsSig = finalSt.statsSig
+                            }
+                            if (finalSt.syncRev > 0 && finalSt.bootId > 0L) {
+                                companionPrefs.lastSyncRev = finalSt.syncRev
+                                companionPrefs.lastBootId = finalSt.bootId
+                            }
+                        } else {
+                            clearSyncDigests()
+                        }
+                        _toastMessage.value = if (outcome.skippedAligned) {
+                            "Connected (${outcome.booksCount} books · up to date)"
+                        } else {
+                            "Synced via ${tr.label}"
+                        }
+
+                        if (_localFolderUri.value != null && (System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
+                            _syncStageLabel.value = "Checking local library folder…"
+                            val scanRes = safScanMutex.withLock {
+                                if ((System.currentTimeMillis() - lastSafScanMs) >= 15_000L) {
+                                    localLibraryStore.scanAndDiscover(
+                                        bookDao = db.bookDao(),
+                                        categoryDao = db.categoryDao(),
+                                        onProgress = ::setSyncProgress,
+                                        onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                                        clippingDao = db.clippingDao(),
+                                        onPendingDeviceDeletes = { companionPrefs.enqueuePendingDeviceBookDeletes(it) }
+                                    ).also { lastSafScanMs = System.currentTimeMillis() }
+                                } else null
+                            }
+                            if (scanRes != null && (scanRes.discoveredCount > 0 || scanRes.updatedCount > 0 || scanRes.deduplicatedCount > 0)) {
+                                val (upCount, _) = repo.pushPendingChangesToDevice(
+                                    transport = tr,
+                                    lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                                    localLibraryStore = localLibraryStore,
+                                    drainPendingClipDeletes = ::drainPendingClipDeletes,
+                                    onProgress = ::setSyncProgress
                                 )
-                                lastSafScanMs = System.currentTimeMillis()
+                                if (upCount > 0) {
+                                    tr.ping()?.let { latest ->
+                                        _deviceStatus.value = latest
+                                        if (latest.booksSig.isNotBlank()) companionPrefs.lastBooksSig = latest.booksSig
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    repo.syncPriorityCoversAndEpubs(
-                        transport = tr,
-                        booksCacheDir = booksCacheDir,
-                        localLibraryStore = localLibraryStore,
-                        downloadEpubs = !_lightSyncOnly.value,
-                        onlyUntriedCovers = _lightSyncOnly.value,
-                        throttleMs = 350L,
-                        onStage = { _syncStageLabel.value = it },
-                        onProgress = ::setSyncProgress
-                    )
-                } finally {
-                    clearSyncProgress()
+                        repo.syncPriorityCoversAndEpubs(
+                            transport = tr,
+                            booksCacheDir = booksCacheDir,
+                            localLibraryStore = localLibraryStore,
+                            downloadEpubs = !_lightSyncOnly.value,
+                            onlyUntriedCovers = _lightSyncOnly.value,
+                            throttleMs = 350L,
+                            onStage = { _syncStageLabel.value = it },
+                            onProgress = ::setSyncProgress
+                        )
+                    } finally {
+                        clearSyncProgress()
+                    }
                 }
             }
         }
@@ -740,65 +782,77 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun crossSyncAll() {
         cancelBackgroundSync(silent = true)
-        viewModelScope.launch {
-            _busyMessage.value = "Scanning & cross-syncing Device ↔ Phone..."
-            try {
-                if (_localFolderUri.value != null) {
-                    safScanMutex.withLock {
-                        localLibraryStore.scanAndDiscover(
-                            bookDao = db.bookDao(),
-                            categoryDao = db.categoryDao(),
-                            onProgress = ::setSyncProgress,
-                            onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) }
-                        )
-                        lastSafScanMs = System.currentTimeMillis()
-                    }
-                }
-                val cfg = _koSyncConfig.value
-                val cachedMap = companionPrefs.loadCachedKoHashes()
-                val tr = activeTransport()
-                val res = repo.crossSyncAll(
-                    transport = tr,
-                    koConfig = cfg,
-                    cachedKoHashes = cachedMap,
-                    onSaveHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
-                    lookupChapterFrac = ::getSavedReaderFracIfCurrent,
-                    booksCacheDir = booksCacheDir,
-                    localLibraryStore = localLibraryStore,
-                    drainPendingClipDeletes = ::drainPendingClipDeletes,
-                    lastBooksSig = companionPrefs.lastBooksSig,
-                    lastStateSig = companionPrefs.lastStateSig,
-                    lastClipSig = companionPrefs.lastClipSig,
-                    lastStatsSig = companionPrefs.lastStatsSig,
-                    companionDeviceId = companionPrefs.companionDeviceId,
-                    onBookSyncProgress = { done, total, title, eta ->
-                        _busyMessage.value = if (total > 1) "Syncing ($done/$total): $title" else title
-                        setSyncProgress(done, total, title, eta)
-                    }
-                )
-                if (res.deviceSynced) {
-                    tr.ping()?.let { st ->
-                        _deviceStatus.value = st.copy(booksCount = res.booksCount)
-                        if (st.booksSig.isNotBlank()) companionPrefs.lastBooksSig = st.booksSig
-                        if (st.stateSig.isNotBlank()) companionPrefs.lastStateSig = st.stateSig
-                        if (st.clipSig.isNotBlank()) companionPrefs.lastClipSig = st.clipSig
-                        if (st.statsSig.isNotBlank()) companionPrefs.lastStatsSig = st.statsSig
-                        if (st.syncRev > 0 && st.bootId > 0L) {
-                            companionPrefs.lastSyncRev = st.syncRev
-                            companionPrefs.lastBootId = st.bootId
+        crossSyncJob = viewModelScope.launch {
+            syncMutex.withLock {
+                _busyMessage.value = "Scanning & cross-syncing Device ↔ Phone..."
+                try {
+                    if (_localFolderUri.value != null) {
+                        safScanMutex.withLock {
+                            localLibraryStore.scanAndDiscover(
+                                bookDao = db.bookDao(),
+                                categoryDao = db.categoryDao(),
+                                onProgress = ::setSyncProgress,
+                                onSaveKoHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                                clippingDao = db.clippingDao(),
+                                onPendingDeviceDeletes = { companionPrefs.enqueuePendingDeviceBookDeletes(it) }
+                            )
+                            lastSafScanMs = System.currentTimeMillis()
                         }
                     }
-                    tr.fetchSettings()?.let { _settings.value = it }
+                    val cfg = _koSyncConfig.value
+                    val cachedMap = companionPrefs.loadCachedKoHashes()
+                    val tr = activeTransport()
+                    val res = repo.crossSyncAll(
+                        transport = tr,
+                        koConfig = cfg,
+                        cachedKoHashes = cachedMap,
+                        onSaveHash = { rel, h -> companionPrefs.saveCachedKoHash(rel, h) },
+                        lookupChapterFrac = ::getSavedReaderFracIfCurrent,
+                        booksCacheDir = booksCacheDir,
+                        localLibraryStore = localLibraryStore,
+                        drainPendingClipDeletes = ::drainPendingClipDeletes,
+                        lastBooksSig = companionPrefs.lastBooksSig,
+                        lastStateSig = companionPrefs.lastStateSig,
+                        lastClipSig = companionPrefs.lastClipSig,
+                        lastStatsSig = companionPrefs.lastStatsSig,
+                        companionDeviceId = companionPrefs.companionDeviceId,
+                        onBookSyncProgress = { done, total, title, eta ->
+                            _busyMessage.value = if (total > 1) "Syncing ($done/$total): $title" else title
+                            setSyncProgress(done, total, title, eta)
+                        }
+                    )
+                    if (res.deviceSynced) {
+                        _statsSummary.value = companionPrefs.loadCachedStatsSummary()
+                        tr.ping()?.let { st ->
+                            val syncNow = System.currentTimeMillis()
+                            val activeSt = st.copy(booksCount = res.booksCount)
+                            _deviceStatus.value = activeSt
+                            _lastSyncTs.value = syncNow
+                            companionPrefs.saveCachedDeviceStatus(activeSt, syncNow)
+                            if (st.booksSig.isNotBlank()) companionPrefs.lastBooksSig = st.booksSig
+                            if (st.stateSig.isNotBlank()) companionPrefs.lastStateSig = st.stateSig
+                            if (st.clipSig.isNotBlank()) companionPrefs.lastClipSig = st.clipSig
+                            if (st.statsSig.isNotBlank()) companionPrefs.lastStatsSig = st.statsSig
+                            if (st.syncRev > 0 && st.bootId > 0L) {
+                                companionPrefs.lastSyncRev = st.syncRev
+                                companionPrefs.lastBootId = st.bootId
+                            }
+                        }
+                        tr.fetchSettings()?.let {
+                            _settings.value = it
+                            companionPrefs.saveCachedSettings(it)
+                        }
+                    }
+                    val summary = buildString {
+                        if (res.deviceSynced) append("Device synced (${res.booksCount} books). ")
+                        append(res.serverNote)
+                    }
+                    _koSyncStatus.value = summary
+                    _toastMessage.value = summary
+                } finally {
+                    _busyMessage.value = null
+                    clearSyncProgress()
                 }
-                val summary = buildString {
-                    if (res.deviceSynced) append("Device synced (${res.booksCount} books). ")
-                    append(res.serverNote)
-                }
-                _koSyncStatus.value = summary
-                _toastMessage.value = summary
-            } finally {
-                _busyMessage.value = null
-                clearSyncProgress()
             }
         }
     }
@@ -1027,8 +1081,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun updateReaderHighlightNote(clip: ClippingEntity, note: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val nowSec = System.currentTimeMillis() / 1000L
-            db.clippingDao().insertAll(listOf(clip.copy(note = note.trim(), updatedTs = nowSec)))
-            _toastMessage.value = "Highlight note updated"
+            val trimmedNote = note.trim()
+            val cleanText = clip.text.replace('\r', ' ').replace('\n', ' ').replace('|', ' ').trim()
+            val pushed = if (_deviceStatus.value.connected) {
+                activeTransport().addClipping(
+                    bookRelPath = clip.bookRelPath,
+                    chapterIdx = clip.chapterIdx,
+                    pageIdx = clip.pageIdx,
+                    text = cleanText,
+                    note = trimmedNote,
+                    createdTs = nowSec
+                )
+            } else false
+            db.clippingDao().insertAll(
+                listOf(clip.copy(note = trimmedNote, updatedTs = nowSec, pendingSync = !pushed))
+            )
+            _toastMessage.value = if (pushed) "Highlight note updated & synced" else "Highlight note updated (will sync on connect)"
         }
     }
 
@@ -1041,6 +1109,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun getSavedReaderFracIfCurrent(relPath: String, ch: Int, pct: Int): Float? =
         companionPrefs.getSavedReaderFracIfCurrent(relPath, ch, pct)
 
+    /**
+     * E-reader is the primary reading device; phone reader is a preview device.
+     * Previewing on phone (`pushToDevice = false`) NEVER overwrites BookEntity progress or pushes
+     * over the e-reader. Only an explicit user push (`pushToDevice = true`) updates BookEntity and
+     * queues/pushes progress to the e-reader.
+     */
     fun updateReaderProgress(
         relPath: String,
         pct: Int,
@@ -1053,15 +1127,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             progressMutex.withLock {
                 val cur = db.bookDao().getByRelPath(relPath) ?: return@withLock
-                val nowSec = System.currentTimeMillis() / 1000L
                 val nextPct = pct.coerceIn(0, 100)
+                if (!pushToDevice) {
+                    if (chapterFrac != null && chapterIdx == cur.chapterIdx && nextPct == cur.progressPct) {
+                        companionPrefs.saveReaderPosition(relPath, chapterIdx, nextPct, pageIdx, chapterFrac)
+                    }
+                    return@withLock
+                }
+                val nowSec = System.currentTimeMillis() / 1000L
                 val nextFin = cur.finished || nextPct >= 100
                 val totalSec = cur.readingSeconds + addSeconds.coerceAtLeast(0L)
                 if (chapterFrac != null) {
                     companionPrefs.saveReaderPosition(relPath, chapterIdx, nextPct, pageIdx, chapterFrac)
                 }
                 var pending = true
-                if (pushToDevice && _deviceStatus.value.connected) {
+                if (_deviceStatus.value.connected) {
                     val pushed = activeTransport().pushBookProgress(
                         bookRelPath = relPath,
                         pct = nextPct,
@@ -1070,12 +1150,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         ts = nowSec,
                         readingSeconds = totalSec,
                         finished = nextFin,
-                        force = false,
+                        force = true,
                         chapterFrac = chapterFrac
                     )
                     if (pushed) pending = false
                 }
                 db.bookDao().updateProgress(relPath, nextPct, chapterIdx, pageIdx, totalSec, nextFin, nowSec, pending)
+                _toastMessage.value = if (!pending) {
+                    "Synced spot ($nextPct%) to e-reader"
+                } else {
+                    "Spot ($nextPct%) queued for next e-reader sync"
+                }
             }
         }
     }
@@ -1120,187 +1205,124 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         grayscale: Boolean
     ) {
         viewModelScope.launch {
-            _busyMessage.value = if (optimizeEpub) "Preparing & optimizing e-book..." else "Importing e-book..."
-            val ctx = getApplication<Application>()
-            val rawName = queryDisplayName(ctx, uri) ?: "book_${System.currentTimeMillis()}.epub"
-            val fileName = rawName.replace('\\', '/').substringAfterLast('/').replace("..", "_")
-                .ifBlank { "book_${System.currentTimeMillis()}.epub" }
-            val tmpIn = File(ctx.cacheDir, "in_${System.currentTimeMillis()}_$fileName")
-            val tmpOut = File(ctx.cacheDir, "opt_${System.currentTimeMillis()}_$fileName")
-            try {
-                runCatching {
-                withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
-                        tmpIn.outputStream().use { out -> inp.copyTo(out) }
-                    } ?: error("Unable to read selected file")
-                }
-
-                val isEpub = fileName.endsWith(".epub", ignoreCase = true)
-                var finalFile = tmpIn
-                var title = fileName.substringBeforeLast('.')
-                var author = "Unknown Author"
-                var series = ""
-                var genres = ""
-
-                if (isEpub && optimizeEpub) {
-                    val res = EpubOptimizer.optimizeEpub(
-                        tmpIn, tmpOut,
-                        EpubOptimizationOptions(
-                            downscaleImagesForEink = true,
-                            grayscaleImages = grayscale,
-                            stripEmbeddedFonts = stripFonts,
-                            overrideSeries = category.takeIf { it != "Uncategorized" }
-                        )
-                    )
-                    finalFile = res.outputFile
-                    title = res.probedTitle
-                    author = res.probedAuthor
-                    series = res.probedSeries
-                    genres = res.probedGenres
-                } else if (isEpub) {
-                    EpubOptimizer.probeMetaAndCover(tmpIn)?.let { meta ->
-                        if (meta.title.isNotBlank()) title = meta.title
-                        if (meta.author.isNotBlank()) author = meta.author
-                        if (meta.series.isNotBlank()) series = meta.series
-                        if (meta.genres.isNotBlank()) genres = meta.genres
-                    }
-                }
-
-                val finalCat = com.avocado.companion.engine.EpubOpfHelper.inferCategory(category, genres, series)
-                val subdir = if (finalCat == "Uncategorized" || finalCat.isBlank()) "" else finalCat.replace('/', '_')
-                val relPath = if (subdir.isBlank()) fileName else "$subdir/$fileName"
-                val localDest = File(booksCacheDir, relPath.replace("..", "_"))
-                withContext(Dispatchers.IO) {
-                    localDest.parentFile?.mkdirs()
-                    finalFile.copyTo(localDest, overwrite = true)
-                }
-
-                val partialMd5 = withContext(Dispatchers.IO) { TsvSyncCodec.koreaderPartialMd5(localDest) }
-                if (partialMd5.isNotBlank()) companionPrefs.saveCachedKoHash(relPath, partialMd5)
-
-                var onDevice = false
-                var msg = "Saved locally (will auto-sync to e-reader when connected)"
-                if (_deviceStatus.value.connected) {
-                    _busyMessage.value = "Syncing $fileName to e-reader..."
-                    val tr = activeTransport()
-                    val (ok, upMsg) = tr.uploadFile("books", subdir, fileName, localDest)
-                    if (ok) {
-                        onDevice = true
-                        msg = "Sent & cached for reading: $upMsg"
-                    } else {
-                        msg = "Saved locally · upload queued ($upMsg)"
-                    }
-                }
-                val hash = TsvSyncCodec.fnv1a64FilenameHex(relPath)
-                val inserted = BookEntity(
-                    relPath = relPath,
-                    fileName = fileName,
-                    title = title,
-                    author = author,
-                    category = finalCat,
-                    series = series,
-                    genresCsv = genres,
-                    sizeBytes = localDest.length(),
-                    bookHash = hash,
-                    onDevice = onDevice,
-                    localFilePath = localDest.absolutePath,
-                    pendingUploadToDevice = !onDevice,
-                    updatedTs = System.currentTimeMillis() / 1000L
-                )
-                db.bookDao().upsert(inserted)
-                localLibraryStore.saveBookAndMetadata(inserted, localDest)
-                if (finalCat.isNotBlank()) {
-                    db.categoryDao().upsert(CategoryEntity(name = finalCat, isSeries = series.isNotBlank() && finalCat == series))
-                }
-                if (onDevice) {
-                    val tr = activeTransport()
-                    tr.pushCategories(db.bookDao().getAll())
-                }
-                _toastMessage.value = msg
-            }.onFailure {
-                _toastMessage.value = "Error: ${it.message}"
-            }
-            } finally {
-                tmpIn.delete()
-                tmpOut.delete()
-                _busyMessage.value = null
-            }
+            libraryImportManager.sendBookWithOptimization(
+                uri = uri,
+                category = category,
+                optimizeEpub = optimizeEpub,
+                stripFonts = stripFonts,
+                grayscale = grayscale,
+                isConnected = _deviceStatus.value.connected,
+                onBusy = { _busyMessage.value = it },
+                onToast = { _toastMessage.value = it }
+            )
         }
     }
 
     fun sendOptimizedWallpaper(uri: Uri, activateNow: Boolean) {
         viewModelScope.launch {
-            _busyMessage.value = "Optimizing sleep screen (684×1216 E-Ink)..."
-            val ctx = getApplication<Application>()
-            val rawName = (queryDisplayName(ctx, uri) ?: "sleep_${System.currentTimeMillis()}.jpg")
-                .substringBeforeLast('.') + ".jpg"
-            val tmpSrc = File(ctx.cacheDir, "src_$rawName")
-            val tmpFile = File(ctx.cacheDir, rawName)
             try {
-                withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
-                        tmpSrc.outputStream().use { out -> inp.copyTo(out) }
-                    } ?: error("Cannot read image")
-                }
-                val optBytes = EpubOptimizer.optimizeWallpaperFileForEink(tmpSrc, isPng = false)
-                withContext(Dispatchers.IO) { tmpFile.writeBytes(optBytes) }
-                val tr = activeTransport()
-                val (ok, msg) = tr.uploadFile("wallpapers", "", rawName, tmpFile)
-                if (ok && activateNow) {
-                    tr.saveSettings(mapOf("selected_wallpaper" to rawName, "sleep_style" to "1"))
-                }
-                _settings.value = tr.fetchSettings()
-                _toastMessage.value = if (ok) "Sleep screen uploaded: $rawName" else "Upload failed: $msg"
+                mediaManager.sendOptimizedWallpaper(
+                    uri = uri,
+                    activateNow = activateNow,
+                    isConnected = _deviceStatus.value.connected,
+                    onBusy = { _busyMessage.value = it },
+                    onSettingsUpdated = {
+                        _settings.value = it
+                        companionPrefs.saveCachedSettings(it)
+                    },
+                    onRefreshWallpapers = ::loadWallpapers,
+                    onToast = { _toastMessage.value = it }
+                )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                _toastMessage.value = "Wallpaper error: ${t.message}"
-            } finally {
-                tmpSrc.delete()
-                tmpFile.delete()
                 _busyMessage.value = null
+                _toastMessage.value = "Wallpaper error: ${t.message}"
             }
         }
     }
 
     fun uploadGenericAsset(uri: Uri, dest: String) {
         viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val name = queryDisplayName(ctx, uri) ?: "asset_${System.currentTimeMillis()}"
-            _busyMessage.value = "Uploading $name to /$dest/..."
-            val tmpFile = File(ctx.cacheDir, name)
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    ctx.contentResolver.openInputStream(uri)?.use { inp ->
-                        tmpFile.outputStream().use { out -> inp.copyTo(out) }
-                    } ?: error("Cannot open file")
-                }
-                val tr = activeTransport()
-                val (ok, msg) = tr.uploadFile(dest, "", name, tmpFile)
-                _settings.value = tr.fetchSettings()
-                _toastMessage.value = if (ok) "Uploaded $name" else "Failed: $msg"
-            }.onFailure {
-                _toastMessage.value = "Upload error: ${it.message}"
-            }
-            tmpFile.delete()
-            _busyMessage.value = null
+            mediaManager.uploadGenericAsset(
+                uri = uri,
+                dest = dest,
+                onBusy = { _busyMessage.value = it },
+                onSettingsUpdated = {
+                    _settings.value = it
+                    companionPrefs.saveCachedSettings(it)
+                },
+                onRefreshWallpapers = ::loadWallpapers,
+                onRefreshScreenshots = ::loadScreenshots,
+                onToast = { _toastMessage.value = it }
+            )
         }
     }
 
     fun applyDeviceSettings(pairs: Map<String, String>) {
         viewModelScope.launch {
+            val prev = _settings.value
+            val optimistic = prev?.let { mergeSettingsOptimistically(it, pairs) }
+            if (optimistic != null) {
+                _settings.value = optimistic
+                companionPrefs.saveCachedSettings(optimistic)
+            }
             val tr = activeTransport()
             val ok = tr.saveSettings(pairs)
-            if (ok) _settings.value = tr.fetchSettings()
-            _toastMessage.value = if (ok) "Settings applied to Metalio E-Ink 4 Plus" else "Settings require Wi-Fi connection"
+            if (ok) {
+                delay(250L)
+                tr.fetchSettings()?.let { latest ->
+                    _settings.value = latest
+                    companionPrefs.saveCachedSettings(latest)
+                }
+                _toastMessage.value = "Settings applied to Metalio E-Ink 4 Plus"
+            } else {
+                if (prev != null) {
+                    _settings.value = prev
+                    companionPrefs.saveCachedSettings(prev)
+                }
+                _toastMessage.value = "Could not apply settings — check e-reader connection"
+            }
         }
+    }
+
+    private fun mergeSettingsOptimistically(cur: DeviceSettingsSnapshot, pairs: Map<String, String>): DeviceSettingsSnapshot {
+        fun boolVal(key: String, fallback: Boolean): Boolean =
+            pairs[key]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: fallback
+        fun intVal(key: String, fallback: Int): Int =
+            pairs[key]?.toIntOrNull() ?: fallback
+        fun strVal(key: String, fallback: String): String =
+            pairs[key] ?: fallback
+        return cur.copy(
+            flEnabled = boolVal("fl_enabled", cur.flEnabled),
+            flBrightness = intVal("fl_brightness", cur.flBrightness),
+            flWarmth = intVal("fl_warmth", cur.flWarmth),
+            refreshMode = intVal("refresh_mode", cur.refreshMode),
+            fullRefreshInterval = intVal("full_refresh_interval", cur.fullRefreshInterval),
+            sleepStyle = intVal("sleep_style", cur.sleepStyle),
+            selectedWallpaper = strVal("selected_wallpaper", cur.selectedWallpaper),
+            lockShowClock = boolVal("lock_show_clock", cur.lockShowClock),
+            lockShowProgress = boolVal("lock_show_progress", cur.lockShowProgress),
+            lockShowOwner = boolVal("lock_show_owner", cur.lockShowOwner),
+            lockShowBattery = boolVal("lock_show_battery", cur.lockShowBattery),
+            ownerName = strVal("owner_name", cur.ownerName),
+            ownerContact = strVal("owner_contact", cur.ownerContact),
+            ownerMessage = strVal("owner_message", cur.ownerMessage),
+            readingFont = strVal("reading_font", cur.readingFont),
+            uiFont = strVal("ui_font", cur.uiFont),
+            dailyGoalMin = intVal("daily_goal_min", cur.dailyGoalMin),
+            yearlyBookGoal = intVal("yearly_book_goal", cur.yearlyBookGoal),
+            standbyMin = intVal("standby_min", cur.standbyMin),
+            poweroffMin = intVal("poweroff_min", cur.poweroffMin),
+            faceDownSleep = boolVal("face_down_sleep", cur.faceDownSleep),
+            cpuMode = intVal("cpu_mode", cur.cpuMode)
+        )
     }
 
     fun loadFs(root: String, dir: String) {
         viewModelScope.launch {
-            val (items, folders) = activeTransport().listFs(root, dir)
+            val (items, _) = activeTransport().listFs(root, dir)
             _fsItems.value = items.sortedWith(compareByDescending<RemoteFsItem> { it.isDir }.thenBy { it.name.lowercase() })
-            _fsFolders.value = folders
         }
     }
 
@@ -1327,14 +1349,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearLocalMediaCache() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val ctx = getApplication<Application>()
-            File(ctx.filesDir, "media_cache").deleteRecursively()
-            File(ctx.filesDir, "book_covers").deleteRecursively()
-            val all = db.bookDao().getAll()
-            if (all.isNotEmpty()) {
-                db.bookDao().upsertAll(all.map { it.copy(localCoverPath = "") })
-            }
+        viewModelScope.launch {
+            mediaManager.clearLocalMediaCache(db.bookDao())
             _toastMessage.value = "Cleared local cover & media cache"
         }
     }
@@ -1344,49 +1360,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         loadScreenshots()
     }
 
-    suspend fun loadMediaPreviewBitmap(root: String, fileName: String, forceRefresh: Boolean = false): ImageBitmap? {
-        val ctx = getApplication<Application>()
-        return MediaImageDecoder.loadOrDecode(ctx, "${root}_$fileName", forceRefresh) {
-            activeTransport().downloadFsBytes(root, fileName)
-        }
-    }
+    suspend fun loadMediaPreviewBitmap(
+        root: String,
+        fileName: String,
+        sizeHintKb: Long = 0L,
+        maxDim: Int = 720,
+        forceRefresh: Boolean = false
+    ): ImageBitmap? = mediaManager.loadMediaPreviewBitmap(
+        root = root,
+        fileName = fileName,
+        sizeHintKb = sizeHintKb,
+        maxDim = maxDim,
+        forceRefresh = forceRefresh
+    )
 
     fun saveImageToPhoneGallery(root: String, fileName: String, onSavedUri: ((Uri) -> Unit)? = null) {
         viewModelScope.launch {
-            _busyMessage.value = "Saving $fileName to Phone Gallery..."
-            val ctx = getApplication<Application>()
-            val bytes = activeTransport().downloadFsBytes(root, fileName)
-            if (bytes == null || bytes.isEmpty()) {
-                _busyMessage.value = null
-                _toastMessage.value = "Failed to download $fileName"
-                return@launch
-            }
-            val savedUri = withContext(Dispatchers.IO) {
-                runCatching {
-                    val lower = fileName.lowercase()
-                    val mime = when {
-                        lower.endsWith(".png") -> "image/png"
-                        lower.endsWith(".bmp") -> "image/bmp"
-                        else -> "image/jpeg"
-                    }
-                    val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime)
-                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_PICTURES}/AvocadoCompanion")
-                    }
-                    val uri = ctx.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                        ?: return@runCatching null
-                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    uri
-                }.getOrNull()
-            }
-            _busyMessage.value = null
-            if (savedUri != null) {
-                _toastMessage.value = "Saved to Pictures/AvocadoCompanion/$fileName"
-                onSavedUri?.invoke(savedUri)
-            } else {
-                _toastMessage.value = "Failed saving image to MediaStore"
-            }
+            mediaManager.saveImageToPhoneGallery(
+                root = root,
+                fileName = fileName,
+                onBusy = { _busyMessage.value = it },
+                onToast = { _toastMessage.value = it },
+                onSavedUri = onSavedUri
+            )
+        }
+    }
+
+    fun downloadFsFileToPhone(root: String, remotePath: String) {
+        viewModelScope.launch {
+            mediaManager.saveFileToDownloads(
+                root = root,
+                remotePath = remotePath,
+                onBusy = { _busyMessage.value = it },
+                onToast = { _toastMessage.value = it }
+            )
         }
     }
 
@@ -1397,7 +1404,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 MediaImageDecoder.evict(getApplication(), "${root}_$fileName")
                 if (root == "screenshots") loadScreenshots()
                 if (root == "wallpapers") loadWallpapers()
-                _settings.value = tr.fetchSettings()
+                delay(200L)
+                tr.fetchSettings()?.let {
+                    _settings.value = it
+                    companionPrefs.saveCachedSettings(it)
+                }
                 _toastMessage.value = "Deleted $fileName"
             } else {
                 _toastMessage.value = "Failed to delete $fileName"
@@ -1426,12 +1437,4 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun exportClippingsText(list: List<ClippingEntity>): String = TsvSyncCodec.formatMyClippingsTxt(list)
-
-    private fun queryDisplayName(ctx: Context, uri: Uri): String? =
-        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (!c.moveToFirst()) return@use null
-            val raw = c.getString(0)?.trim().orEmpty()
-            val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
-            leaf.replace(Regex("[^a-zA-Z0-9._ -]"), "_").takeIf { it.isNotBlank() && it != "." && it != ".." }
-        }
 }

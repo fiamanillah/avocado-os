@@ -42,6 +42,7 @@ public:
     void set_display_frozen(bool frozen) override;
     void set_preserve_sleep_on_poweroff(bool preserve) override;
     void set_reader_aa_mode(bool on) override;
+    void set_page_image_role(void* lv_img, bool grayscale_aa, bool has_illustration = false) override;
     void set_full_refresh_interval(uint8_t n) override;
     void set_display_inverted(bool inv) override;
     bool display_inverted() const override;
@@ -164,7 +165,8 @@ public:
 
     // SD-card RISC-V ELF plugins
     void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
-                          const void* icon_sm = nullptr) override;
+                          const void* icon_sm = nullptr, const void* xl = nullptr,
+                          const void* icon_lg = nullptr) override;
     void set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) override;
     bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,
                        std::string* err_out = nullptr) override;

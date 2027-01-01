@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1618,6 +1619,175 @@ static void test_datetime_footnote_back_and_lock_icon() {
     TEST_CHECK(find_lbl(lv_screen_active(), "Open a book from Library.") == nullptr);
 }
 
+static void test_highlight_reflow_and_white_screen_guards() {
+    namespace fs = std::filesystem;
+    avocado::test::TempDir tmp("avocado_test_hl_reflow");
+    fs::create_directories(tmp.path() / "fonts");
+    if (fs::exists("simulator/sim_sdcard/fonts/UnifiedReader-AllInOne.ttf")) {
+        fs::copy_file("simulator/sim_sdcard/fonts/UnifiedReader-AllInOne.ttf",
+                      tmp.path() / "fonts/UnifiedReader-AllInOne.ttf");
+    }
+    if (fs::exists("assets/fonts/NotoSerif-Regular.ttf")) {
+        fs::copy_file("assets/fonts/NotoSerif-Regular.ttf",
+                      tmp.path() / "fonts/NotoSerif-Regular.ttf");
+    }
+
+    // 1. White-screen guard A: missing/corrupt fonts either fall back to a readable font (with laid-out words)
+    //    or show an explicit diagnostic label rather than a blank white page.
+    {
+        avocado::test::TempDir nofont_tmp("avocado_test_nofont");
+        nofont_tmp.write_file("fonts/UnifiedReader-AllInOne.ttf", "corrupt_font_header");
+        const std::string p = make_sample_txt_book(nofont_tmp, "books/NoFont.txt");
+        struct CwdGuard {
+            fs::path prev;
+            explicit CwdGuard(const fs::path& next) : prev(fs::current_path()) { fs::current_path(next); }
+            ~CwdGuard() { fs::current_path(prev); }
+        } cwd_guard(nofont_tmp.path());
+        reset_lvgl_layers();
+        CountingHal hal(nofont_tmp.str());
+        avocado::AvocadoApp app(hal);
+        app.init();
+        TEST_CHECK(app.open_book_path(p, false));
+        TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+        auto find_substr = [&](lv_obj_t* root, const char* needle) -> bool {
+            std::vector<lv_obj_t*> st{root};
+            while (!st.empty()) {
+                lv_obj_t* o = st.back(); st.pop_back();
+                if (lv_obj_check_type(o, &lv_label_class)) {
+                    const char* t = lv_label_get_text(o);
+                    if (t && std::string(t).find(needle) != std::string::npos) return true;
+                }
+                for (uint32_t i = 0; i < lv_obj_get_child_count(o); ++i) st.push_back(lv_obj_get_child(o, i));
+            }
+            return false;
+        };
+        if (app.renderer_has_fonts_for_test()) {
+            TEST_CHECK(app.reader_word_count() > 0);
+        } else {
+            TEST_CHECK(find_substr(lv_screen_active(), "No readable font"));
+        }
+    }
+
+    // 2. Highlight anchors stay on the exact highlighted words across font-size increases & decreases,
+    //    repagination stays on the active paragraph, and jumping to the clipping opens the new page!
+    if (!fs::exists(tmp.path() / "fonts/NotoSerif-Regular.ttf")) return;
+    std::string body_txt;
+    for (int i = 0; i < 65; ++i) {
+        body_txt += "Paragraph number " + std::to_string(i) + " contains distinctive token_marker_" +
+                    std::to_string(i) + " for exact highlight tracking across font changes.\n\n";
+    }
+    const std::string book_path = (tmp.path() / "books/ReflowBook.txt").string();
+    tmp.write_file("books/ReflowBook.txt", body_txt);
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+    TEST_CHECK(app.open_book_path(book_path, false));
+
+    // Advance several pages then highlight 2 distinctive words
+    app.jump_to_anchor(0, 12, false);
+    const int nwords = app.reader_word_count();
+    TEST_CHECK(nwords >= 6);
+    int wlo = 1, whi = 3;
+    app.select_reader_word_at(wlo, false);
+    app.select_reader_word_at(whi, true);
+    const std::string expected_hl = app.selected_reader_text();
+    TEST_CHECK(!expected_hl.empty());
+    app.reader_highlight_selection_for_test();
+    TEST_CHECK(!app.book_progress_for_test().highlights.empty());
+    const auto hl = app.book_progress_for_test().highlights[0];
+    TEST_CHECK(hl.start_para >= 0 && hl.end_para >= hl.start_para);
+    const int orig_page = app.reader_page_for_test();
+
+    // Increase font size markedly so chapter reflows onto later pages
+    app.set_reading_font_size_for_test(40);
+    app.reader_repaginate_for_test(true);
+    const int big_page = app.reader_page_for_test();
+    TEST_CHECK(big_page >= orig_page);
+
+    // Jump away to page 0, then jump to clipping: MUST land on the reflowed big_page with matching words highlighted!
+    app.jump_to_chapter(0, 0);
+    TEST_CHECK(app.reader_page_for_test() == 0);
+    app.jump_to_clipping_in_reader(hl.chapter_idx, hl.page_idx, hl.text, hl.start_para, hl.start_para_word);
+    TEST_CHECK(app.reader_page_for_test() == big_page || std::abs(app.reader_page_for_test() - big_page) <= 1);
+    const auto ranges_big = app.reader_page_highlight_ranges_for_test();
+    TEST_CHECK(!ranges_big.empty());
+    app.select_reader_word_at(ranges_big[0].first, false);
+    app.select_reader_word_at(ranges_big[0].second, true);
+    TEST_CHECK(app.selected_reader_text() == expected_hl);
+    app.clear_reader_selection();
+
+    // Now decrease font size back down and verify highlight still highlights the exact same words!
+    app.set_reading_font_size_for_test(18);
+    app.reader_repaginate_for_test(true);
+    const auto ranges_small = app.reader_page_highlight_ranges_for_test();
+    TEST_CHECK(!ranges_small.empty());
+    app.select_reader_word_at(ranges_small[0].first, false);
+    app.select_reader_word_at(ranges_small[0].second, true);
+    TEST_CHECK(app.selected_reader_text() == expected_hl);
+
+    // 3. White-screen guard B: EPUB starting with blank cover/half-title HTML skips directly to readable chapter!
+    std::string skip_epub = (tmp.path() / "books/BlankCover.epub").string();
+    {
+        auto wr16 = [](std::string& b, uint16_t v) {
+            b.push_back(static_cast<char>(v & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto wr32 = [](std::string& b, uint32_t v) {
+            for (int s = 0; s < 32; s += 8) b.push_back(static_cast<char>((v >> s) & 0xFF));
+        };
+        std::vector<std::pair<std::string, std::string>> entries = {
+            {"mimetype", "application/epub+zip"},
+            {"META-INF/container.xml",
+             "<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles>"
+             "<rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>"},
+            {"OEBPS/content.opf",
+             "<package><metadata><dc:title>Blank Lead</dc:title></metadata><manifest>"
+             "<item id=\"c0\" href=\"cover.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "<item id=\"c1\" href=\"blank.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "<item id=\"c2\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "</manifest><spine><itemref idref=\"c0\"/><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>"},
+            {"OEBPS/cover.xhtml", "<html><body><svg/></body></html>"},
+            {"OEBPS/blank.xhtml", "<html><body><!-- only comment --></body></html>"},
+            {"OEBPS/ch1.xhtml", "<html><body><p>Actual chapter opening text renders immediately.</p></body></html>"},
+        };
+        std::string zb, cd;
+        uint16_t cnt = 0;
+        for (const auto& [name, data] : entries) {
+            uint32_t lho = static_cast<uint32_t>(zb.size());
+            zb += "PK\x03\x04";
+            wr16(zb, 20); wr16(zb, 0); wr16(zb, 0); wr16(zb, 0); wr16(zb, 0);
+            wr32(zb, 0);
+            wr32(zb, static_cast<uint32_t>(data.size()));
+            wr32(zb, static_cast<uint32_t>(data.size()));
+            wr16(zb, static_cast<uint16_t>(name.size()));
+            wr16(zb, 0);
+            zb += name + data;
+            cd += "PK\x01\x02";
+            wr16(cd, 20); wr16(cd, 20); wr16(cd, 0); wr16(cd, 0);
+            wr16(cd, 0); wr16(cd, 0); wr32(cd, 0);
+            wr32(cd, static_cast<uint32_t>(data.size()));
+            wr32(cd, static_cast<uint32_t>(data.size()));
+            wr16(cd, static_cast<uint16_t>(name.size()));
+            wr16(cd, 0); wr16(cd, 0); wr16(cd, 0); wr16(cd, 0);
+            wr32(cd, 0); wr32(cd, lho);
+            cd += name;
+            ++cnt;
+        }
+        uint32_t cd_off = static_cast<uint32_t>(zb.size());
+        zb += cd + "PK\x05\x06";
+        wr16(zb, 0); wr16(zb, 0); wr16(zb, cnt); wr16(zb, cnt);
+        wr32(zb, static_cast<uint32_t>(cd.size()));
+        wr32(zb, cd_off); wr16(zb, 0);
+        std::ofstream ef(skip_epub, std::ios::binary);
+        ef.write(zb.data(), static_cast<std::streamsize>(zb.size()));
+    }
+    TEST_CHECK(app.open_book_path(skip_epub, false));
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    TEST_CHECK(app.reader_word_count() >= 5);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1645,6 +1815,7 @@ int main() {
     TEST_CASE("plugin_prompt_and_error_recovery", test_plugin_prompt_and_error_recovery);
     TEST_CASE("drawer_customize_swipes_and_cleanup", test_drawer_customize_swipes_and_cleanup);
     TEST_CASE("datetime_footnote_back_and_lock_icon", test_datetime_footnote_back_and_lock_icon);
+    TEST_CASE("highlight_reflow_and_white_screen_guards", test_highlight_reflow_and_white_screen_guards);
 
     reset_lvgl_layers();
     lv_deinit();

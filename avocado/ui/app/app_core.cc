@@ -273,6 +273,12 @@ void AvocadoApp::flush_pending_saves(bool force) {
         (force || static_cast<int32_t>(last_tick_ms_ - config_dirty_ms_) >= 800)) {
         save_config_now();
     }
+    if (vocab_dirty_ &&
+        (force || static_cast<int32_t>(last_tick_ms_ - vocab_dirty_ms_) >= 1500)) {
+        vocab_dirty_ = false;
+        vocab_dirty_ms_ = 0;
+        vocab_store_.save();
+    }
     if (stats_store_.is_dirty() &&
         (force || static_cast<int32_t>(last_tick_ms_ - stats_dirty_ms_) >= 5000)) {
         std::unique_lock<std::mutex> clk(companion_mu_, std::defer_lock);
@@ -444,32 +450,40 @@ void AvocadoApp::tick(uint32_t now_ms) {
         }
     }
 
-    // Styled Loading Screen (Library, Audiobooks, Storage, OTA)
+    // Shared deferred frame wait for Styled Loading & BookLoading screens.
+    auto poll_deferred_load = [&](bool active, uint32_t& started_ms, uint32_t wait_ms, auto&& action) -> bool {
+        if (!active) return false;
+        if (started_ms == 0) {
+            started_ms = now_ms;
+            return false;
+        }
+        if (now_ms >= started_ms + wait_ms && !hal_.epd_busy()) {
+            action();
+            return true;
+        }
+        return false;
+    };
     if (screen_ == ScreenId::Loading && loading_task_) {
-        if (loading_started_ms_ == 0) {
-            loading_started_ms_ = now_ms;
-        } else if (now_ms >= loading_started_ms_ + 50u && !hal_.epd_busy()) {
-            auto fn = std::move(loading_task_);
-            loading_task_ = nullptr;
-            fn();
+        if (poll_deferred_load(true, loading_started_ms_, 50u, [&]() {
+                auto fn = std::move(loading_task_);
+                loading_task_ = nullptr;
+                fn();
+            })) {
             return;
         }
     }
-
-    // Styled Book Loading Screen: let LVGL commit 1 full frame, then open + paginate + pre-cache Page 2.
     if (screen_ == ScreenId::BookLoading && pending_open_book_active_) {
-        if (pending_open_book_started_ms_ == 0) {
-            pending_open_book_started_ms_ = now_ms;
-        } else if (now_ms >= pending_open_book_started_ms_ + 40u && !hal_.epd_busy()) {
-            pending_open_book_active_ = false;
-            std::string target = pending_open_book_path_;
-            if (!open_book_path(target)) {
-                if (reader_orient_ != 0) {
-                    reader_orient_ = 0;
-                    hal_.set_display_orient(0);
+        if (poll_deferred_load(true, pending_open_book_started_ms_, 40u, [&]() {
+                pending_open_book_active_ = false;
+                std::string target = pending_open_book_path_;
+                if (!open_book_path(target)) {
+                    if (reader_orient_ != 0) {
+                        reader_orient_ = 0;
+                        hal_.set_display_orient(0);
+                    }
+                    show_screen(ScreenId::Library, -1, false);
                 }
-                show_screen(ScreenId::Library, -1, false);
-            }
+            })) {
             return;
         }
     }
@@ -957,7 +971,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
             for (int off : kOffsets) {
                 const int tp = cur_page_ + off;
                 if (tp < 0 || tp >= n_pages) continue;
-                if (chapter_page_has_highlight(cur_chapter_, tp)) continue;
+                if (page_has_highlights(cur_chapter_, tp, &cur_pages_[static_cast<size_t>(tp)], &cur_paragraphs_)) continue;
                 if (find_page_cache_slot(cur_chapter_, tp) < 0) {
                     target_pg = tp;
                     break;
@@ -993,7 +1007,8 @@ void AvocadoApp::tick(uint32_t now_ms) {
                         preloaded_chapter_page0_ready_ = true;
                     }
                 } else if (!preloaded_chapter_pages_.empty() &&
-                           find_page_cache_slot(next_ch, 0) < 0 && !chapter_page_has_highlight(next_ch, 0)) {
+                           find_page_cache_slot(next_ch, 0) < 0 &&
+                           !page_has_highlights(next_ch, 0, &preloaded_chapter_pages_[0], &preloaded_chapter_paras_)) {
                     const int victim = find_page_cache_victim(cur_chapter_, false);
                     if (victim >= 0 &&
                         renderer_.render_page_to_buffer(preloaded_chapter_pages_[0],
@@ -1074,7 +1089,7 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
     // Wake cleanly at the exact next minute boundary while awake (zero idle 500 ms polling).
     const uint32_t sec = static_cast<uint32_t>(std::clamp(last_clock_sec_, 0, 59));
     uint32_t wait_ms = (60u - sec) * 1000u + 50u;
-    if (progress_dirty_ || config_dirty_ || keys_dirty_ || stats_store_.is_dirty() ||
+    if (progress_dirty_ || config_dirty_ || keys_dirty_ || vocab_dirty_ || stats_store_.is_dirty() ||
         clippings_dirty_ || my_clippings_dirty_.load(std::memory_order_relaxed)) {
         wait_ms = std::min<uint32_t>(wait_ms, 500u);
     }

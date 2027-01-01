@@ -28,15 +28,7 @@ jobs:
           target: esp32s31
           command: |
             ./firmware/tools/build_firmware.sh
-            RISCV_CC=$(which riscv32-esp-elf-gcc) make -C plugins/calculator
-            cp plugins/calculator/app.elf build-fw/out/calculator-app.elf
-            python3 -c '
-import hashlib, json, pathlib
-digest = hashlib.sha256(pathlib.Path("build-fw/out/calculator-app.elf").read_bytes()).hexdigest()
-m = json.loads(pathlib.Path("plugins/calculator/manifest.json").read_text())
-m["sha256"] = digest
-pathlib.Path("build-fw/out/calculator-manifest.json").write_text(json.dumps(m, indent=2) + "\n")
-'
+            git checkout -- plugins/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -44,10 +36,17 @@ pathlib.Path("build-fw/out/calculator-manifest.json").write_text(json.dumps(m, i
           path: |
             build-fw/out/avocado-app-*.bin
             build-fw/out/avocado-full-*.bin
+            build-fw/out/bootloader.bin
+            build-fw/out/partition-table.bin
+            build-fw/out/ota_data_initial.bin
+            build-fw/out/resources.bin
+            build-fw/out/font.fontpack
             build-fw/out/manifest.json
             build-fw/out/SHA256SUMS.txt
             build-fw/out/calculator-app.elf
             build-fw/out/calculator-manifest.json
+            build-fw/out/tasks-app.elf
+            build-fw/out/tasks-manifest.json
 
   build-companion:
     runs-on: ubuntu-latest

@@ -193,6 +193,7 @@ void AvocadoApp::free_icon_fonts() {
     del(font_icon_md_);
     del(font_icon_lg_);
     del(font_icon_back_);
+    del(font_icon_xl_);
 }
 
 void AvocadoApp::reload_icon_fonts() {
@@ -220,6 +221,7 @@ void AvocadoApp::reload_icon_fonts() {
     font_icon_md_ = load_icon(34);
     font_icon_lg_ = load_icon(40);
     font_icon_back_ = load_icon(44);
+    font_icon_xl_ = load_icon(52);
 }
 
 std::string AvocadoApp::resolve_font_file(const std::string& filename) const {
@@ -483,14 +485,36 @@ void AvocadoApp::configure_page_renderer() {
                                       ? book_prog_.fmt.reading_font
                                       : cfg_.reading_font;
     rs.primary_font_path = resolve_font_file(want_font);
-    if (rs.primary_font_path.empty()) rs.primary_font_path = resolved_unified_font_;
-    if (rs.primary_font_path.empty()) rs.primary_font_path = resolved_noto_serif_font_;
-    if (rs.primary_font_path.empty()) rs.primary_font_path = resolved_noto_sans_font_;
+    if (!regular_file_exists(rs.primary_font_path)) rs.primary_font_path = resolved_unified_font_;
+    if (!regular_file_exists(rs.primary_font_path)) rs.primary_font_path = resolved_noto_serif_font_;
+    if (!regular_file_exists(rs.primary_font_path)) rs.primary_font_path = resolved_noto_sans_font_;
+    if (!regular_file_exists(rs.primary_font_path)) {
+        invalidate_font_cache();
+        script_fonts_probed_ = false;
+        const auto& avail = get_font_entries();
+        if (!avail.empty() && regular_file_exists(avail[0].full_path)) {
+            rs.primary_font_path = avail[0].full_path;
+        }
+    }
 
     // Centralized OpenType multi-script fallback chain
     rs.fallback_font_paths = build_script_fallback_fonts(rs.primary_font_path);
+    for (const auto& fe : get_font_entries()) {
+        if (fe.full_path != rs.primary_font_path &&
+            std::find(rs.fallback_font_paths.begin(), rs.fallback_font_paths.end(), fe.full_path) ==
+                rs.fallback_font_paths.end()) {
+            rs.fallback_font_paths.push_back(fe.full_path);
+        }
+    }
 
-    renderer_.configure(rs);
+    if (!renderer_.configure(rs) && !rs.fallback_font_paths.empty()) {
+        // Primary font failed FreeType load; try every fallback font directly as primary.
+        for (const auto& fb : rs.fallback_font_paths) {
+            if (!regular_file_exists(fb)) continue;
+            rs.primary_font_path = fb;
+            if (renderer_.configure(rs)) break;
+        }
+    }
 }
 
 void AvocadoApp::init_global_chrome() {

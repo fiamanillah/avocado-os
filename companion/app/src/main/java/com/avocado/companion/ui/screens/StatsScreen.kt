@@ -63,20 +63,44 @@ private data class GenreStat(val genre: String, val bookCount: Int, val hours: F
 @Composable
 fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<DailyStatEntity>) {
     val statsByDate = remember(dailyStats) { dailyStats.associateBy { it.dateKey } }
-    val today = remember { LocalDate.now() }
+    val statsSummary by vm.statsSummary.collectAsState()
+    val lastSyncTs by vm.lastSyncTs.collectAsState()
+    val today = remember(lastSyncTs, dailyStats.size) { LocalDate.now() }
     var selectedDay by remember(today, statsByDate) { mutableStateOf(today to statsByDate[today.toString()]) }
     var chartTab by remember { mutableIntStateOf(0) } // 0 = Pages, 1 = Minutes
 
-    val totalMinutes = remember(dailyStats) { dailyStats.sumOf { it.minutes } }
-    val totalPages = remember(dailyStats) { dailyStats.sumOf { it.pages } }
-    val finishedBooks = remember(books) { books.count { it.finished || it.progressPct >= 100 } }
-    val readingBooks = remember(books) { books.count { !it.finished && it.progressPct > 0 } }
-    val activeDays = remember(dailyStats) { dailyStats.count { it.minutes > 0 || it.pages > 0 } }
     val settings by vm.settings.collectAsState()
-    val dailyGoal = settings?.dailyGoalMin ?: 30
-    val yearlyGoal = settings?.yearlyBookGoal ?: 24
+    val dailyGoal = (statsSummary?.dailyGoalMin ?: settings?.dailyGoalMin ?: 30).coerceAtLeast(1)
+    val yearlyGoal = (statsSummary?.yearlyBookGoal ?: settings?.yearlyBookGoal ?: 24).coerceAtLeast(1)
 
-    val (curStreak, bestStreak) = remember(statsByDate, today) {
+    val computedTotalMinutes = remember(dailyStats) { dailyStats.sumOf { it.minutes } }
+    val computedTotalPages = remember(dailyStats) { dailyStats.sumOf { it.pages } }
+    val totalMinutes = statsSummary?.totalMinutes?.takeIf { it > 0 } ?: computedTotalMinutes
+    val totalPages = statsSummary?.totalPages?.takeIf { it > 0 } ?: computedTotalPages
+    val computedFinishedBooks = remember(books) { books.count { it.finished || it.progressPct >= 100 } }
+    val finishedYear = statsSummary?.booksFinishedYear?.takeIf { it > 0 } ?: computedFinishedBooks
+    val readingBooks = remember(books) { books.count { !it.finished && it.progressPct > 0 } }
+    val activeDays = statsSummary?.activeDays?.takeIf { it > 0 }
+        ?: remember(dailyStats) { dailyStats.count { it.minutes > 0 || it.pages > 0 } }
+
+    val rolling7dStats = remember(statsByDate, today) {
+        var mins = 0
+        var pgs = 0
+        for (offset in 0..6) {
+            val r = statsByDate[today.minusDays(offset.toLong()).toString()]
+            if (r != null) {
+                mins += r.minutes
+                pgs += r.pages
+            }
+        }
+        mins to pgs
+    }
+    val todayMinutes = statsSummary?.todayMinutes?.takeIf { statsByDate[today.toString()] == null || it > 0 }
+        ?: (statsByDate[today.toString()]?.minutes ?: 0)
+    val last7Minutes = statsSummary?.weekMinutes?.takeIf { it > 0 } ?: rolling7dStats.first
+    val last7Pages = rolling7dStats.second
+
+    val (computedCurStreak, computedBestStreak) = remember(statsByDate, today) {
         var cur = 0
         var d = today
         if ((statsByDate[d.toString()]?.minutes ?: 0) == 0 && (statsByDate[d.minusDays(1).toString()]?.minutes ?: 0) > 0) {
@@ -99,6 +123,8 @@ fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<Dai
         }
         cur to best
     }
+    val curStreak = statsSummary?.currentStreak?.takeIf { it > 0 || statsSummary != null } ?: computedCurStreak
+    val bestStreak = maxOf(statsSummary?.longestStreak ?: 0, computedBestStreak)
 
     val weeklyStats = remember(statsByDate, today) {
         val monday = today.with(DayOfWeek.MONDAY)
@@ -129,14 +155,14 @@ fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<Dai
             .sortedWith(compareByDescending<GenreStat> { it.hours }.thenByDescending { it.bookCount })
     }
 
-    val thisWeekPages = weeklyStats.lastOrNull()?.pages ?: 0
-    val thisWeekHours = (weeklyStats.lastOrNull()?.minutes ?: 0) / 60f
-    val avgDailyMin = if (activeDays > 0) totalMinutes / activeDays else 0
+    val last7Hours = last7Minutes / 60f
+    val avgDailyMin = statsSummary?.avgWeekMinutes?.takeIf { it > 0 }
+        ?: if (activeDays > 0) totalMinutes / activeDays else 0
 
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(
             title = "Reading Stats",
-            eyebrow = "Telemetry",
+            eyebrow = if (statsSummary != null) "Synced from E-Reader" else "Telemetry",
             trailing = {
                 IconAction(Icons.Outlined.Sync, "Sync stats", { vm.crossSyncAll() })
             }
@@ -156,14 +182,21 @@ fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<Dai
                         verticalAlignment = Alignment.Top
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                            Eyebrow("This Week", color = Folio.Lime)
+                            Eyebrow("Last 7 Days", color = Folio.Lime)
                             Text(
-                                text = "$thisWeekPages pages",
-                                style = MetricStyle.copy(fontSize = 32.sp),
+                                text = "$last7Minutes min · $last7Pages pg",
+                                style = MetricStyle.copy(fontSize = 28.sp),
                                 color = Folio.OnInk
                             )
                             Text(
-                                text = String.format(Locale.US, "%.1f hrs · %d min/day avg", thisWeekHours, avgDailyMin),
+                                text = String.format(
+                                    Locale.US,
+                                    "Today %d/%d min · %.1f hrs (7d) · %d min/day avg",
+                                    todayMinutes,
+                                    dailyGoal,
+                                    last7Hours,
+                                    avgDailyMin
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Folio.OnInkFaint
                             )
@@ -185,7 +218,7 @@ fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<Dai
                         horizontalArrangement = Arrangement.spacedBy(Space.md)
                     ) {
                         StatTile("Best Streak", "$bestStreak", unit = "d", modifier = Modifier.weight(1f), onInk = true)
-                        StatTile("Finished", "$finishedBooks", unit = "/ $yearlyGoal", modifier = Modifier.weight(1f), onInk = true)
+                        StatTile("Finished", "$finishedYear", unit = "/ $yearlyGoal", modifier = Modifier.weight(1f), onInk = true)
                         StatTile("Active", "$readingBooks", unit = "books", modifier = Modifier.weight(1f), onInk = true)
                         StatTile("Total", "${totalMinutes / 60}", unit = "hrs", modifier = Modifier.weight(1f), onInk = true)
                     }
@@ -197,9 +230,9 @@ fun StatsScreen(vm: MainViewModel, books: List<BookEntity>, dailyStats: List<Dai
                 FolioCard(modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Eyebrow("Yearly Book Goal", color = Folio.Leaf)
-                        Text("$finishedBooks of $yearlyGoal books", style = MaterialTheme.typography.labelLarge, color = Folio.Ink)
+                        Text("$finishedYear of $yearlyGoal books", style = MaterialTheme.typography.labelLarge, color = Folio.Ink)
                     }
-                    ProgressLine(progress = if (yearlyGoal > 0) finishedBooks.toFloat() / yearlyGoal else 0f)
+                    ProgressLine(progress = if (yearlyGoal > 0) finishedYear.toFloat() / yearlyGoal else 0f)
                     Text(
                         text = "$totalPages lifetime pages across $activeDays active reading days",
                         style = MaterialTheme.typography.bodySmall,

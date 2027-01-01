@@ -2,9 +2,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MAX_TASKS 40
+#define MAX_TASKS 80
 #define MAX_TITLE 64
-#define PER_PAGE  7
+#define MAX_PAGE_ROWS 10
 
 /* Lucide codepoints from avocado_icons.ttf (must match avocado_icons.h) */
 #define ICO_CHECK "\xEE\x81\xAC" /* U+E06C check */
@@ -25,9 +25,11 @@ static int page;
 static void* sum_lbl;
 static void* clr_btn;
 static void* tab_btns[3];
-static void* row_cbs[PER_PAGE];
-static int row_tis[PER_PAGE];
+static void* row_cbs[MAX_PAGE_ROWS];
+static int row_tis[MAX_PAGE_ROWS];
 static int row_slots;
+static char status_msg[72];
+static char s_io_buf[8192];
 
 static void str_copy(char* dst, size_t cap, const char* src) {
     size_t i = 0;
@@ -63,9 +65,8 @@ static char* put_int(char* p, char* end, int v) {
 static void render(void);
 
 static void save_all(void) {
-    char buf[4096];
-    char* p = buf;
-    char* end = buf + sizeof(buf);
+    char* p = s_io_buf;
+    char* end = s_io_buf + sizeof(s_io_buf);
     for (int i = task_count - 1; i >= 0; --i) {
         if (p + 3 >= end) break;
         *p++ = tasks[i].done ? '1' : '0';
@@ -74,13 +75,13 @@ static void save_all(void) {
         if (p + 1 < end) *p++ = '\n';
     }
     *p = '\0';
-    api->save_data(api->host, buf, (int)(p - buf));
+    api->save_data(api->host, s_io_buf, (int)(p - s_io_buf));
 }
 
 static void load_all(void) {
-    char buf[4096];
-    int n = api->load_data(api->host, buf, (int)sizeof(buf));
+    int n = api->load_data(api->host, s_io_buf, (int)sizeof(s_io_buf));
     task_count = 0;
+    status_msg[0] = '\0';
     if (n <= 0) {
         task_count = 2;
         tasks[0].done = 1; str_copy(tasks[0].title, MAX_TITLE, "Tap checkbox to toggle done");
@@ -88,8 +89,8 @@ static void load_all(void) {
         save_all();
         return;
     }
-    const char* p = buf;
-    const char* end = buf + n;
+    const char* p = s_io_buf;
+    const char* end = s_io_buf + n;
     while (p < end && task_count < MAX_TASKS) {
         const char* nl = p;
         while (nl < end && *nl != '\n') ++nl;
@@ -164,38 +165,9 @@ static void trim_title(char* dst, size_t cap, const char* src) {
 static void on_toggle_task(void* ctx) {
     int idx = (int)(intptr_t)ctx;
     if (idx < 0 || idx >= task_count) return;
-    const int had_clr = (clr_btn != NULL);
     tasks[idx].done = tasks[idx].done ? 0 : 1;
+    status_msg[0] = '\0';
     save_all();
-
-    int open_cnt = 0;
-    int done_cnt = 0;
-    for (int i = 0; i < task_count; ++i) {
-        if (tasks[i].done) ++done_cnt;
-        else ++open_cnt;
-    }
-    if (filter_mode == 0 && (had_clr == (done_cnt > 0)) && sum_lbl) {
-        for (int s = 0; s < row_slots; ++s) {
-            if (row_tis[s] == idx && row_cbs[s]) {
-                char hdr[48];
-                format_summary(hdr, sizeof(hdr), open_cnt, done_cnt);
-                api->set_text(sum_lbl, hdr);
-                const int counts[3] = {task_count, open_cnt, done_cnt};
-                for (int ti = 0; ti < 3; ++ti) {
-                    if (tab_btns[ti]) {
-                        char tl[28];
-                        format_tab(tl, sizeof(tl), ti, counts[ti]);
-                        api->set_text(tab_btns[ti], tl);
-                    }
-                }
-                const int d = tasks[idx].done != 0;
-                api->set_text(row_cbs[s], d ? ICO_CHECK : "");
-                api->set_button_style(row_cbs[s], d ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
-                if (d) api->set_font_size(row_cbs[s], AVOCADO_FONT_ICON);
-                return;
-            }
-        }
-    }
     render();
 }
 
@@ -204,19 +176,25 @@ static void on_delete_task(void* ctx) {
     if (idx < 0 || idx >= task_count) return;
     for (int i = idx; i + 1 < task_count; ++i) tasks[i] = tasks[i + 1];
     --task_count;
+    status_msg[0] = '\0';
     save_all();
     render();
 }
 
 static void on_add_submitted(void* ctx, const char* text) {
     (void)ctx;
-    if (task_count >= MAX_TASKS) return;
+    if (task_count >= MAX_TASKS) {
+        str_copy(status_msg, sizeof(status_msg), "Task limit (80) reached. Clear Done tasks first.");
+        render();
+        return;
+    }
     char clean[MAX_TITLE];
     trim_title(clean, MAX_TITLE, text);
     if (!clean[0]) return;
     tasks[task_count].done = 0;
     str_copy(tasks[task_count].title, MAX_TITLE, clean);
     ++task_count;
+    status_msg[0] = '\0';
     filter_mode = (filter_mode == 2) ? 0 : filter_mode;
     page = 0;
     save_all();
@@ -230,13 +208,19 @@ static void on_edit_submitted(void* ctx, const char* text) {
     trim_title(clean, MAX_TITLE, text);
     if (!clean[0]) return;
     str_copy(tasks[idx].title, MAX_TITLE, clean);
+    status_msg[0] = '\0';
     save_all();
     render();
 }
 
 static void on_open_add(void* ctx) {
     (void)ctx;
-    if (task_count >= MAX_TASKS) return;
+    if (task_count >= MAX_TASKS) {
+        str_copy(status_msg, sizeof(status_msg), "Task limit (80) reached. Clear Done tasks first.");
+        render();
+        return;
+    }
+    status_msg[0] = '\0';
     api->prompt_text(api->host, "New Task", "What needs to get done?", "",
                      MAX_TITLE - 1, on_add_submitted, NULL);
 }
@@ -256,6 +240,7 @@ static void on_clear_done(void* ctx) {
     }
     if (w != task_count) {
         task_count = w;
+        status_msg[0] = '\0';
         save_all();
         render();
     }
@@ -288,10 +273,20 @@ static void render(void) {
     int open_cnt = 0;
     int filtered[MAX_TASKS];
     int fcount = 0;
-    for (int i = task_count - 1; i >= 0; --i) {
-        if (tasks[i].done) ++done_cnt;
-        else ++open_cnt;
-        if (matches_filter(&tasks[i])) filtered[fcount++] = i;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = task_count - 1; i >= 0; --i) {
+            if (pass == 0) {
+                if (tasks[i].done) ++done_cnt;
+                else ++open_cnt;
+            }
+            if (filter_mode == 0) {
+                if ((tasks[i].done != 0) == (pass != 0)) {
+                    filtered[fcount++] = i;
+                }
+            } else if (pass == 0 && matches_filter(&tasks[i])) {
+                filtered[fcount++] = i;
+            }
+        }
     }
 
     char hdr[48];
@@ -314,68 +309,82 @@ static void render(void) {
     for (int ti = 0; ti < 3; ++ti) {
         char tl[28];
         format_tab(tl, sizeof(tl), ti, counts[ti]);
-        tab_btns[ti] = api->button(api->root, 8 + ti * (tab_w + tab_gap), 70, tab_w, 46, tl,
+        tab_btns[ti] = api->button(api->root, 8 + ti * (tab_w + tab_gap), 68, tab_w, 46, tl,
                                    on_set_filter, (void*)(intptr_t)ti,
                                    (filter_mode == ti) ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
         api->set_font_size(tab_btns[ti], AVOCADO_FONT_SM);
     }
 
-    int total_pages = (fcount + PER_PAGE - 1) / PER_PAGE;
+    int list_top = 128;
+    if (status_msg[0]) {
+        void* sl = api->label(api->root, 12, 124, w - 24, 30, status_msg);
+        api->set_align(sl, AVOCADO_ALIGN_CENTER);
+        api->set_font_size(sl, AVOCADO_FONT_XS);
+        list_top = 160;
+    }
+
+    const int row_h = 104;
+    const int row_gap = 12;
+    const int avail_h = h - list_top - 72;
+    int per_page = (avail_h + row_gap) / (row_h + row_gap);
+    if (per_page < 3) per_page = 3;
+    if (per_page > MAX_PAGE_ROWS) per_page = MAX_PAGE_ROWS;
+
+    int total_pages = (fcount + per_page - 1) / per_page;
     if (total_pages < 1) total_pages = 1;
     if (page >= total_pages) page = total_pages - 1;
     if (page < 0) page = 0;
 
     if (fcount == 0) {
-        void* card = api->label(api->root, 8, 136, w - 16, 170, "");
+        void* card = api->label(api->root, 8, list_top + 8, w - 16, 184, "");
         api->set_border(card, 14, 2);
-        void* ico = api->label(api->root, 8, 168, w - 16, 40, ICO_PLUS);
+        void* ico = api->label(api->root, 8, list_top + 38, w - 16, 54, ICO_PLUS);
         api->set_align(ico, AVOCADO_ALIGN_CENTER);
-        api->set_font_size(ico, AVOCADO_FONT_ICON);
-        void* el = api->label(api->root, 24, 224, w - 48, 36,
+        api->set_font_size(ico, AVOCADO_FONT_ICON_LG);
+        void* el = api->label(api->root, 24, list_top + 108, w - 48, 40,
                               filter_mode == 2 ? "No completed tasks yet." : "No tasks yet. Tap + New Task.");
         api->set_align(el, AVOCADO_ALIGN_CENTER);
-        api->set_font_size(el, AVOCADO_FONT_SM);
+        api->set_font_size(el, AVOCADO_FONT_MD);
     } else {
-        int start = page * PER_PAGE;
-        int end = start + PER_PAGE;
+        int start = page * per_page;
+        int end = start + per_page;
         if (end > fcount) end = fcount;
-        const int row_h = 108;
-        const int row_gap = 12;
         for (int idx = start; idx < end; ++idx) {
             const int ti = filtered[idx];
-            const int ry = 132 + (idx - start) * (row_h + row_gap);
+            const int ry = list_top + (idx - start) * (row_h + row_gap);
             void* card = api->label(api->root, 8, ry, w - 16, row_h, "");
             api->set_border(card, 14, 2);
 
             /* 1. Visual Checkbox (solid black + white check icon when done; crisp hollow box when open) */
-            void* cb = api->button(api->root, 22, ry + 27, 54, 54,
+            const int btn_y = ry + (row_h - 60) / 2;
+            void* cb = api->button(api->root, 18, btn_y, 60, 60,
                                    tasks[ti].done ? ICO_CHECK : "",
                                    on_toggle_task, (void*)(intptr_t)ti,
                                    tasks[ti].done ? AVOCADO_BTN_SOLID : AVOCADO_BTN_NORMAL);
-            if (tasks[ti].done) api->set_font_size(cb, AVOCADO_FONT_ICON);
-            if (row_slots < PER_PAGE) {
+            if (tasks[ti].done) api->set_font_size(cb, AVOCADO_FONT_ICON_LG);
+            if (row_slots < MAX_PAGE_ROWS) {
                 row_cbs[row_slots] = cb;
                 row_tis[row_slots] = ti;
                 ++row_slots;
             }
 
             /* 2. Left-aligned clickable Task Title (tapping toggles done too) */
-            const int title_w = w - 216;
-            void* tb = api->button(api->root, 86, ry + 14, title_w, row_h - 28,
+            const int title_w = w - 230;
+            void* tb = api->button(api->root, 88, ry + 10, title_w, row_h - 20,
                                    tasks[ti].title, on_toggle_task, (void*)(intptr_t)ti,
                                    AVOCADO_BTN_NORMAL);
             api->set_border(tb, 8, 0);
-            api->set_font_size(tb, AVOCADO_FONT_SM);
+            api->set_font_size(tb, AVOCADO_FONT_MD);
             api->set_align(tb, AVOCADO_ALIGN_LEFT);
 
             /* 3. Edit & Delete icon actions on the right */
-            void* eb = api->button(api->root, w - 124, ry + 27, 50, 54, ICO_EDIT,
+            void* eb = api->button(api->root, w - 134, btn_y, 56, 60, ICO_EDIT,
                                    on_open_edit, (void*)(intptr_t)ti, AVOCADO_BTN_NORMAL);
-            api->set_font_size(eb, AVOCADO_FONT_ICON);
+            api->set_font_size(eb, AVOCADO_FONT_ICON_LG);
 
-            void* db = api->button(api->root, w - 68, ry + 27, 50, 54, ICO_TRASH,
+            void* db = api->button(api->root, w - 72, btn_y, 56, 60, ICO_TRASH,
                                    on_delete_task, (void*)(intptr_t)ti, AVOCADO_BTN_NORMAL);
-            api->set_font_size(db, AVOCADO_FONT_ICON);
+            api->set_font_size(db, AVOCADO_FONT_ICON_LG);
         }
     }
 

@@ -40,88 +40,95 @@ void AvocadoApp::render_home() {
     const uint32_t daily_goal = std::max<uint16_t>(1, cfg_.daily_goal_min);
     const uint32_t daily_pct = std::min<uint32_t>(100, (stats.today_minutes * 100u) / daily_goal);
 
-    // 1. Collect up to 5 recent / currently-reading books (active book first, then in-progress, then library)
-    struct HomeBook {
-        std::string path;
-        std::string title;
-        std::string author;
-        uint8_t progress = 0;
-        uint64_t last_ts = 0;
-        bool is_current = false;
-    };
-    std::vector<HomeBook> recents;
-    if (!cfg_.current_book_path.empty()) {
-        HomeBook cur;
-        cur.path = cfg_.current_book_path;
-        cur.title = cfg_.current_book_title;
-        cur.author = cfg_.current_book_author;
-        cur.progress = cfg_.current_book_progress;
-        cur.is_current = true;
-        auto it = library_index_.entries().find(cur.path);
-        if (it != library_index_.entries().end()) {
-            if (!it->second.title.empty()) cur.title = it->second.title;
-            if (!it->second.author.empty()) cur.author = it->second.author;
+    // 1. Collect (and cache) up to 5 recent / currently-reading books (active book first, then in-progress)
+    const uint32_t srev = sync_rev_.load(std::memory_order_relaxed);
+    const bool cache_hit = !home_recents_.empty() &&
+                           home_recents_lib_rev_ == library_data_rev_ &&
+                           home_recents_sync_rev_ == srev &&
+                           home_recents_cur_path_ == cfg_.current_book_path;
+    if (!cache_hit) {
+        home_recents_.clear();
+        if (!cfg_.current_book_path.empty()) {
+            HomeRecentItem cur;
+            cur.path = cfg_.current_book_path;
+            cur.title = cfg_.current_book_title;
+            cur.author = cfg_.current_book_author;
+            cur.progress = cfg_.current_book_progress;
+            cur.is_current = true;
+            auto it = library_index_.entries().find(cur.path);
+            if (it != library_index_.entries().end()) {
+                if (!it->second.title.empty()) cur.title = it->second.title;
+                if (!it->second.author.empty()) cur.author = it->second.author;
+            }
+            uint8_t sum_pct = 0;
+            uint64_t sum_ts = 0;
+            if (progress_store_.get_summary(cur.path, sum_pct, sum_ts)) {
+                cur.progress = sum_pct;
+                cur.last_ts = sum_ts;
+            } else {
+                cur.progress = 0;
+                cur.last_ts = 0;
+            }
+            cfg_.current_book_progress = cur.progress;
+            home_recents_.push_back(std::move(cur));
         }
-        uint8_t sum_pct = 0;
-        uint64_t sum_ts = 0;
-        if (progress_store_.get_summary(cur.path, sum_pct, sum_ts)) {
-            cur.progress = sum_pct;
-            cur.last_ts = sum_ts;
-        } else {
-            cur.progress = 0;
-            cur.last_ts = 0;
-        }
-        cfg_.current_book_progress = cur.progress;
-        recents.push_back(std::move(cur));
-    }
 
-    using EntryPtr = decltype(&library_index_.entries().begin()->second);
-    struct Cand {
-        const std::string* path = nullptr;
-        EntryPtr entry = nullptr;
-        uint8_t progress = 0;
-        uint64_t last_ts = 0;
-    };
-    std::vector<Cand> cands;
-    cands.reserve(library_index_.entries().size());
-    for (const auto& kv : library_index_.entries()) {
-        if (kv.first == cfg_.current_book_path) continue;
-        Cand c{&kv.first, &kv.second, 0, kv.second.mtime_sec};
-        uint8_t sum_pct = 0;
-        uint64_t sum_ts = 0;
-        if (progress_store_.get_summary(kv.first, sum_pct, sum_ts)) {
-            c.progress = sum_pct;
-            if (sum_ts > 0) c.last_ts = sum_ts;
+        using EntryPtr = decltype(&library_index_.entries().begin()->second);
+        struct Cand {
+            const std::string* path = nullptr;
+            EntryPtr entry = nullptr;
+            uint8_t progress = 0;
+            uint64_t last_ts = 0;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(library_index_.entries().size());
+        for (const auto& kv : library_index_.entries()) {
+            if (kv.first == cfg_.current_book_path) continue;
+            Cand c{&kv.first, &kv.second, 0, kv.second.mtime_sec};
+            uint8_t sum_pct = 0;
+            uint64_t sum_ts = 0;
+            if (progress_store_.get_summary(kv.first, sum_pct, sum_ts)) {
+                c.progress = sum_pct;
+                if (sum_ts > 0) c.last_ts = sum_ts;
+            }
+            cands.push_back(c);
         }
-        cands.push_back(c);
+        const size_t keep = std::min<size_t>(4, cands.size());
+        std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
+                          [](const Cand& a, const Cand& b) {
+            const bool a_inprog = (a.progress > 0 && a.progress < 98);
+            const bool b_inprog = (b.progress > 0 && b.progress < 98);
+            if (a_inprog != b_inprog) return a_inprog > b_inprog;
+            if (a.last_ts != b.last_ts) return a.last_ts > b.last_ts;
+            if (a.progress != b.progress) return a.progress > b.progress;
+            return *a.path < *b.path;
+        });
+        for (size_t i = 0; i < keep; ++i) {
+            const auto& c = cands[i];
+            HomeRecentItem hb;
+            hb.path = *c.path;
+            hb.title = c.entry->title.empty() ? fs::path(hb.path).stem().string() : c.entry->title;
+            hb.author = c.entry->author.empty() ? "Unknown Author" : c.entry->author;
+            hb.progress = c.progress;
+            hb.last_ts = c.last_ts;
+            home_recents_.push_back(std::move(hb));
+        }
+        if (home_recents_.empty()) {
+            home_recents_.push_back({"", cfg_.current_book_title, cfg_.current_book_author,
+                                     cfg_.current_book_progress, 0, true});
+        }
+        home_recents_lib_rev_ = library_data_rev_;
+        home_recents_sync_rev_ = srev;
+        home_recents_cur_path_ = cfg_.current_book_path;
     }
-    const size_t keep = std::min<size_t>(4, cands.size());
-    std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
-                      [](const Cand& a, const Cand& b) {
-        const bool a_inprog = (a.progress > 0 && a.progress < 98);
-        const bool b_inprog = (b.progress > 0 && b.progress < 98);
-        if (a_inprog != b_inprog) return a_inprog > b_inprog;
-        if (a.last_ts != b.last_ts) return a.last_ts > b.last_ts;
-        if (a.progress != b.progress) return a.progress > b.progress;
-        return *a.path < *b.path;
-    });
-    for (size_t i = 0; i < keep; ++i) {
-        const auto& c = cands[i];
-        HomeBook hb;
-        hb.path = *c.path;
-        hb.title = c.entry->title.empty() ? fs::path(hb.path).stem().string() : c.entry->title;
-        hb.author = c.entry->author.empty() ? "Unknown Author" : c.entry->author;
-        hb.progress = c.progress;
-        hb.last_ts = c.last_ts;
-        recents.push_back(std::move(hb));
-    }
-    if (recents.empty()) {
-        recents.push_back({"", cfg_.current_book_title, cfg_.current_book_author, cfg_.current_book_progress, 0, true});
+    const auto& recents = home_recents_;
+    if (recents[0].is_current) {
+        cfg_.current_book_progress = recents[0].progress;
     }
 
     home_recent_count_ = static_cast<int>(recents.size());
     home_recent_idx_ = std::clamp(home_recent_idx_, 0, home_recent_count_ - 1);
-    const HomeBook& active = recents[static_cast<size_t>(home_recent_idx_)];
+    const HomeRecentItem& active = recents[static_cast<size_t>(home_recent_idx_)];
     home_selected_book_path_ = active.path;
     home_selected_title_ = active.title;
     home_selected_author_ = active.author;

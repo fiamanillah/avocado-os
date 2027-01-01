@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,7 +57,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Workspaces = listOf("Sync & Books", "KoSync & Power", "Files & Fonts", "Media & OTA")
+private val Workspaces = listOf(
+    "Books & Sync",
+    "Power & Goals",
+    "Files & Fonts",
+    "Wallpapers",
+    "Screenshots",
+    "Plugins & System"
+)
 
 @Composable
 fun DeviceScreen(
@@ -81,9 +89,22 @@ fun DeviceScreen(
     val wifiToken by vm.wifiToken.collectAsState()
     val localFolderLabel by vm.localFolderLabel.collectAsState()
     val lightSyncOnly by vm.lightSyncOnly.collectAsState()
+    val activeWorkspaceRaw by vm.activeDeviceWorkspace.collectAsState()
+    val activeWorkspace = remember(activeWorkspaceRaw) {
+        if (activeWorkspaceRaw in Workspaces) activeWorkspaceRaw else Workspaces.first()
+    }
     var urlInput by remember(wifiUrl) { mutableStateOf(wifiUrl) }
     var tokenInput by remember(wifiToken) { mutableStateOf(if (wifiToken.length >= 16) "" else wifiToken) }
-    var activeWorkspace by remember { mutableStateOf("Sync & Books") }
+
+    LaunchedEffect(status.connected, activeWorkspace) {
+        if (status.connected) {
+            when (activeWorkspace) {
+                "Wallpapers" -> vm.loadWallpapers()
+                "Screenshots" -> vm.loadScreenshots()
+                "Files & Fonts" -> vm.loadFs("books", "")
+            }
+        }
+    }
 
     val usbFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.setUsbTreeUri(uri)
@@ -240,11 +261,7 @@ fun DeviceScreen(
                     items = Workspaces,
                     selected = activeWorkspace,
                     onSelect = { ws ->
-                        activeWorkspace = ws
-                        if (status.connected) {
-                            if (ws == "Media & OTA") vm.loadMediaLists()
-                            if (ws == "Files & Fonts") vm.loadFs("books", "")
-                        }
+                        vm.setActiveDeviceWorkspace(ws)
                     },
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
                 )
@@ -254,7 +271,7 @@ fun DeviceScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
                     when (activeWorkspace) {
-                        "Sync & Books" -> {
+                        "Books & Sync" -> {
                             FolioCard(modifier = Modifier.fillMaxWidth()) {
                                 Eyebrow("Phone Library Folder", color = Folio.Leaf)
                                 Text(
@@ -320,14 +337,19 @@ fun DeviceScreen(
                                 }
                             }
                         }
-                        "KoSync & Power" -> {
-                            KoSyncWorkspace(vm = vm, config = koSyncConfig, statusNote = koSyncStatus, savedUrls = savedKoSyncUrls)
+                        "Power & Goals" -> {
                             GoalsAndPowerWorkspace(
                                 vm = vm,
                                 settings = settings,
                                 connected = status.connected,
                                 isUsbOtg = transportMode == TransportMode.USB_OTG
                             )
+                            LockScreenWorkspace(
+                                vm = vm,
+                                settings = settings,
+                                connected = status.connected
+                            )
+                            KoSyncWorkspace(vm = vm, config = koSyncConfig, statusNote = koSyncStatus, savedUrls = savedKoSyncUrls)
                         }
                         "Files & Fonts" -> FilesAndFontsWorkspace(
                             vm = vm,
@@ -335,19 +357,22 @@ fun DeviceScreen(
                             settings = settings,
                             connected = status.connected
                         )
-                        else -> {
-                            MediaWorkspace(
-                                vm = vm,
-                                wallpapers = wallpapers,
-                                screenshots = screenshots,
-                                connected = status.connected
-                            )
-                            PluginsAndOtaWorkspace(
-                                vm = vm,
-                                connected = status.connected,
-                                isWifiMode = transportMode == TransportMode.WIFI
-                            )
-                        }
+                        "Wallpapers" -> WallpapersWorkspace(
+                            vm = vm,
+                            wallpapers = wallpapers,
+                            settings = settings,
+                            connected = status.connected
+                        )
+                        "Screenshots" -> ScreenshotsWorkspace(
+                            vm = vm,
+                            screenshots = screenshots,
+                            connected = status.connected
+                        )
+                        else -> PluginsAndOtaWorkspace(
+                            vm = vm,
+                            connected = status.connected,
+                            isWifiMode = transportMode == TransportMode.WIFI
+                        )
                     }
                 }
             }

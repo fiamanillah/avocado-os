@@ -295,6 +295,10 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
     on_ota_ = std::move(on_ota);
     on_fs_changed_ = std::move(on_fs_changed);
     on_api_ = std::move(on_api);
+    {
+        std::lock_guard<std::mutex> flk(folders_mu_);
+        folder_cache_.clear();
+    }
 
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) return false;
@@ -624,7 +628,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             }
             if (req_body.size() > content_len) req_body.resize(content_len);
             if (content_len > req_body.size()) {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
                 std::string tail;
                 tail.reserve(content_len - req_body.size());
                 if (!read_body_with_deadline(fd, buf, content_len - req_body.size(), deadline, "",
@@ -781,18 +785,31 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         fs::path cur = rel.empty() ? base : (base / rel);
         std::vector<std::string> all_folders;
         const bool want_folders = rel.empty() || query_param(target, "folders") == "1";
-        if (want_folders && fs::exists(base, ec) && fs::is_directory(base, ec)) {
-            std::error_code rit_ec;
-            auto rit = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, rit_ec);
-            for (; !rit_ec && rit != fs::recursive_directory_iterator() && all_folders.size() < 64; rit.increment(rit_ec)) {
-                std::error_code eec;
-                if (!rit->is_directory(eec) || eec || rit->is_symlink(eec)) continue;
-                std::string fn = rit->path().filename().string();
-                if (fn.empty() || fn[0] == '.') { rit.disable_recursion_pending(); continue; }
-                fs::path rrel = rit->path().lexically_relative(base);
-                if (!rrel.empty() && rrel != ".") all_folders.push_back(rrel.generic_string());
+        if (want_folders) {
+            bool cache_hit = false;
+            {
+                std::lock_guard<std::mutex> flk(folders_mu_);
+                auto it = folder_cache_.find(root);
+                if (it != folder_cache_.end()) {
+                    all_folders = it->second;
+                    cache_hit = true;
+                }
             }
-            std::sort(all_folders.begin(), all_folders.end());
+            if (!cache_hit && fs::exists(base, ec) && fs::is_directory(base, ec)) {
+                std::error_code rit_ec;
+                auto rit = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, rit_ec);
+                for (; !rit_ec && rit != fs::recursive_directory_iterator() && all_folders.size() < 64; rit.increment(rit_ec)) {
+                    std::error_code eec;
+                    if (!rit->is_directory(eec) || eec || rit->is_symlink(eec)) continue;
+                    std::string fn = rit->path().filename().string();
+                    if (fn.empty() || fn[0] == '.') { rit.disable_recursion_pending(); continue; }
+                    fs::path rrel = rit->path().lexically_relative(base);
+                    if (!rrel.empty() && rrel != ".") all_folders.push_back(rrel.generic_string());
+                }
+                std::sort(all_folders.begin(), all_folders.end());
+                std::lock_guard<std::mutex> flk(folders_mu_);
+                folder_cache_[root] = all_folders;
+            }
         }
         if (fs::exists(cur, ec) && fs::is_directory(cur, ec)) {
             std::error_code dit_ec;
@@ -836,6 +853,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Failed to create folder");
             return;
         }
+        {
+            std::lock_guard<std::mutex> flk(folders_mu_);
+            folder_cache_.erase(root);
+        }
         if (on_fs_changed_) on_fs_changed_();
         send_response(fd, 200, "OK", "text/plain", "Created /" + root + "/" + rel);
         return;
@@ -867,6 +888,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Move/rename failed");
             return;
         }
+        {
+            std::lock_guard<std::mutex> flk(folders_mu_);
+            folder_cache_.erase(root);
+        }
         if (on_fs_changed_) on_fs_changed_();
         send_response(fd, 200, "OK", "text/plain", "Moved to /" + root + "/" + dst_rel);
         return;
@@ -889,6 +914,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         if (ec) {
             send_response(fd, 409, "Conflict", "text/plain", "Delete failed (folder not empty?)");
             return;
+        }
+        {
+            std::lock_guard<std::mutex> flk(folders_mu_);
+            folder_cache_.erase(root);
         }
         if (on_fs_changed_) on_fs_changed_();
         send_response(fd, 200, "OK", "text/plain", "Deleted /" + root + "/" + rel);
@@ -1001,14 +1030,14 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         std::string part_path = dst_path + ".part";
 
         {
-            timeval upload_tv{30, 0};
+            timeval upload_tv{10, 0};
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &upload_tv, sizeof(upload_tv));
             std::FILE* out = std::fopen(part_path.c_str(), "wb");
             if (!out) {
                 send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot write file");
                 return;
             }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             const bool ok_body = read_body_with_deadline(
                 fd, buf, content_len, deadline, body_head,
                 [&](const char* p, size_t n) {
@@ -1041,6 +1070,10 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         {
             std::lock_guard<std::mutex> lk(last_mu_);
             last_file_ = dst_path;
+        }
+        {
+            std::lock_guard<std::mutex> flk(folders_mu_);
+            folder_cache_.erase(dest);
         }
         if (on_upload_) on_upload_(dest, dst_path);
         if (on_fs_changed_) on_fs_changed_();

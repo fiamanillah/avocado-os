@@ -185,6 +185,33 @@ static void test_glyph_cache_eviction_under_load() {
         std::vector<avocado::WordBox> wbs;
         TEST_CHECK(!pages.empty() && pr.render_page(pages[0], wbs) != nullptr);
     }
+
+    // Overlong unspaced tokens (em-dash / hyphen / URL / CJK) must wrap inside margin and preserve para_word_idx
+    st.font_size = 24;
+    st.width = 400;
+    st.margin_x = 30;
+    TEST_CHECK(pr.configure(st));
+    const std::string long_tok = "firstword superlong-hyphenated-clause—followedbyanotherlongpart https://example.com/very/long/path/segment endword";
+    std::vector<avocado::RenderedPage> wrap_pages;
+    pr.paginate({{long_tok, false, false, false, ""}}, wrap_pages);
+    TEST_CHECK(!wrap_pages.empty() && wrap_pages[0].lines.size() >= 3);
+    std::vector<avocado::WordBox> wboxes;
+    TEST_CHECK(pr.render_page(wrap_pages[0], wboxes) != nullptr);
+    for (const auto& wb : wboxes) {
+        TEST_CHECK(wb.x + wb.w <= st.width - pr.effective_margin_x() + 6);
+        TEST_CHECK(wb.para_idx == 0 && wb.para_word_idx >= 0);
+    }
+    TEST_CHECK(wboxes.front().word == "firstword" && wboxes.front().para_word_idx == 0);
+    TEST_CHECK(wboxes.back().word == "endword" && wboxes.back().para_word_idx == 3);
+
+    // Non-empty image-only chapter without resolvable images emits fallback page instead of empty pages
+    std::vector<avocado::Paragraph> img_only_paras = {
+        {"", false, false, true, "images/missing1.png"},
+        {"", false, false, true, "images/missing2.png"},
+    };
+    std::vector<avocado::RenderedPage> img_pages;
+    pr.paginate(img_only_paras, img_pages);
+    TEST_CHECK(!img_pages.empty() && !img_pages[0].lines.empty());
 }
 
 int main() {

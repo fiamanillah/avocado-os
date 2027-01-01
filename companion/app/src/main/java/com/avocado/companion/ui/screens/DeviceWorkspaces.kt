@@ -13,6 +13,7 @@ import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FontDownload
@@ -269,7 +270,15 @@ internal fun FilesAndFontsWorkspace(
         ChipRow(
             items = settings.availableFonts,
             selected = settings.readingFont,
-            onSelect = { f -> if (connected) vm.applyDeviceSettings(mapOf("reading_font" to f)) }
+            onSelect = { f -> if (connected) vm.applyDeviceSettings(mapOf("reading_font" to f)) },
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+        )
+        SectionLabel("System UI Font")
+        ChipRow(
+            items = settings.availableFonts,
+            selected = settings.uiFont,
+            onSelect = { f -> if (connected) vm.applyDeviceSettings(mapOf("ui_font" to f)) },
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
         )
     }
 
@@ -282,23 +291,31 @@ internal fun FilesAndFontsWorkspace(
         } else {
             fsItems.forEachIndexed { idx, item ->
                 if (idx > 0) HorizontalDivider(color = Folio.Rule)
+                val rel = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}"
                 ListRow(
                     title = item.name,
                     subtitle = if (item.isDir) "Folder" else "${item.kb} KB",
                     icon = if (item.isDir) Icons.Outlined.Folder else Icons.AutoMirrored.Outlined.InsertDriveFile,
                     onClick = if (item.isDir) {
-                        { currentDir = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}" }
+                        { currentDir = rel }
                     } else null,
                     trailing = {
-                        IconAction(
-                            icon = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete",
-                            tint = Folio.Clay,
-                            onClick = {
-                                val rel = if (currentDir.isBlank()) item.name else "$currentDir/${item.name}"
-                                vm.deleteFs(root, rel, currentDir)
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (!item.isDir) {
+                                IconAction(
+                                    icon = Icons.Outlined.Download,
+                                    contentDescription = "Download",
+                                    tint = Folio.Leaf,
+                                    onClick = { vm.downloadFsFileToPhone(root, rel) }
+                                )
                             }
-                        )
+                            IconAction(
+                                icon = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete",
+                                tint = Folio.Clay,
+                                onClick = { vm.deleteFs(root, rel, currentDir) }
+                            )
+                        }
                     }
                 )
             }
@@ -480,6 +497,61 @@ internal fun GoalsAndPowerWorkspace(
                         "standby_min" to standbyMinVal.toString(),
                         "poweroff_min" to poweroffMinVal.toString(),
                         "face_down_sleep" to if (faceDownSleep) "1" else "0"
+                    )
+                )
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+internal fun LockScreenWorkspace(
+    vm: MainViewModel,
+    settings: DeviceSettingsSnapshot?,
+    connected: Boolean
+) {
+    var sleepStyle by remember(settings?.sleepStyle) { mutableIntStateOf(settings?.sleepStyle ?: 0) }
+    var showClock by remember(settings?.lockShowClock) { mutableStateOf(settings?.lockShowClock ?: true) }
+    var showProgress by remember(settings?.lockShowProgress) { mutableStateOf(settings?.lockShowProgress ?: true) }
+    var showBattery by remember(settings?.lockShowBattery) { mutableStateOf(settings?.lockShowBattery ?: true) }
+    var showOwner by remember(settings?.lockShowOwner) { mutableStateOf(settings?.lockShowOwner ?: false) }
+    var ownerName by remember(settings?.ownerName) { mutableStateOf(settings?.ownerName.orEmpty()) }
+    var ownerContact by remember(settings?.ownerContact) { mutableStateOf(settings?.ownerContact.orEmpty()) }
+    var ownerMessage by remember(settings?.ownerMessage) { mutableStateOf(settings?.ownerMessage.orEmpty()) }
+
+    val styleLabels = listOf("Book Cover", "Wallpaper", "Clock", "Random")
+
+    FolioCard(modifier = Modifier.fillMaxWidth()) {
+        Eyebrow("Sleep & Lock Screen", color = Folio.Leaf)
+        SegmentedControl(
+            options = styleLabels,
+            selectedIndex = sleepStyle.coerceIn(0, 3),
+            onSelect = { sleepStyle = it }
+        )
+        ToggleRow("Show Clock on Sleep Screen", showClock, { showClock = it })
+        ToggleRow("Show Reading Progress", showProgress, { showProgress = it })
+        ToggleRow("Show Battery Percentage", showBattery, { showBattery = it })
+        ToggleRow("Show Owner Card", showOwner, { showOwner = it })
+        if (showOwner) {
+            FolioTextField(ownerName, { ownerName = it }, label = "Owner Name")
+            FolioTextField(ownerContact, { ownerContact = it }, label = "Phone / Email")
+            FolioTextField(ownerMessage, { ownerMessage = it }, label = "If-Found Message")
+        }
+        FolioButton(
+            text = "Save Lock Screen Layout",
+            enabled = connected,
+            onClick = {
+                vm.applyDeviceSettings(
+                    mapOf(
+                        "sleep_style" to sleepStyle.toString(),
+                        "lock_show_clock" to if (showClock) "1" else "0",
+                        "lock_show_progress" to if (showProgress) "1" else "0",
+                        "lock_show_battery" to if (showBattery) "1" else "0",
+                        "lock_show_owner" to if (showOwner) "1" else "0",
+                        "owner_name" to ownerName.trim(),
+                        "owner_contact" to ownerContact.trim(),
+                        "owner_message" to ownerMessage.trim()
                     )
                 )
             },

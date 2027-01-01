@@ -43,6 +43,8 @@ struct WordBox {
     int line_idx = 0;
     std::string word;
     int16_t link_idx = -1;
+    int para_idx = -1;
+    int para_word_idx = -1;
 };
 
 struct PageLink {
@@ -69,7 +71,14 @@ struct PageLayoutLine {
     std::vector<int> word_widths;
     int total_width = 0;
     int para_idx = -1;
+    int para_word_offset = 0;
+    std::vector<int> word_para_indices;  // Optional: populated only if a single word was split across wraps
     std::vector<int16_t> word_link_idx;  // Empty when line has no links
+
+    int word_para_idx(size_t wi) const {
+        if (wi < word_para_indices.size()) return word_para_indices[wi];
+        return para_word_offset + static_cast<int>(wi);
+    }
 };
 
 struct RenderedPage {
@@ -136,6 +145,7 @@ public:
 
     int width() const { return style_.width; }
     int height() const { return style_.height; }
+    bool has_fonts() const;
     int face_reload_count() const { return face_reloads_; }
     size_t image_cache_count() const;
 

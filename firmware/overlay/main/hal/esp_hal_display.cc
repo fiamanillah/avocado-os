@@ -215,6 +215,14 @@ void EspHal::set_reader_aa_mode(bool on) {
     EpdSetReaderAaEnabled(on);
 }
 
+void EspHal::set_page_image_role(void* lv_img, bool grayscale_aa, bool has_illustration) {
+    if (!lv_img) return;
+    EpdSetContentRole(static_cast<lv_obj_t*>(lv_img),
+                      has_illustration
+                          ? EpdContentRole::Illustration
+                          : (grayscale_aa ? EpdContentRole::ReaderAntialias : EpdContentRole::Monochrome));
+}
+
 void EspHal::set_full_refresh_interval(uint8_t n) {
     EpdSetFullRefreshCount(static_cast<int>(n));
 }

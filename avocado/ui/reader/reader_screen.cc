@@ -38,25 +38,65 @@ void AvocadoApp::reader_refresh_page_only() {
 
 void AvocadoApp::reader_repaginate_keep_pos(bool force_rebuild) {
     clear_page_cache(false);
-    const double frac = (cur_pages_.size() > 1)
-                            ? (static_cast<double>(cur_page_) / static_cast<double>(cur_pages_.size() - 1))
-                            : 0.0;
-    const uint8_t cur_fs = active_reading_font_size();
-    const int old_sz = std::max<int>(12, reader_repaginate_old_size_ > 0 ? reader_repaginate_old_size_ : cur_fs);
-    const int new_sz = std::max<int>(12, cur_fs);
-    const double area_ratio = (old_sz != new_sz)
-                                  ? (static_cast<double>(new_sz * new_sz) / static_cast<double>(old_sz * old_sz))
-                                  : 1.0;
-    const int est_pages = std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max<size_t>(1, cur_pages_.size())) * area_ratio)));
-    const int est_target = std::clamp(static_cast<int>(std::lround(frac * static_cast<double>(est_pages - 1))),
-                                      0, std::max(0, est_pages - 1));
-    reader_repaginate_old_size_ = cur_fs;
+    int anchor_para = -1;
+    int anchor_pw = -1;
+    if (!cur_pages_.empty() && cur_page_ >= 0 && cur_page_ < static_cast<int>(cur_pages_.size())) {
+        for (const auto& ln : cur_pages_[static_cast<size_t>(cur_page_)].lines) {
+            if (ln.para_idx >= 0) {
+                anchor_para = ln.para_idx;
+                anchor_pw = ln.words.empty() ? -1 : ln.word_para_idx(0);
+                break;
+            }
+        }
+    }
     reader_repaginate_pending_ = false;
     reader_repaginate_at_ms_ = 0;
 
     configure_page_renderer();
-    renderer_.paginate_begin(cur_paragraphs_, cur_pages_, est_target);
-    cur_page_ = std::clamp(est_target, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
+    renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
+    if (anchor_para >= 0) {
+        while (!renderer_.pagination_complete()) {
+            bool passed = false;
+            if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
+                for (const auto& ln : cur_pages_.back().lines) {
+                    if (ln.para_idx > anchor_para) {
+                        passed = true;
+                        break;
+                    }
+                    if (ln.para_idx == anchor_para) {
+                        if (anchor_pw < 0 || ln.words.empty() ||
+                            ln.word_para_idx(ln.words.size() - 1) >= anchor_pw) {
+                            passed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (passed) break;
+            if (!renderer_.paginate_step(cur_pages_, 16)) break;
+        }
+        cur_page_ = PageRenderer::find_page_for_para(cur_pages_, anchor_para);
+        if (anchor_pw >= 0) {
+            for (int p = cur_page_; p < static_cast<int>(cur_pages_.size()); ++p) {
+                for (const auto& ln : cur_pages_[static_cast<size_t>(p)].lines) {
+                    if (ln.para_idx != anchor_para || ln.words.empty()) continue;
+                    int lo_w = ln.word_para_idx(0);
+                    int hi_w = ln.word_para_idx(ln.words.size() - 1);
+                    if (anchor_pw >= lo_w && anchor_pw <= hi_w) {
+                        cur_page_ = p;
+                        goto found_repag_page;
+                    }
+                }
+            }
+        }
+    } else {
+        cur_page_ = 0;
+    }
+found_repag_page:
+    cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
+    if (renderer_.pagination_complete()) {
+        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+    }
     update_current_progress_in_memory();
     progress_dirty_ = true;
     progress_dirty_ms_ = last_tick_ms_;
@@ -414,17 +454,11 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
     const int canvas_h = std::max(320, reader_view_h() - top_h - foot_h);
     if (renderer_.height() != canvas_h) return false;
 
+    const auto& cur_page_obj = cur_pages_[static_cast<size_t>(cur_page_)];
     std::unordered_set<int> hl_lines;
     std::vector<std::pair<int, int>> hl_word_ranges;
-    for (const auto& h : book_prog_.highlights) {
-        if (h.chapter_idx == cur_chapter_ && h.page_idx == cur_page_) {
-            if (h.start_word >= 0 && h.end_word >= 0) {
-                hl_word_ranges.emplace_back(h.start_word, h.end_word);
-            } else {
-                hl_lines.insert(h.line_idx);
-            }
-        }
-    }
+    collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
+                            hl_word_ranges, hl_lines);
 
     const lv_image_dsc_t* dsc = nullptr;
     const bool has_hl = !hl_lines.empty() || !hl_word_ranges.empty();
@@ -446,13 +480,14 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
                 if (last_rendered_chapter_ >= 0 && last_rendered_page_ >= 0 &&
                     (last_rendered_chapter_ != cur_chapter_ || last_rendered_page_ != cur_page_) &&
                     old_pix.size() == want_sz) {
-                    const bool prev_had_hl = std::any_of(
-                        book_prog_.highlights.begin(), book_prog_.highlights.end(),
-                        [&](const Highlight& h) {
-                            return h.chapter_idx == last_rendered_chapter_ &&
-                                   h.page_idx == last_rendered_page_;
-                        });
-                    if (!prev_had_hl) {
+                    const RenderedPage* prev_pg =
+                        (last_rendered_chapter_ == cur_chapter_ &&
+                         last_rendered_page_ < static_cast<int>(cur_pages_.size()))
+                            ? &cur_pages_[static_cast<size_t>(last_rendered_page_)]
+                            : nullptr;
+                    const std::vector<Paragraph>* prev_p =
+                        (last_rendered_chapter_ == cur_chapter_) ? &cur_paragraphs_ : nullptr;
+                    if (!page_has_highlights(last_rendered_chapter_, last_rendered_page_, prev_pg, prev_p)) {
                         slot.chapter = last_rendered_chapter_;
                         slot.page = last_rendered_page_;
                         slot.pixels = std::move(old_pix);
@@ -463,17 +498,18 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
         }
     }
     if (!dsc) {
-        dsc = renderer_.render_page(cur_pages_[static_cast<size_t>(cur_page_)], cur_word_boxes_,
+        dsc = renderer_.render_page(cur_page_obj, cur_word_boxes_,
                                     hl_lines.empty() ? nullptr : &hl_lines,
                                     sel_start_idx_, sel_end_idx_,
                                     hl_word_ranges.empty() ? nullptr : &hl_word_ranges);
     }
     last_rendered_chapter_ = cur_chapter_;
     last_rendered_page_ = cur_page_;
+    const bool cur_has_img = rendered_page_has_image(cur_pages_[static_cast<size_t>(cur_page_)]);
+    hal_.set_page_image_role(reader_page_img_, reader_aa_enabled(), cur_has_img);
     lv_image_set_src(reader_page_img_, dsc);
     lv_obj_invalidate(reader_page_img_);
 
-    const bool cur_has_img = rendered_page_has_image(cur_pages_[static_cast<size_t>(cur_page_)]);
     if (cur_has_img || reader_last_page_had_image_) {
         hal_.request_full_refresh();
         turns_since_full_refresh_ = 0;
@@ -530,25 +566,37 @@ void AvocadoApp::render_reader() {
     const int foot_h = reader_footer_bar_h();
     const int canvas_h = std::max(320, reader_view_h() - top_h - foot_h);
 
-    // Ensure PageRenderer height matches active status line geometry
-    if (renderer_.height() != canvas_h || renderer_.width() != reader_view_w()) {
+    // Ensure PageRenderer height & fonts are active before drawing
+    if (!renderer_.has_fonts() || renderer_.height() != canvas_h || renderer_.width() != reader_view_w()) {
+        const int prev_para = (!cur_pages_.empty() && cur_page_ >= 0 &&
+                               cur_page_ < static_cast<int>(cur_pages_.size()) &&
+                               !cur_pages_[static_cast<size_t>(cur_page_)].lines.empty())
+                                  ? cur_pages_[static_cast<size_t>(cur_page_)].lines.front().para_idx
+                                  : -1;
         configure_page_renderer();
-        renderer_.paginate_begin(cur_paragraphs_, cur_pages_, cur_page_);
+        renderer_.paginate_begin(cur_paragraphs_, cur_pages_, prev_para >= 0 ? 0 : cur_page_);
+        if (prev_para >= 0) {
+            while (!renderer_.pagination_complete()) {
+                bool passed = false;
+                if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
+                    for (const auto& ln : cur_pages_.back().lines) {
+                        if (ln.para_idx >= prev_para) { passed = true; break; }
+                    }
+                }
+                if (passed) break;
+                if (!renderer_.paginate_step(cur_pages_, 16)) break;
+            }
+            cur_page_ = PageRenderer::find_page_for_para(cur_pages_, prev_para);
+        }
         cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
     }
 
-    // Collect legacy full-line and word-exact highlights for current chapter/page
+    const auto& cur_page_obj = cur_pages_[static_cast<size_t>(cur_page_)];
+    // Collect layout-anchored highlights for current chapter/page
     std::unordered_set<int> hl_lines;
     std::vector<std::pair<int, int>> hl_word_ranges;
-    for (const auto& h : book_prog_.highlights) {
-        if (h.chapter_idx == cur_chapter_ && h.page_idx == cur_page_) {
-            if (h.start_word >= 0 && h.end_word >= 0) {
-                hl_word_ranges.emplace_back(h.start_word, h.end_word);
-            } else {
-                hl_lines.insert(h.line_idx);
-            }
-        }
-    }
+    collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
+                            hl_word_ranges, hl_lines);
 
     const lv_image_dsc_t* dsc = nullptr;
     const bool has_hl = !hl_lines.empty() || !hl_word_ranges.empty();
@@ -566,8 +614,8 @@ void AvocadoApp::render_reader() {
             if (dsc) cur_word_boxes_ = std::move(new_words);
         }
     }
-    if (!dsc) {
-        dsc = renderer_.render_page(cur_pages_[static_cast<size_t>(cur_page_)], cur_word_boxes_,
+    if (!dsc && renderer_.has_fonts()) {
+        dsc = renderer_.render_page(cur_page_obj, cur_word_boxes_,
                                     hl_lines.empty() ? nullptr : &hl_lines,
                                     sel_start_idx_, sel_end_idx_,
                                     hl_word_ranges.empty() ? nullptr : &hl_word_ranges);
@@ -579,14 +627,26 @@ void AvocadoApp::render_reader() {
         reader_top_bar_ = render_reader_status_line(root_, cfg_.reader_status.top, true, top_h, true, reader_top_zones_);
     }
 
+    if (!renderer_.has_fonts() || !dsc || !dsc->data || dsc->data_size == 0) {
+        lv_obj_t* err_lbl = r_label(root_,
+                                    "No readable font loaded.\nAdd a .ttf font to /fonts and reopen.",
+                                    f_sm(), rc_ink(dark));
+        lv_obj_set_style_text_align(err_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(err_lbl);
+        lv_obj_invalidate(root_);
+        return;
+    }
+
     lv_obj_t* page_img = lv_image_create(root_);
     reader_page_img_ = page_img;
+    const bool cur_has_img = rendered_page_has_image(cur_pages_[static_cast<size_t>(cur_page_)]);
+    hal_.set_page_image_role(page_img, aa_on, cur_has_img);
     lv_image_set_src(page_img, dsc);
     lv_obj_align(page_img, LV_ALIGN_TOP_MID, 0, top_h);
     lv_obj_add_flag(page_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_invalidate(root_);
 
     {
-        const bool cur_has_img = rendered_page_has_image(cur_pages_[static_cast<size_t>(cur_page_)]);
         if (cur_has_img || reader_last_page_had_image_) {
             hal_.request_full_refresh();
             turns_since_full_refresh_ = 0;

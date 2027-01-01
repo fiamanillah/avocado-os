@@ -1,17 +1,33 @@
 package com.avocado.companion.ui.screens.reader
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.BaselineShift
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.engine.BlockKind
@@ -181,4 +197,78 @@ internal fun formatTimeRemainingLabel(chMin: Int, bookMin: Int): String {
         else -> "${m / 60}h ${m % 60}m"
     }
     return if (chMin == bookMin) "${fmt(bookMin)} left" else "${fmt(chMin)} in ch · ${fmt(bookMin)} left"
+}
+
+/**
+ * Shared block renderer used identically by both Paged and Scroll reader views so typography,
+ * scene breaks, code blocks, headings, and blockquotes stay visually uniform.
+ */
+@Composable
+internal fun ReaderBlockContent(
+    kind: BlockKind,
+    styledText: AnnotatedString,
+    bodyStyle: TextStyle,
+    fontSizeSp: Float,
+    lineHeightMult: Float,
+    theme: ReaderTheme,
+    modifier: Modifier = Modifier
+) {
+    when (kind) {
+        BlockKind.SCENE_BREAK -> Text(
+            text = styledText,
+            style = bodyStyle.copy(textAlign = TextAlign.Center, letterSpacing = 4.sp),
+            color = theme.muted,
+            modifier = modifier
+        )
+        BlockKind.CODE_BLOCK -> Box(
+            modifier = modifier
+                .background(theme.muted.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                .padding(10.dp)
+        ) {
+            Text(
+                text = styledText,
+                style = bodyStyle.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = (fontSizeSp * 0.88f).sp,
+                    lineHeight = (fontSizeSp * lineHeightMult * 0.90f).sp,
+                    textAlign = TextAlign.Start
+                ),
+                color = theme.fg
+            )
+        }
+        BlockKind.HEADING -> Text(
+            text = styledText,
+            style = bodyStyle.copy(
+                fontSize = (fontSizeSp * 1.15f).sp,
+                lineHeight = (fontSizeSp * lineHeightMult * 1.12f).sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Start
+            ),
+            color = theme.fg,
+            modifier = modifier
+        )
+        BlockKind.QUOTE -> Row(
+            modifier = modifier.height(IntrinsicSize.Min).padding(start = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(Modifier.width(2.5.dp).fillMaxHeight().background(theme.muted.copy(alpha = 0.45f)))
+            Text(
+                text = styledText,
+                style = bodyStyle.copy(
+                    fontStyle = FontStyle.Italic,
+                    fontSize = (fontSizeSp * 0.94f).sp,
+                    lineHeight = (fontSizeSp * lineHeightMult).sp,
+                    textAlign = TextAlign.Start
+                ),
+                color = theme.fg.copy(alpha = 0.92f),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        else -> Text(
+            text = styledText,
+            style = bodyStyle,
+            color = theme.fg,
+            modifier = modifier
+        )
+    }
 }

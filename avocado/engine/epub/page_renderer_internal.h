@@ -80,6 +80,7 @@ bool is_bengali_letter(uint32_t cp);
 bool is_preshaped_script(uint32_t cp);
 uint32_t first_meaningful_cp(const std::string& word);
 std::vector<ScriptRun> split_script_runs(const std::string& word);
+void split_words_into(const std::string& text, std::vector<std::string>& out);
 std::vector<std::string> split_words(const std::string& text);
 void draw_hline(std::vector<uint8_t>& px, int w, int h, int x0, int x1, int y,
                 uint8_t col, bool dither);
@@ -185,6 +186,7 @@ struct PageRenderer::Impl {
         int y = 0;
         RenderedPage cur_page;
     } pag, preloaded_pag;
+    std::vector<std::string> scratch_words;
     bool preloaded_pag_valid = false;
 
     ImageLoader image_loader;

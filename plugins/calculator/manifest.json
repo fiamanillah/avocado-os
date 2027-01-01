@@ -1,9 +1,9 @@
 {
   "id": "calculator",
   "name": "Calculator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "12-digit sequential calculator",
   "icon": "calculator",
   "entry": "app.elf",
-  "sha256": "370f0cdc4cf6af607619de0b0367786017ffc506a766413291a7648bca4a632f"
+  "sha256": "908d772660fd9c0364b65ad31c3c4d04615f5e53867d371071a4e0253a3df273"
 }

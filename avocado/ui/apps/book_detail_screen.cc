@@ -235,8 +235,8 @@ void AvocadoApp::book_detail_toggle_finished() {
     {
         std::lock_guard<std::mutex> clk(companion_mu_);
         progress_store_.save(detail_book_path_, bp);
+        BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     }
-    BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
     sync_rev_.fetch_add(1, std::memory_order_relaxed);
@@ -274,8 +274,8 @@ void AvocadoApp::book_detail_reset_progress() {
     {
         std::lock_guard<std::mutex> clk(companion_mu_);
         progress_store_.save(detail_book_path_, bp);
+        BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     }
-    BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     close_book_if_matches(detail_book_path_);
     library_cache_valid_ = false;
     sync_rev_.fetch_add(1, std::memory_order_relaxed);

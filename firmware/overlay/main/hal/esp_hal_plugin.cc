@@ -91,16 +91,20 @@ static void p_exit_app(void* host) {
     if (host) static_cast<EspHal*>(host)->request_plugin_exit();
 }
 
-const lv_font_t* s_plugin_fonts[5]{};
+const lv_font_t* s_plugin_fonts[7]{};
 
 static const lv_font_t* plugin_font(int size) {
-    const int idx = (size == AVOCADO_FONT_XS)     ? 0
-                    : (size == AVOCADO_FONT_SM)   ? 1
-                    : (size == AVOCADO_FONT_MD)   ? 2
-                    : (size == AVOCADO_FONT_LG)   ? 3
-                    : (size == AVOCADO_FONT_ICON) ? 4
-                                                  : 1;
+    int idx = 1;
+    if (size == AVOCADO_FONT_XS) idx = 0;
+    else if (size == AVOCADO_FONT_SM) idx = 1;
+    else if (size == AVOCADO_FONT_MD) idx = 2;
+    else if (size == AVOCADO_FONT_LG) idx = 3;
+    else if (size == AVOCADO_FONT_ICON) idx = 4;
+    else if (size == AVOCADO_FONT_XL) idx = 5;
+    else if (size == AVOCADO_FONT_ICON_LG) idx = 6;
     if (s_plugin_fonts[idx]) return s_plugin_fonts[idx];
+    if (size == AVOCADO_FONT_XL && s_plugin_fonts[3]) return s_plugin_fonts[3];
+    if (size == AVOCADO_FONT_ICON_LG && s_plugin_fonts[4]) return s_plugin_fonts[4];
     if (s_plugin_fonts[1]) return s_plugin_fonts[1];
 #if defined(LV_FONT_MONTSERRAT_20) && LV_FONT_MONTSERRAT_20
     return &lv_font_montserrat_20;
@@ -193,9 +197,12 @@ static void p_set_align(void* widget, int align) {
             const int32_t rw = lv_obj_get_width(o);
             const int32_t sw = lv_obj_get_style_width(o, LV_PART_MAIN);
             const int32_t bw = (rw > 0) ? rw : sw;
+            const int32_t rh = lv_obj_get_height(o);
+            const int32_t sh = lv_obj_get_style_height(o, LV_PART_MAIN);
+            const int32_t bh = (rh > 0) ? rh : sh;
             if (bw > 48 && bw <= 2048 && ba == LV_ALIGN_LEFT_MID) {
                 lv_obj_set_width(lbl, bw - 24);
-                lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+                lv_label_set_long_mode(lbl, (bh >= 68) ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
             }
         }
     }
@@ -344,13 +351,15 @@ std::once_flag s_plugin_syms_once;
 }  // namespace
 
 void EspHal::set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
-                              const void* icon_sm) {
+                              const void* icon_sm, const void* xl, const void* icon_lg) {
     std::lock_guard<std::mutex> lk(s_plugin_mu);
     s_plugin_fonts[0] = static_cast<const lv_font_t*>(xs);
     s_plugin_fonts[1] = static_cast<const lv_font_t*>(sm);
     s_plugin_fonts[2] = static_cast<const lv_font_t*>(md);
     s_plugin_fonts[3] = static_cast<const lv_font_t*>(lg);
     s_plugin_fonts[4] = static_cast<const lv_font_t*>(icon_sm);
+    s_plugin_fonts[5] = static_cast<const lv_font_t*>(xl);
+    s_plugin_fonts[6] = static_cast<const lv_font_t*>(icon_lg);
 }
 
 void EspHal::set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) {
@@ -431,21 +440,14 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
     buf.shrink_to_fit();
 
     auto* cont = static_cast<lv_obj_t*>(lv_root);
-    static lv_obj_t* s_hooked_cont = nullptr;
     s_plugin.container = cont;
-    if (s_hooked_cont != cont) {
-        s_hooked_cont = cont;
-        lv_obj_add_event_cb(cont, [](lv_event_t* e) {
-            if (s_hooked_cont == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
-                s_hooked_cont = nullptr;
-            }
-            if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
-                s_plugin.loaded.store(false, std::memory_order_release);
-                s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
-                s_plugin.container = nullptr;
-            }
-        }, LV_EVENT_DELETE, nullptr);
-    }
+    lv_obj_add_event_cb(cont, [](lv_event_t* e) {
+        if (s_plugin.container == static_cast<lv_obj_t*>(lv_event_get_target(e))) {
+            s_plugin.loaded.store(false, std::memory_order_release);
+            s_plugin.session_gen.fetch_add(1, std::memory_order_acq_rel);
+            s_plugin.container = nullptr;
+        }
+    }, LV_EVENT_DELETE, nullptr);
 
     const size_t slash = elf_path.rfind('/');
     s_plugin.data_path = (slash != std::string::npos) ? (elf_path.substr(0, slash + 1) + "data.tsv") : "";

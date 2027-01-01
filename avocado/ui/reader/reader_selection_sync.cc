@@ -61,8 +61,24 @@ bool AvocadoApp::reader_selection_is_highlighted() const {
     std::unordered_set<int> sel_lines;
     for (int i = lo; i <= hi; ++i) sel_lines.insert(cur_word_boxes_[static_cast<size_t>(i)].line_idx);
 
+    const auto& wb_lo = cur_word_boxes_[static_cast<size_t>(lo)];
+    const auto& wb_hi = cur_word_boxes_[static_cast<size_t>(hi)];
+    const bool has_sel_anchor = (wb_lo.para_idx >= 0 && wb_hi.para_idx >= 0 &&
+                                 wb_lo.para_word_idx >= 0 && wb_hi.para_word_idx >= 0);
+
     for (const auto& h : book_prog_.highlights) {
-        if (h.chapter_idx != cur_chapter_ || h.page_idx != cur_page_) continue;
+        if (h.chapter_idx != cur_chapter_) continue;
+        int hsp = h.start_para, hspw = h.start_para_word, hep = h.end_para, hepw = h.end_para_word;
+        if ((hsp < 0 || hep < 0) && !cur_paragraphs_.empty()) {
+            (void)resolve_highlight_para_span(h, cur_paragraphs_, hsp, hspw, hep, hepw);
+        }
+        if (has_sel_anchor && hsp >= 0 && hep >= 0) {
+            const bool ends_before = (hep < wb_lo.para_idx) || (hep == wb_lo.para_idx && hepw < wb_lo.para_word_idx);
+            const bool starts_after = (hsp > wb_hi.para_idx) || (hsp == wb_hi.para_idx && hspw > wb_hi.para_word_idx);
+            if (!ends_before && !starts_after) return true;
+            continue;
+        }
+        if (h.page_idx != cur_page_) continue;
         if (h.start_word >= 0 && h.end_word >= 0) {
             if (h.start_word <= hi && h.end_word >= lo) return true;
         } else if (sel_lines.count(h.line_idx) > 0) {
@@ -82,16 +98,31 @@ void AvocadoApp::reader_highlight_selection() {
     std::unordered_set<int> sel_lines;
     for (int i = lo; i <= hi; ++i) sel_lines.insert(cur_word_boxes_[static_cast<size_t>(i)].line_idx);
 
+    const auto& wb_lo = cur_word_boxes_[static_cast<size_t>(lo)];
+    const auto& wb_hi = cur_word_boxes_[static_cast<size_t>(hi)];
+    const bool has_sel_anchor = (wb_lo.para_idx >= 0 && wb_hi.para_idx >= 0 &&
+                                 wb_lo.para_word_idx >= 0 && wb_hi.para_word_idx >= 0);
+
     if (reader_selection_is_highlighted()) {
-        // Remove all highlights overlapping this selection
+        // Remove all highlights overlapping this selection (anchor-aware across any font/size reflow)
         auto& hls = book_prog_.highlights;
         hls.erase(std::remove_if(hls.begin(), hls.end(), [&](const Highlight& h) {
-            if (h.chapter_idx != cur_chapter_ || h.page_idx != cur_page_) return false;
+            if (h.chapter_idx != cur_chapter_) return false;
+            int hsp = h.start_para, hspw = h.start_para_word, hep = h.end_para, hepw = h.end_para_word;
+            if ((hsp < 0 || hep < 0) && !cur_paragraphs_.empty()) {
+                (void)resolve_highlight_para_span(h, cur_paragraphs_, hsp, hspw, hep, hepw);
+            }
+            if (has_sel_anchor && hsp >= 0 && hep >= 0) {
+                const bool ends_before = (hep < wb_lo.para_idx) || (hep == wb_lo.para_idx && hepw < wb_lo.para_word_idx);
+                const bool starts_after = (hsp > wb_hi.para_idx) || (hsp == wb_hi.para_idx && hspw > wb_hi.para_word_idx);
+                return !ends_before && !starts_after;
+            }
+            if (h.page_idx != cur_page_) return false;
             if (h.start_word >= 0 && h.end_word >= 0) return (h.start_word <= hi && h.end_word >= lo);
             return sel_lines.count(h.line_idx) > 0;
         }), hls.end());
     } else {
-        // Save full word-exact highlight/clipping range (up to 2048 chars; UI cards truncate preview only).
+        // Save full word-exact highlight/clipping range with chapter text anchor so font/size reflows never shift it!
         std::string excerpt = selected_reader_text();
         if (excerpt.size() > 2048) excerpt = excerpt.substr(0, 2045) + "...";
         Highlight hl;
@@ -102,9 +133,14 @@ void AvocadoApp::reader_highlight_selection() {
         hl.start_word = lo;
         hl.end_word = hi;
         hl.created_ts = rtc_epoch_sec();
+        hl.start_para = wb_lo.para_idx;
+        hl.start_para_word = wb_lo.para_word_idx;
+        hl.end_para = wb_hi.para_idx;
+        hl.end_para_word = wb_hi.para_word_idx;
         book_prog_.highlights.push_back(std::move(hl));
     }
 
+    invalidate_page_cache_chapter(cur_chapter_);
     clippings_dirty_ = true;
     clippings_dirty_ms_ = last_tick_ms_;
     progress_dirty_ms_ = last_tick_ms_;

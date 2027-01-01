@@ -19,10 +19,15 @@ struct Highlight {
     int page_idx = 0;
     int line_idx = 0;
     std::string text;
-    int start_word = -1;  // -1 = legacy full-line highlight; >= 0 = exact word index range
+    int start_word = -1;  // -1 = legacy full-line highlight; >= 0 = page-local word index range
     int end_word = -1;
     uint64_t created_ts = 0;
     std::string note;
+    // Layout-independent chapter text anchor (survives font family/size/margin reflow!)
+    int start_para = -1;
+    int start_para_word = -1;
+    int end_para = -1;
+    int end_para_word = -1;
 };
 
 struct BookFormatOverride {
@@ -68,6 +73,10 @@ struct GlobalHighlight {
     uint64_t created_ts = 0;
     std::string text;
     std::string note;
+    int start_para = -1;
+    int start_para_word = -1;
+    int end_para = -1;
+    int end_para_word = -1;
 };
 
 struct ProgressSummaryInfo {

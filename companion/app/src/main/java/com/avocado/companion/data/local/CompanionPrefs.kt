@@ -3,6 +3,7 @@ package com.avocado.companion.data.local
 import android.content.Context
 import android.net.Uri
 import com.avocado.companion.data.sync.DeviceSettingsSnapshot
+import com.avocado.companion.data.sync.DeviceStatsSummary
 import com.avocado.companion.data.sync.DeviceStatus
 import com.avocado.companion.data.sync.KoSyncConfig
 import com.avocado.companion.data.sync.PendingClipDelete
@@ -150,6 +151,10 @@ class CompanionPrefs(context: Context) {
         get() = prefs.getBoolean("sync_light_only", true)
         set(v) = prefs.edit().putBoolean("sync_light_only", v).apply()
 
+    var lastDeviceWorkspace: String
+        get() = prefs.getString("ui_device_workspace", "Books & Sync") ?: "Books & Sync"
+        set(v) = prefs.edit().putString("ui_device_workspace", v).apply()
+
     val companionDeviceId: String
         get() {
             val existing = prefs.getString("companion_device_id", null)
@@ -205,6 +210,38 @@ class CompanionPrefs(context: Context) {
         prefs.edit().putString("kh_$relPath", hash).apply()
     }
 
+    fun moveCachedKoHash(oldRelPath: String, newRelPath: String) {
+        if (oldRelPath == newRelPath) return
+        val existing = getCachedKoHash(oldRelPath)
+        if (existing.isNotBlank()) {
+            prefs.edit()
+                .putString("kh_$newRelPath", existing)
+                .remove("kh_$oldRelPath")
+                .apply()
+        }
+    }
+
+    fun loadPendingDeviceBookDeletes(): Set<String> {
+        val raw = prefs.getString("pending_device_book_deletes", "").orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toCollection(linkedSetOf())
+    }
+
+    fun enqueuePendingDeviceBookDeletes(relPaths: Collection<String>) {
+        if (relPaths.isEmpty()) return
+        val cur = loadPendingDeviceBookDeletes().toMutableSet()
+        cur.addAll(relPaths.map { it.trim() }.filter { it.isNotBlank() })
+        prefs.edit().putString("pending_device_book_deletes", cur.joinToString("\n")).apply()
+    }
+
+    fun removePendingDeviceBookDeletes(relPaths: Collection<String>) {
+        if (relPaths.isEmpty()) return
+        val cur = loadPendingDeviceBookDeletes().toMutableSet()
+        if (cur.removeAll(relPaths.toSet())) {
+            prefs.edit().putString("pending_device_book_deletes", cur.joinToString("\n")).apply()
+        }
+    }
+
     // ---- Reader Position & Preferences ----
 
     fun saveReaderPosition(relPath: String, chapterIdx: Int, pct: Int, paraIdx: Int, chapterFrac: Float) {
@@ -229,6 +266,18 @@ class CompanionPrefs(context: Context) {
         val savedPct = parts[1].toIntOrNull() ?: return null
         val savedFrac = parts[3].toFloatOrNull() ?: return null
         return if (savedCh == ch && savedPct == pct) savedFrac else null
+    }
+
+    fun clearReaderPosition(relPath: String) {
+        prefs.edit().remove("reader_pos_$relPath").apply()
+    }
+
+    fun clearBookSyncPrefs(relPath: String) {
+        prefs.edit()
+            .remove("reader_pos_$relPath")
+            .remove("rbmk_$relPath")
+            .remove("hlc_$relPath")
+            .apply()
     }
 
     fun loadReaderPrefs(): ReaderPrefs {
@@ -406,6 +455,11 @@ class CompanionPrefs(context: Context) {
     fun saveCachedSettings(s: DeviceSettingsSnapshot) {
         runCatching {
             val o = JSONObject().apply {
+                put("fl_enabled", s.flEnabled)
+                put("fl_brightness", s.flBrightness)
+                put("fl_warmth", s.flWarmth)
+                put("refresh_mode", s.refreshMode)
+                put("full_refresh_interval", s.fullRefreshInterval)
                 put("sleep_style", s.sleepStyle)
                 put("selected_wallpaper", s.selectedWallpaper)
                 put("lock_show_clock", s.lockShowClock)
@@ -421,6 +475,7 @@ class CompanionPrefs(context: Context) {
                 put("yearly_book_goal", s.yearlyBookGoal)
                 put("standby_min", s.standbyMin)
                 put("poweroff_min", s.poweroffMin)
+                put("face_down_sleep", s.faceDownSleep)
                 put("cpu_mode", s.cpuMode)
                 put("kosync_enabled", s.kosyncEnabled)
                 put("kosync_url", s.kosyncUrl)
@@ -443,6 +498,11 @@ class CompanionPrefs(context: Context) {
                 return (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) }
             }
             DeviceSettingsSnapshot(
+                flEnabled = o.optBoolean("fl_enabled", true),
+                flBrightness = o.optInt("fl_brightness", 35),
+                flWarmth = o.optInt("fl_warmth", 45),
+                refreshMode = o.optInt("refresh_mode", 1),
+                fullRefreshInterval = o.optInt("full_refresh_interval", 8),
                 sleepStyle = o.optInt("sleep_style", 0),
                 selectedWallpaper = o.optString("selected_wallpaper", ""),
                 lockShowClock = o.optBoolean("lock_show_clock", true),
@@ -458,6 +518,7 @@ class CompanionPrefs(context: Context) {
                 yearlyBookGoal = o.optInt("yearly_book_goal", 24),
                 standbyMin = o.optInt("standby_min", 5),
                 poweroffMin = o.optInt("poweroff_min", 60),
+                faceDownSleep = o.optBoolean("face_down_sleep", true),
                 cpuMode = o.optInt("cpu_mode", 0),
                 kosyncEnabled = o.optBoolean("kosync_enabled", false),
                 kosyncUrl = o.optString("kosync_url", "https://sync.koreader.rocks"),
@@ -466,6 +527,55 @@ class CompanionPrefs(context: Context) {
                 availableFonts = arr("available_fonts"),
                 availableWallpapers = arr("available_wallpapers"),
                 availableDicts = arr("available_dicts")
+            )
+        }.getOrNull()
+    }
+
+    fun saveCachedStatsSummary(s: DeviceStatsSummary?) {
+        if (s == null) {
+            prefs.edit().remove("cache_stats_summary").apply()
+            return
+        }
+        runCatching {
+            val o = JSONObject().apply {
+                put("today_minutes", s.todayMinutes)
+                put("today_pages", s.todayPages)
+                put("week_minutes", s.weekMinutes)
+                put("month_minutes", s.monthMinutes)
+                put("total_minutes", s.totalMinutes)
+                put("total_pages", s.totalPages)
+                put("avg_week_minutes", s.avgWeekMinutes)
+                put("current_streak", s.currentStreak)
+                put("longest_streak", s.longestStreak)
+                put("active_days", s.activeDays)
+                put("books_finished_year", s.booksFinishedYear)
+                put("books_finished_total", s.booksFinishedTotal)
+                put("daily_goal_min", s.dailyGoalMin)
+                put("yearly_book_goal", s.yearlyBookGoal)
+            }
+            prefs.edit().putString("cache_stats_summary", o.toString()).apply()
+        }
+    }
+
+    fun loadCachedStatsSummary(): DeviceStatsSummary? {
+        val raw = prefs.getString("cache_stats_summary", null) ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            DeviceStatsSummary(
+                todayMinutes = o.optInt("today_minutes", 0),
+                todayPages = o.optInt("today_pages", 0),
+                weekMinutes = o.optInt("week_minutes", 0),
+                monthMinutes = o.optInt("month_minutes", 0),
+                totalMinutes = o.optInt("total_minutes", 0),
+                totalPages = o.optInt("total_pages", 0),
+                avgWeekMinutes = o.optInt("avg_week_minutes", 0),
+                currentStreak = o.optInt("current_streak", 0),
+                longestStreak = o.optInt("longest_streak", 0),
+                activeDays = o.optInt("active_days", 0),
+                booksFinishedYear = o.optInt("books_finished_year", 0),
+                booksFinishedTotal = o.optInt("books_finished_total", 0),
+                dailyGoalMin = o.optInt("daily_goal_min", 30),
+                yearlyBookGoal = o.optInt("yearly_book_goal", 24)
             )
         }.getOrNull()
     }

@@ -163,17 +163,22 @@ std::vector<ScriptRun> split_script_runs(const std::string& word) {
     return runs;
 }
 
-std::vector<std::string> split_words(const std::string& text) {
-    std::vector<std::string> words;
+void split_words_into(const std::string& text, std::vector<std::string>& words) {
+    words.clear();
     size_t i = 0;
     while (i < text.size()) {
-        while (i < text.size() && text[i] == ' ') ++i;
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
         if (i >= text.size()) break;
         size_t j = i;
-        while (j < text.size() && text[j] != ' ') ++j;
-        words.push_back(text.substr(i, j - i));
+        while (j < text.size() && text[j] != ' ' && text[j] != '\t' && text[j] != '\r' && text[j] != '\n') ++j;
+        words.emplace_back(text.data() + i, j - i);
         i = j;
     }
+}
+
+std::vector<std::string> split_words(const std::string& text) {
+    std::vector<std::string> words;
+    split_words_into(text, words);
     return words;
 }
 

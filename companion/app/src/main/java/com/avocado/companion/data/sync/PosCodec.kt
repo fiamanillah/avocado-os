@@ -79,11 +79,11 @@ object PosCodec {
             when (k) {
                 "path" -> path = v
                 "title" -> title = v
-                "chapter" -> chapter = v.toIntOrNull() ?: 0
-                "page" -> page = v.toIntOrNull() ?: 0
-                "progress" -> pct = v.toIntOrNull() ?: 0
+                "chapter" -> chapter = (v.toIntOrNull() ?: 0).coerceAtLeast(0)
+                "page" -> page = (v.toIntOrNull() ?: 0).coerceAtLeast(0)
+                "progress" -> pct = (v.toIntOrNull() ?: 0).coerceIn(0, 100)
                 "finished" -> fin = (v.toIntOrNull() ?: 0) != 0
-                "seconds" -> secs = v.toLongOrNull() ?: 0L
+                "seconds" -> secs = (v.toLongOrNull() ?: 0L).coerceAtLeast(0L)
                 "updated_ts" -> ts = v.toLongOrNull() ?: 0L
                 "bookmark" -> bmk++
                 "highlight_c" -> {

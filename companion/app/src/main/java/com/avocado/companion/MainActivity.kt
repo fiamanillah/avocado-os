@@ -7,6 +7,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,17 +30,23 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
 import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.TabletAndroid
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -48,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.avocado.companion.data.local.ClippingEntity
 import com.avocado.companion.ui.MainViewModel
 import com.avocado.companion.ui.components.FolioNavBar
 import com.avocado.companion.ui.components.NavTab
@@ -125,7 +138,17 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
     var currentTab by remember { mutableIntStateOf(0) }
     var selectedBookPath by remember { mutableStateOf<String?>(null) }
     var readingBookPath by remember { mutableStateOf<String?>(null) }
+    var initialClipPeek by remember { mutableStateOf<ClippingEntity?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val openClipInReader: (ClippingEntity) -> Unit = { clip ->
+        val target = books.find { it.relPath == clip.bookRelPath }
+            ?: books.find { clip.bookTitle.isNotBlank() && it.title.equals(clip.bookTitle, ignoreCase = true) }
+        if (target != null) {
+            initialClipPeek = clip
+            readingBookPath = target.relPath
+        }
+    }
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg
@@ -142,7 +165,7 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
         val bookClips = remember(clippings, readingBook) {
             clippings.filter {
                 it.bookRelPath == readingBook.relPath ||
-                    (readingBook.title.isNotBlank() && it.bookTitle.equals(readingBook.title, ignoreCase = true))
+                    (it.bookRelPath.isBlank() && readingBook.title.isNotBlank() && it.bookTitle.equals(readingBook.title, ignoreCase = true))
             }
         }
         Box(Modifier.fillMaxSize()) {
@@ -151,7 +174,11 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 book = readingBook,
                 bookClippings = bookClips,
                 isConnected = status.connected,
-                onBack = { readingBookPath = null }
+                initialClipPeek = initialClipPeek,
+                onBack = {
+                    initialClipPeek = null
+                    readingBookPath = null
+                }
             )
             SnackbarHost(
                 hostState = snackbarHostState,
@@ -179,7 +206,11 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 allBooks = books,
                 allClippings = clippings,
                 isConnected = status.connected,
-                onRead = { readingBookPath = openBook.relPath },
+                onRead = {
+                    initialClipPeek = null
+                    readingBookPath = openBook.relPath
+                },
+                onOpenClip = openClipInReader,
                 onBack = { selectedBookPath = null }
             )
             SnackbarHost(
@@ -197,97 +228,71 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .imePadding()
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            if (busyMsg != null || metadataProgress != null || syncStageLabel != null) {
-                val mp = metadataProgress
-                val frac = if (mp != null && mp.second > 0) (mp.first.toFloat() / mp.second.toFloat()).coerceIn(0f, 1f) else null
-                ProgressLine(
-                    progress = frac,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = Space.gutter, vertical = 2.dp)
+        Box(modifier = Modifier.fillMaxSize()) {
+            when (currentTab) {
+                0 -> LibraryScreen(
+                    vm = vm,
+                    books = books,
+                    categories = categories,
+                    status = status,
+                    lastSyncTs = lastSyncTs,
+                    metadataProgress = metadataProgress,
+                    onOpenBook = { selectedBookPath = it.relPath },
+                    onReadBook = {
+                        initialClipPeek = null
+                        readingBookPath = it.relPath
+                    },
+                    onOpenDeviceTab = { currentTab = 3 }
                 )
-            }
-            if (syncStageLabel != null) {
-                val etaText = syncEtaSeconds?.takeIf { it > 0 }?.let { sec ->
-                    if (sec >= 60) "~${sec / 60}m ${sec % 60}s left" else "~${sec}s left"
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Space.gutter),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = syncStageLabel.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Folio.InkSoft,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (etaText != null) {
-                        Text(
-                            text = etaText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Folio.Leaf,
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
-                    TextButton(onClick = { vm.cancelBackgroundSync() }) {
-                        Text(
-                            text = "Stop Sync",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Folio.Clay
-                        )
-                    }
-                }
-            }
-            Box(modifier = Modifier.weight(1f)) {
-                when (currentTab) {
-                    0 -> LibraryScreen(
-                        vm = vm,
-                        books = books,
-                        categories = categories,
-                        status = status,
-                        lastSyncTs = lastSyncTs,
-                        metadataProgress = metadataProgress,
-                        onOpenBook = { selectedBookPath = it.relPath },
-                        onReadBook = { readingBookPath = it.relPath },
-                        onOpenDeviceTab = { currentTab = 3 }
-                    )
-                    1 -> ClippingsScreen(vm = vm, clippings = clippings)
-                    2 -> StatsScreen(vm = vm, books = books, dailyStats = dailyStats)
-                    else -> DeviceScreen(
-                        vm = vm,
-                        status = status,
-                        lastSyncTs = lastSyncTs,
-                        transportMode = transportMode,
-                        wifiUrl = wifiUrl,
-                        settings = settings,
-                        categories = categories,
-                        books = books,
-                        fsItems = fsItems,
-                        wallpapers = wallpapers,
-                        screenshots = screenshots,
-                        autoDetectNote = autoDetectNote,
-                        isAutoDetecting = isAutoDetecting,
-                        usbHardware = usbHardware,
-                        koSyncConfig = koSyncConfig,
-                        koSyncStatus = koSyncStatus,
-                        savedKoSyncUrls = savedKoSyncUrls
-                    )
-                }
+                1 -> ClippingsScreen(
+                    vm = vm,
+                    clippings = clippings,
+                    onOpenClip = openClipInReader
+                )
+                2 -> StatsScreen(vm = vm, books = books, dailyStats = dailyStats)
+                else -> DeviceScreen(
+                    vm = vm,
+                    status = status,
+                    lastSyncTs = lastSyncTs,
+                    transportMode = transportMode,
+                    wifiUrl = wifiUrl,
+                    settings = settings,
+                    categories = categories,
+                    books = books,
+                    fsItems = fsItems,
+                    wallpapers = wallpapers,
+                    screenshots = screenshots,
+                    autoDetectNote = autoDetectNote,
+                    isAutoDetecting = isAutoDetecting,
+                    usbHardware = usbHardware,
+                    koSyncConfig = koSyncConfig,
+                    koSyncStatus = koSyncStatus,
+                    savedKoSyncUrls = savedKoSyncUrls
+                )
             }
         }
 
         val imeVisible = WindowInsets.isImeVisible
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val overlayBottomPadding = if (imeVisible) Space.sm else (Space.navClearance + navBottom + Space.sm)
+
+        FloatingActivityBanner(
+            visible = busyMsg != null || syncStageLabel != null || metadataProgress != null,
+            label = busyMsg ?: syncStageLabel ?: "Syncing…",
+            metadataProgress = metadataProgress,
+            syncEtaSeconds = syncEtaSeconds,
+            onStopSync = { vm.cancelBackgroundSync() },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = overlayBottomPadding, start = Space.gutter, end = Space.gutter)
+        )
+
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(
-                    bottom = if (imeVisible) Space.sm else (Space.navClearance + navBottom + Space.sm),
+                    bottom = overlayBottomPadding + if (busyMsg != null || syncStageLabel != null) 54.dp else 0.dp,
                     start = Space.gutter,
                     end = Space.gutter
                 )
@@ -300,6 +305,81 @@ private fun AvocadoCompanionRoot(vm: MainViewModel = viewModel()) {
                 onSelect = { currentTab = it },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
+        }
+    }
+}
+
+@Composable
+private fun FloatingActivityBanner(
+    visible: Boolean,
+    label: String,
+    metadataProgress: Pair<Int, Int>?,
+    syncEtaSeconds: Int?,
+    onStopSync: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + slideInVertically { it / 2 },
+        exit = fadeOut() + slideOutVertically { it / 2 },
+        modifier = modifier
+    ) {
+        val frac = if (metadataProgress != null && metadataProgress.second > 0) {
+            (metadataProgress.first.toFloat() / metadataProgress.second.toFloat()).coerceIn(0f, 1f)
+        } else null
+        val etaText = syncEtaSeconds?.takeIf { it > 0 }?.let { sec ->
+            if (sec >= 60) "~${sec / 60}m ${sec % 60}s" else "~${sec}s"
+        }
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Folio.PaperRaised,
+            border = BorderStroke(1.dp, Folio.Rule),
+            shadowElevation = 4.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = Space.md, vertical = Space.sm),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.sm)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Folio.Leaf
+                    )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Folio.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (etaText != null) {
+                        Text(
+                            text = etaText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Folio.Leaf
+                        )
+                    }
+                    IconButton(
+                        onClick = onStopSync,
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Stop sync",
+                            tint = Folio.Clay,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                ProgressLine(progress = frac, modifier = Modifier.fillMaxWidth())
+            }
         }
     }
 }

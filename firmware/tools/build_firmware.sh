@@ -146,8 +146,10 @@ free = part - sz
 pct_used = (sz * 100.0) / part
 pct_free = (free * 100.0) / part
 print(f"ota_0 summary: {sz:,} B ({sz/1048576:.2f} MiB) used ({pct_used:.2f}%), {free:,} B ({free/1048576:.2f} MiB) free ({pct_free:.2f}%) out of {part:,} B")
-if sz > 3_400_000:
-    print(f"WARNING: app binary {sz:,} B exceeds 3,400,000 B size budget!", file=sys.stderr)
+if sz > 4_980_000:
+    print(f"WARNING: app binary {sz:,} B critically close to 5 MiB ota_0 limit ({part:,} B)!", file=sys.stderr)
+elif sz > 4_200_000:
+    print(f"NOTICE: app binary {sz:,} B exceeds 80% of 5 MiB ota_0 budget ({free:,} B free).", file=sys.stderr)
 PY
 echo ""
 echo "Open the Chrome Web Flasher to back up & flash safely:"

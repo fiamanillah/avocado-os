@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,7 +54,11 @@ import com.avocado.companion.ui.components.Space
 import com.avocado.companion.ui.theme.Folio
 
 @Composable
-fun ClippingsScreen(vm: MainViewModel, clippings: List<ClippingEntity>) {
+fun ClippingsScreen(
+    vm: MainViewModel,
+    clippings: List<ClippingEntity>,
+    onOpenClip: (ClippingEntity) -> Unit = {}
+) {
     val ctx = LocalContext.current
     var query by remember { mutableStateOf("") }
     var selectedBook by remember { mutableStateOf("All") }
@@ -139,7 +144,12 @@ fun ClippingsScreen(vm: MainViewModel, clippings: List<ClippingEntity>) {
                 verticalArrangement = Arrangement.spacedBy(Space.md)
             ) {
                 items(filtered, key = { it.id }) { clip ->
-                    FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    FolioCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.large)
+                            .clickable { onOpenClip(clip) }
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(Space.md)
@@ -188,7 +198,7 @@ fun ClippingsScreen(vm: MainViewModel, clippings: List<ClippingEntity>) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Eyebrow("CH ${clip.chapterIdx + 1} · P.${clip.pageIdx + 1}", color = Folio.Leaf)
+                                Eyebrow("CH ${clip.chapterIdx + 1} · P.${clip.pageIdx + 1} · TAP TO OPEN", color = Folio.Leaf)
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                                 IconAction(

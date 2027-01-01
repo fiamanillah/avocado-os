@@ -70,6 +70,10 @@ void PageRenderer::release_fonts() {
     loaded_font_paths_.clear();
 }
 
+bool PageRenderer::has_fonts() const {
+    return impl_ && !impl_->slots.empty();
+}
+
 size_t PageRenderer::image_cache_count() const {
     return impl_->img_cache.size();
 }
@@ -180,7 +184,23 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
         if (!para.image_href.empty()) {
             int img_w = 0, img_h = 0;
             if (!impl_->get_image_dimensions(para.image_href, img_w, img_h) ||
-                (img_w <= 2 && img_h <= 2)) continue;
+                (img_w <= 2 && img_h <= 2)) {
+                if (paragraphs.size() == 1 && st.cur_page.lines.empty() && out_pages.empty()) {
+                    PageLayoutLine fb;
+                    fb.para_idx = cur_para_idx;
+                    fb.align_center = true;
+                    fb.y = st.eff_my;
+                    fb.words.push_back("[Cover / Image Section]");
+                    fb.word_widths.push_back(impl_->measure_word(fb.words[0], style_.font_size, style_.letter_spacing_px));
+                    fb.total_width = fb.word_widths[0];
+                    fb.avail_width = st.max_w;
+                    fb.x_start = st.eff_mx + std::max(0, (st.max_w - fb.total_width) / 2);
+                    st.cur_page.first_excerpt = "[Cover / Image Section]";
+                    st.cur_page.lines.push_back(std::move(fb));
+                    st.y += st.base_line_h;
+                }
+                continue;
+            }
 
             const int avail_h_page = std::max(120, st.max_y - st.eff_my - 8);
             float scale_w = static_cast<float>(st.max_w) / static_cast<float>(img_w);
@@ -219,7 +239,8 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
             continue;
         }
 
-        auto words = split_words(para.text);
+        auto& words = impl_->scratch_words;
+        split_words_into(para.text, words);
         if (words.empty()) continue;
 
         // Optional per-word mapping to para.links index (empty on normal prose!)
@@ -257,9 +278,11 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
         line.align_right = para.align_right;
         line.is_rtl_line = unicode_rtl_para;
         line.para_idx = cur_para_idx;
+        line.para_word_offset = 0;
         std::vector<int16_t> line_inline_links;
         bool first_line_of_para = true;
         int line_w = 0;
+        int line_start_wi = 0;
 
         auto cur_line_indent = [&]() -> int {
             bool allow = first_line_of_para && !para.is_heading && !para.align_center &&
@@ -270,6 +293,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
 
         auto flush_line = [&](bool is_last_line_of_para) {
             if (line.words.empty()) return;
+            line.para_word_offset = line_start_wi;
             if (st.y + lh > st.max_y && !st.cur_page.lines.empty()) commit_page();
             // Reset per-page map if commit_page() just moved us to a fresh page
             if (out_pages.size() != mapped_for_page_count) {
@@ -345,18 +369,45 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
             line_w = 0;
         };
 
-        for (size_t wi = 0; wi < words.size(); ++wi) {
-            int ww = impl_->measure_word(words[wi], px, style_.letter_spacing_px);
+        auto is_cjk_cp = [](uint32_t cp) {
+            return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) ||
+                   (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xF900 && cp <= 0xFAFF);
+        };
+        auto has_natural_breaks = [&](const std::string& w) {
+            if (w.find("\xe2\x80\x94") != std::string::npos ||
+                w.find("\xe2\x80\x93") != std::string::npos ||
+                w.find("\xc2\xa0") != std::string::npos) {
+                return true;
+            }
+            for (size_t i = 0; i < w.size();) {
+                uint32_t cp = next_utf8(w, i);
+                if (is_cjk_cp(cp)) return true;
+                if ((cp == '-' || cp == '/') && i < w.size()) return true;
+            }
+            return false;
+        };
+        auto push_piece = [&](std::string piece, int pw, int src_wi, bool is_split_piece) {
             int avail = std::max(60, st.max_w - cur_line_indent());
-            int add_w = line.words.empty() ? ww : (line_space_w + ww);
+            int add_w = line.words.empty() ? pw : (line_space_w + pw);
             if (!line.words.empty() && line_w + add_w > avail) {
                 flush_line(false);
-                add_w = ww;
+                avail = std::max(60, st.max_w - cur_line_indent());
+                add_w = pw;
             }
-            line.words.push_back(std::move(words[wi]));
-            line.word_widths.push_back(ww);
+            if (line.words.empty()) line_start_wi = src_wi;
+            if (is_split_piece && line.word_para_indices.empty()) {
+                line.word_para_indices.reserve(line.words.size() + 4);
+                for (size_t k = 0; k < line.words.size(); ++k) {
+                    line.word_para_indices.push_back(line_start_wi + static_cast<int>(k));
+                }
+            }
+            if (!line.word_para_indices.empty()) {
+                line.word_para_indices.push_back(src_wi);
+            }
+            line.words.push_back(std::move(piece));
+            line.word_widths.push_back(pw);
             if (!para_word_link.empty()) {
-                int16_t pl_idx = para_word_link[wi];
+                int16_t pl_idx = para_word_link[static_cast<size_t>(src_wi)];
                 if (pl_idx >= 0) {
                     if (line_inline_links.empty()) line_inline_links.assign(line.words.size() - 1, -1);
                     line_inline_links.push_back(pl_idx);
@@ -365,6 +416,98 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                 }
             }
             line_w += add_w;
+        };
+        auto emit_wrapped_token = [&](std::string tok, int tok_w, int src_wi) {
+            int fresh_avail = std::max(60, st.max_w - cur_line_indent());
+            bool need_split = (tok_w > fresh_avail) ||
+                              (!line.words.empty() && line_w + line_space_w + tok_w > fresh_avail && has_natural_breaks(tok));
+            if (!need_split) {
+                push_piece(std::move(tok), tok_w, src_wi, false);
+                return;
+            }
+            // Collect UTF-8 byte offsets where breaks are allowed cleanly (after hyphens/dashes/slashes or before CJK).
+            std::vector<size_t> cuts;
+            size_t pos = 0;
+            while (pos < tok.size()) {
+                size_t cur_pos = pos;
+                uint32_t cp = next_utf8(tok, pos);
+                if (is_cjk_cp(cp)) {
+                    if (cur_pos > 0 && (cuts.empty() || cuts.back() != cur_pos)) cuts.push_back(cur_pos);
+                    if (pos < tok.size()) cuts.push_back(pos);
+                } else if ((cp == '-' || cp == '/' || cp == 0x2013 || cp == 0x2014 || cp == 0x00A0) &&
+                           pos < tok.size() && cur_pos > 0) {
+                    cuts.push_back(pos);
+                }
+            }
+            size_t seg_start = 0;
+            size_t ci = 0;
+            while (seg_start < tok.size()) {
+                int avail_here = std::max(60, st.max_w - cur_line_indent());
+                int rem_on_line = line.words.empty() ? avail_here : std::max(0, avail_here - line_w - line_space_w);
+                size_t best_end = seg_start;
+                int best_w = 0;
+                // Greedily consume natural segments that fit on the current line (or on a fresh line).
+                auto try_fit = [&](int limit_w) {
+                    best_end = seg_start;
+                    best_w = 0;
+                    for (size_t k = ci; k < cuts.size(); ++k) {
+                        std::string cand = tok.substr(seg_start, cuts[k] - seg_start);
+                        int cw = impl_->measure_word(cand, px, style_.letter_spacing_px);
+                        if (cw <= limit_w) {
+                            best_end = cuts[k];
+                            best_w = cw;
+                            ci = k + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (ci == cuts.size()) {
+                        std::string cand = tok.substr(seg_start);
+                        int cw = impl_->measure_word(cand, px, style_.letter_spacing_px);
+                        if (cw <= limit_w) {
+                            best_end = tok.size();
+                            best_w = cw;
+                        }
+                    }
+                };
+                if (rem_on_line > 0) try_fit(rem_on_line);
+                if (best_end == seg_start) {
+                    if (!line.words.empty()) {
+                        flush_line(false);
+                        avail_here = std::max(60, st.max_w - cur_line_indent());
+                    }
+                    try_fit(avail_here);
+                }
+                if (best_end == seg_start) {
+                    // Single unbroken token still wider than avail_here: split safely at UTF-8 codepoint boundaries.
+                    size_t p = seg_start;
+                    size_t prev_p = seg_start;
+                    int prev_w = 0;
+                    while (p < tok.size()) {
+                        size_t next_p = p;
+                        (void)next_utf8(tok, next_p);
+                        int cw = impl_->measure_word(tok.substr(seg_start, next_p - seg_start),
+                                                     px, style_.letter_spacing_px);
+                        if (cw > avail_here && prev_p > seg_start) break;
+                        prev_p = next_p;
+                        prev_w = cw;
+                        p = next_p;
+                        if (cw > avail_here) break;
+                    }
+                    best_end = (prev_p > seg_start) ? prev_p : p;
+                    best_w = (prev_w > 0) ? prev_w
+                                          : impl_->measure_word(tok.substr(seg_start, best_end - seg_start),
+                                                                px, style_.letter_spacing_px);
+                    while (ci < cuts.size() && cuts[ci] <= best_end) ++ci;
+                }
+                push_piece(tok.substr(seg_start, best_end - seg_start), best_w, src_wi, true);
+                seg_start = best_end;
+            }
+        };
+
+        for (size_t wi = 0; wi < words.size(); ++wi) {
+            int ww = impl_->measure_word(words[wi], px, style_.letter_spacing_px);
+            emit_wrapped_token(std::move(words[wi]), ww, static_cast<int>(wi));
         }
         flush_line(true);
         if (para.is_heading) st.y += std::max(8, style_.font_size / 3);
@@ -372,7 +515,27 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
     }
 
     commit_page();
-    if (out_pages.empty()) out_pages.push_back(RenderedPage{});
+    if (out_pages.empty()) {
+        RenderedPage fb_pg;
+        if (!paragraphs.empty()) {
+            bool any_img = false;
+            for (const auto& p : paragraphs) {
+                if (!p.image_href.empty()) { any_img = true; break; }
+            }
+            PageLayoutLine fb;
+            fb.para_idx = 0;
+            fb.align_center = true;
+            fb.y = st.eff_my;
+            fb.words.push_back(any_img ? "[Cover / Image Section]" : "[Blank Section]");
+            fb.word_widths.push_back(impl_->measure_word(fb.words[0], style_.font_size, style_.letter_spacing_px));
+            fb.total_width = fb.word_widths[0];
+            fb.avail_width = st.max_w;
+            fb.x_start = st.eff_mx + std::max(0, (st.max_w - fb.total_width) / 2);
+            fb_pg.first_excerpt = fb.words[0];
+            fb_pg.lines.push_back(std::move(fb));
+        }
+        out_pages.push_back(std::move(fb_pg));
+    }
     st.complete = true;
     st.active = false;
     return out_pages.size() != start_pages;

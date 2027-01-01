@@ -100,6 +100,7 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
         int16_t link_idx;
     };
     std::vector<LineWordPos> lpos;
+    lpos.reserve(32);
 
     for (int li = 0; li < static_cast<int>(page.lines.size()); ++li) {
         const auto& line = page.lines[static_cast<size_t>(li)];
@@ -232,7 +233,8 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
             int16_t li_link = (src_idx < line.word_link_idx.size()) ? line.word_link_idx[src_idx] : -1;
             int wx = static_cast<int>(pen_x_f + 0.5f);
             lpos.push_back({wx, ww, global_word_idx, &w, li_link});
-            out_words.push_back({wx, line.y, ww, px + 4, li, w, li_link});
+            out_words.push_back({wx, line.y, ww, px + 4, li, w, li_link,
+                                 line.para_idx, line.word_para_idx(src_idx)});
             ++global_word_idx;
             pen_x_f += static_cast<float>(ww) + gap_f;
         }

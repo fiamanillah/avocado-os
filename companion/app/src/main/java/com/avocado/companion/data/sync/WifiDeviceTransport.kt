@@ -206,33 +206,54 @@ class WifiDeviceTransport(
     }
 
     override suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/clippings")
-            ?: return@withContext Result.failure(java.io.IOException("Failed to fetch clippings"))
+        val body = getResult("${baseUrl()}/api/clippings").getOrElse { return@withContext Result.failure(it) }
         runCatching { parseClippingsJson(body) }
     }
 
     override suspend fun fetchClippingsForBook(relPath: String): List<ClippingEntity> = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/clippings?book=${enc(relPath)}") ?: return@withContext emptyList()
+        val body = getResult("${baseUrl()}/api/clippings?book=${enc(relPath)}").getOrNull()
+            ?: return@withContext emptyList()
         runCatching { parseClippingsJson(body) }.getOrDefault(emptyList())
     }
 
     override suspend fun fetchClippings(): List<ClippingEntity> = fetchClippingsResult().getOrDefault(emptyList())
 
-    override suspend fun fetchStats(): List<DailyStatEntity> = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/stats") ?: return@withContext emptyList()
-        val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext emptyList()
-        val days = obj["days"]?.jsonArray ?: return@withContext emptyList()
-        days.mapNotNull { el ->
-            val o = el.jsonObject
-            val dk = o["date"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            DailyStatEntity(
-                dateKey = dk,
-                minutes = o["minutes"]?.jsonPrimitive?.intOrNull ?: 0,
-                pages = o["pages"]?.jsonPrimitive?.intOrNull ?: 0,
-                booksFinished = o["finished"]?.jsonPrimitive?.intOrNull ?: 0
+    override suspend fun fetchStatsResult(): Result<StatsSyncPayload> = withContext(Dispatchers.IO) {
+        val body = getResult("${baseUrl()}/api/stats").getOrElse { return@withContext Result.failure(it) }
+        runCatching {
+            val obj = json.parseToJsonElement(body).jsonObject
+            val days = obj["days"]?.jsonArray?.mapNotNull { el ->
+                val o = el.jsonObject
+                val dk = o["date"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                DailyStatEntity(
+                    dateKey = dk,
+                    minutes = o["minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                    pages = o["pages"]?.jsonPrimitive?.intOrNull ?: 0,
+                    booksFinished = o["finished"]?.jsonPrimitive?.intOrNull ?: 0
+                )
+            }.orEmpty()
+            val summary = DeviceStatsSummary(
+                todayMinutes = obj["today_minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                todayPages = obj["today_pages"]?.jsonPrimitive?.intOrNull ?: 0,
+                weekMinutes = obj["week_minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                monthMinutes = obj["month_minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                totalMinutes = obj["total_minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                totalPages = obj["total_pages"]?.jsonPrimitive?.intOrNull ?: 0,
+                avgWeekMinutes = obj["avg_week_minutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                currentStreak = obj["current_streak"]?.jsonPrimitive?.intOrNull ?: 0,
+                longestStreak = obj["longest_streak"]?.jsonPrimitive?.intOrNull ?: 0,
+                activeDays = obj["active_days"]?.jsonPrimitive?.intOrNull ?: 0,
+                booksFinishedYear = obj["books_finished_year"]?.jsonPrimitive?.intOrNull ?: 0,
+                booksFinishedTotal = obj["books_finished_total"]?.jsonPrimitive?.intOrNull ?: 0,
+                dailyGoalMin = obj["daily_goal_min"]?.jsonPrimitive?.intOrNull ?: 30,
+                yearlyBookGoal = obj["yearly_book_goal"]?.jsonPrimitive?.intOrNull ?: 24
             )
+            StatsSyncPayload(summary = summary, days = days)
         }
     }
+
+    override suspend fun fetchStats(): List<DailyStatEntity> =
+        fetchStatsResult().getOrNull()?.days.orEmpty()
 
     override suspend fun pushCategories(books: List<BookEntity>): Boolean = withContext(Dispatchers.IO) {
         val tsv = TsvSyncCodec.serializeCategoriesTsv(books)
@@ -334,16 +355,12 @@ class WifiDeviceTransport(
         postText("${baseUrl()}/api/fs/mkdir?root=${enc(root)}&dir=${enc(dir)}", "") != null
     }
 
-    override suspend fun moveFs(root: String, src: String, dst: String): Boolean = withContext(Dispatchers.IO) {
-        postText("${baseUrl()}/api/fs/move?root=${enc(root)}&src=${enc(src)}&dst=${enc(dst)}", "") != null
-    }
-
     override suspend fun deleteFs(root: String, path: String): Boolean = withContext(Dispatchers.IO) {
         postText("${baseUrl()}/api/fs/delete?root=${enc(root)}&path=${enc(path)}", "") != null
     }
 
     override suspend fun fetchSettings(): DeviceSettingsSnapshot? = withContext(Dispatchers.IO) {
-        val body = get("${baseUrl()}/api/settings") ?: return@withContext null
+        val body = getResult("${baseUrl()}/api/settings").getOrNull() ?: return@withContext null
         val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
         fun arr(k: String) = obj[k]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
         DeviceSettingsSnapshot(
@@ -385,10 +402,6 @@ class WifiDeviceTransport(
             "${it.key}=$clean"
         }
         postText("${baseUrl()}/api/settings", body) != null
-    }
-
-    override suspend fun precacheAll(): Boolean = withContext(Dispatchers.IO) {
-        postText("${baseUrl()}/api/precache", "") != null
     }
 
     override suspend fun fetchBookKoSyncHashes(relPath: String): Pair<String, String>? =

@@ -18,7 +18,7 @@ namespace {
 
 constexpr char kEidxMagic[4] = {'A', 'E', 'I', 'X'};
 constexpr char kPidxMagic[4] = {'A', 'P', 'I', 'X'};
-constexpr uint16_t kCacheVer = 1;
+constexpr uint16_t kCacheVer = 2;
 constexpr uint32_t kMaxVecItems = 8192;
 constexpr uint32_t kMaxStrBytes = 4096;
 
@@ -88,6 +88,7 @@ bool save_epub_index(const std::string& cache_dir, const std::string& book_path,
         for (uint32_t i = 0; i < tc; ++i) {
             write_str(f, d.toc[i].title);
             write_u32(f, static_cast<uint32_t>(std::max(0, d.toc[i].chapter_idx)));
+            write_str(f, d.toc[i].fragment);
         }
 
         uint32_t cc = static_cast<uint32_t>(std::min<size_t>(d.centered_classes.size(), kMaxVecItems));
@@ -147,7 +148,7 @@ bool load_epub_index(const std::string& cache_dir, const std::string& book_path,
     out.toc.resize(tc);
     for (uint32_t i = 0; i < tc; ++i) {
         uint32_t ch = 0;
-        if (!read_str(f, out.toc[i].title) || !read_u32(f, ch)) return false;
+        if (!read_str(f, out.toc[i].title) || !read_u32(f, ch) || !read_str(f, out.toc[i].fragment)) return false;
         out.toc[i].chapter_idx = static_cast<int>(ch);
     }
 

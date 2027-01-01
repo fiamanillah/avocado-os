@@ -131,6 +131,9 @@ interface ClippingDao {
 
     @Query("DELETE FROM clippings WHERE pendingSync = 0")
     suspend fun deleteAllSynced()
+
+    @Query("UPDATE clippings SET bookRelPath = :newRelPath WHERE bookRelPath = :oldRelPath")
+    suspend fun rekeyBook(oldRelPath: String, newRelPath: String)
 }
 
 @Dao
@@ -143,6 +146,15 @@ interface DailyStatDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<DailyStatEntity>)
+
+    @Query("DELETE FROM daily_stats")
+    suspend fun deleteAll()
+
+    @androidx.room.Transaction
+    suspend fun replaceAll(items: List<DailyStatEntity>) {
+        deleteAll()
+        if (items.isNotEmpty()) upsertAll(items)
+    }
 }
 
 @Database(

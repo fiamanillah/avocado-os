@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.59";
+    std::string running_version = "0.8.60";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -168,6 +168,9 @@ struct Hal {
     virtual void set_display_frozen(bool frozen) { (void)frozen; }
     virtual void set_preserve_sleep_on_poweroff(bool preserve) { (void)preserve; }
     virtual void set_reader_aa_mode(bool on) { (void)on; }
+    virtual void set_page_image_role(void* lv_img, bool grayscale_aa, bool has_illustration = false) {
+        (void)lv_img; (void)grayscale_aa; (void)has_illustration;
+    }
     virtual void set_full_refresh_interval(uint8_t n) { (void)n; }
     virtual void set_display_inverted(bool inv) { (void)inv; }
     virtual bool display_inverted() const { return false; }
@@ -336,8 +339,9 @@ struct Hal {
         std::function<void(const std::string&)> on_submit;
     };
     virtual void set_plugin_fonts(const void* xs, const void* sm, const void* md, const void* lg,
-                                  const void* icon_sm = nullptr) {
-        (void)xs; (void)sm; (void)md; (void)lg; (void)icon_sm;
+                                  const void* icon_sm = nullptr, const void* xl = nullptr,
+                                  const void* icon_lg = nullptr) {
+        (void)xs; (void)sm; (void)md; (void)lg; (void)icon_sm; (void)xl; (void)icon_lg;
     }
     virtual void set_plugin_prompt_handler(std::function<void(PluginTextPrompt)> fn) { (void)fn; }
     virtual bool launch_plugin(const std::string& elf_path, void* lv_root, int w, int h,

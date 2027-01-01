@@ -322,16 +322,22 @@ bool StarDict::read_definition(uint64_t offset, uint32_t size, std::string& out)
 bool StarDict::lookup_exact(const std::string& lower_key, DictEntry& out) const {
     if (!is_open() || anchors_.empty() || lower_key.empty()) return false;
 
-    // Binary search sparse anchors to locate the 64-entry block
+    // Binary search sparse anchors; include preceding block if anchor matches lower_key
+    // so duplicate/case-variant headwords right before an anchor are never skipped.
     size_t lo = 0, hi = anchors_.size();
     while (lo + 1 < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (anchors_[mid].key_lower <= lower_key) lo = mid;
+        if (anchors_[mid].key_lower < lower_key) lo = mid;
         else hi = mid;
     }
+    const size_t scan_lo = (lo > 0 && hi < anchors_.size() && anchors_[hi].key_lower == lower_key)
+                               ? lo
+                               : ((lo > 0 && anchors_[lo].key_lower == lower_key) ? lo - 1 : lo);
+    size_t scan_hi = scan_lo + 1;
+    while (scan_hi < anchors_.size() && anchors_[scan_hi].key_lower <= lower_key) ++scan_hi;
 
-    uint64_t start_off = anchors_[lo].idx_offset;
-    uint64_t end_off = (lo + 1 < anchors_.size()) ? anchors_[lo + 1].idx_offset : idx_size_;
+    uint64_t start_off = anchors_[scan_lo].idx_offset;
+    uint64_t end_off = (scan_hi < anchors_.size()) ? anchors_[scan_hi].idx_offset : idx_size_;
     if (end_off <= start_off || end_off - start_off > 262144u) {
         end_off = std::min(idx_size_, start_off + 65536u);
     }
@@ -376,22 +382,30 @@ bool StarDict::lookup_exact(const std::string& lower_key, DictEntry& out) const 
 }
 
 std::string StarDict::clean_word(const std::string& raw) {
-    // Strip leading/trailing ASCII punctuation and common smart quotes
-    size_t a = 0, b = raw.size();
+    std::string s = raw;
     auto is_trim = [](unsigned char c) {
         return std::isspace(c) || std::ispunct(c);
     };
-    while (a < b && is_trim(static_cast<unsigned char>(raw[a]))) ++a;
-    while (b > a && is_trim(static_cast<unsigned char>(raw[b - 1]))) --b;
-    std::string s = raw.substr(a, b - a);
-    // Strip UTF-8 curly quotes / em-dash if present at edges
-    auto strip_edge = [&](const char* tok) {
+    auto strip_edge = [&](const char* tok) -> bool {
         size_t len = std::strlen(tok);
-        if (s.size() >= len && s.compare(0, len, tok) == 0) s.erase(0, len);
-        if (s.size() >= len && s.compare(s.size() - len, len, tok) == 0) s.erase(s.size() - len);
+        bool did = false;
+        if (s.size() >= len && s.compare(0, len, tok) == 0) { s.erase(0, len); did = true; }
+        if (s.size() >= len && s.compare(s.size() - len, len, tok) == 0) { s.erase(s.size() - len); did = true; }
+        return did;
     };
-    for (const char* t : {"\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x98", "\xe2\x80\x99", "\xe2\x80\x94", "\xe2\x80\x93"}) {
-        strip_edge(t);
+    bool changed = true;
+    while (changed && !s.empty()) {
+        changed = false;
+        size_t a = 0, b = s.size();
+        while (a < b && is_trim(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && is_trim(static_cast<unsigned char>(s[b - 1]))) --b;
+        if (a > 0 || b < s.size()) {
+            s = s.substr(a, b - a);
+            changed = true;
+        }
+        for (const char* t : {"\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x98", "\xe2\x80\x99", "\xe2\x80\x94", "\xe2\x80\x93"}) {
+            if (strip_edge(t)) changed = true;
+        }
     }
     // Strip possessive 's
     if (s.size() > 2 && s.substr(s.size() - 2) == "'s") s.resize(s.size() - 2);
@@ -408,6 +422,7 @@ bool StarDict::lookup(const std::string& raw_word, DictEntry& out) const {
         return cand.size() >= 2 && lookup_exact(cand, out);
     };
     if (w.size() > 4 && w.substr(w.size() - 3) == "ies" && try_stem(w.substr(0, w.size() - 3) + "y")) return true;
+    if (w.size() > 4 && w.substr(w.size() - 3) == "ied" && try_stem(w.substr(0, w.size() - 3) + "y")) return true;
     if (w.size() > 4 && w.substr(w.size() - 3) == "ing") {
         std::string base = w.substr(0, w.size() - 3);
         if (try_stem(base) || try_stem(base + "e")) return true;
@@ -416,6 +431,7 @@ bool StarDict::lookup(const std::string& raw_word, DictEntry& out) const {
     if (w.size() > 3 && w.substr(w.size() - 2) == "ed") {
         std::string base = w.substr(0, w.size() - 2);
         if (try_stem(base) || try_stem(base + "e")) return true;
+        if (base.size() >= 2 && base.back() == base[base.size() - 2] && try_stem(base.substr(0, base.size() - 1))) return true;
     }
     if (w.size() > 3 && w.substr(w.size() - 2) == "es" && try_stem(w.substr(0, w.size() - 2))) return true;
     if (w.size() > 2 && w.back() == 's' && try_stem(w.substr(0, w.size() - 1))) return true;

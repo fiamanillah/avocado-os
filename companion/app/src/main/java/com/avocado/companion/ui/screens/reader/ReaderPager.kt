@@ -10,13 +10,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -400,7 +397,7 @@ internal fun PlayBooksHorizontalPager(
         val prevBlocks = chapterBlocksMap[chapterIdx - 1]
         val curBlocks = chapterBlocksMap[chapterIdx]
         val nextBlocks = chapterBlocksMap[chapterIdx + 1]
-        val pageCache = remember(pb, innerWidthPx, innerHeightPx, bodyStyle, headingStyle, theme) {
+        val pageCache = remember(pb, innerWidthPx, innerHeightPx, bodyStyle, headingStyle) {
             HashMap<Int, List<MeasuredPage>>()
         }
 
@@ -660,63 +657,15 @@ internal fun PlayBooksHorizontalPager(
                                 .background(if (isSpoken) Folio.Leaf.copy(alpha = if (theme.isDark) 0.24f else 0.14f) else Color.Transparent)
                                 .padding(horizontal = if (isSpoken) 6.dp else 0.dp, vertical = if (isSpoken) 2.dp else 0.dp)
 
-                            when (seg.kind) {
-                                BlockKind.SCENE_BREAK -> Text(
-                                    text = styledText,
-                                    style = bodyStyle.copy(textAlign = TextAlign.Center, letterSpacing = 4.sp),
-                                    color = theme.muted,
-                                    modifier = segModifier
-                                )
-                                BlockKind.CODE_BLOCK -> Box(
-                                    modifier = segModifier
-                                        .background(theme.muted.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
-                                        .padding(10.dp)
-                                ) {
-                                    Text(
-                                        text = styledText,
-                                        style = bodyStyle.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = (rp.fontSizeSp * 0.88f).sp,
-                                            lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 0.90f).sp,
-                                            textAlign = TextAlign.Start
-                                        ),
-                                        color = theme.fg
-                                    )
-                                }
-                                BlockKind.HEADING -> Text(
-                                    text = styledText,
-                                    style = bodyStyle.copy(
-                                        fontSize = (rp.fontSizeSp * 1.15f).sp,
-                                        lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 1.12f).sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        textAlign = TextAlign.Start
-                                    ),
-                                    color = theme.fg,
-                                    modifier = segModifier
-                                )
-                                BlockKind.QUOTE -> Row(
-                                    modifier = segModifier.height(IntrinsicSize.Min).padding(start = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Box(Modifier.width(2.5.dp).fillMaxHeight().background(theme.muted.copy(alpha = 0.45f)))
-                                    Text(
-                                        text = styledText,
-                                        style = bodyStyle.copy(
-                                            fontStyle = FontStyle.Italic,
-                                            fontSize = (rp.fontSizeSp * 0.94f).sp,
-                                            textAlign = TextAlign.Start
-                                        ),
-                                        color = theme.fg.copy(alpha = 0.92f),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                else -> Text(
-                                    text = styledText,
-                                    style = bodyStyle,
-                                    color = theme.fg,
-                                    modifier = segModifier
-                                )
-                            }
+                            ReaderBlockContent(
+                                kind = seg.kind,
+                                styledText = styledText,
+                                bodyStyle = bodyStyle,
+                                fontSizeSp = rp.fontSizeSp,
+                                lineHeightMult = rp.lineHeightMult,
+                                theme = theme,
+                                modifier = segModifier
+                            )
                         }
                     }
                 }

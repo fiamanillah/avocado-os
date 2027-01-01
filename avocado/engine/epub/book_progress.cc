@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace fs = std::filesystem;
 
@@ -206,6 +207,20 @@ bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
                 size_t hi = static_cast<size_t>(std::strtoul(v.substr(0, c1).c_str(), nullptr, 10));
                 if (hi < out.highlights.size()) {
                     out.highlights[hi].note = v.substr(c1 + 1);
+                }
+            }
+        } else if (k == "highlight_a") {
+            auto c1 = v.find('|');
+            auto c2 = (c1 == std::string::npos) ? std::string::npos : v.find('|', c1 + 1);
+            auto c3 = (c2 == std::string::npos) ? std::string::npos : v.find('|', c2 + 1);
+            auto c4 = (c3 == std::string::npos) ? std::string::npos : v.find('|', c3 + 1);
+            if (c4 != std::string::npos) {
+                size_t hi = static_cast<size_t>(std::strtoul(v.substr(0, c1).c_str(), nullptr, 10));
+                if (hi < out.highlights.size()) {
+                    out.highlights[hi].start_para = std::atoi(v.substr(c1 + 1, c2 - c1 - 1).c_str());
+                    out.highlights[hi].start_para_word = std::atoi(v.substr(c2 + 1, c3 - c2 - 1).c_str());
+                    out.highlights[hi].end_para = std::atoi(v.substr(c3 + 1, c4 - c3 - 1).c_str());
+                    out.highlights[hi].end_para_word = std::atoi(v.substr(c4 + 1).c_str());
                 }
             }
         }
@@ -452,6 +467,10 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
             } else {
                 f.fmt("highlight=%d|%d|%d|", hl.chapter_idx, hl.page_idx, hl.line_idx).add(tx).ch('\n');
             }
+            if (hl.start_para >= 0 && hl.end_para >= 0) {
+                f.fmt("highlight_a=%zu|%d|%d|%d|%d\n", hi, hl.start_para, hl.start_para_word,
+                      hl.end_para, hl.end_para_word);
+            }
             if (!hl.note.empty()) {
                 f.fmt("highlight_note=%zu|", hi).add(sanitize_single_line(hl.note)).ch('\n');
             }
@@ -524,6 +543,10 @@ std::vector<GlobalHighlight> BookProgressStore::list_all_highlights(
             gh.created_ts = bp.highlights[i].created_ts > 0 ? bp.highlights[i].created_ts : bp.updated_ts;
             gh.text = bp.highlights[i].text;
             gh.note = bp.highlights[i].note;
+            gh.start_para = bp.highlights[i].start_para;
+            gh.start_para_word = bp.highlights[i].start_para_word;
+            gh.end_para = bp.highlights[i].end_para;
+            gh.end_para_word = bp.highlights[i].end_para_word;
             out.push_back(std::move(gh));
         }
     }
@@ -689,7 +712,11 @@ bool BookProgressStore::export_my_clippings(const std::string& out_path) const {
                 for (const auto& hl : bp.highlights) {
                     out.add(title)
                        .fmt("\r\n- Your Highlight on Chapter %d | Page %d\r\n\r\n", hl.chapter_idx + 1, hl.page_idx + 1)
-                       .add(hl.text).add("\r\n==========\r\n");
+                       .add(hl.text).ch('\r').ch('\n');
+                    if (!hl.note.empty()) {
+                        out.add("Note: ").add(sanitize_single_line(hl.note)).add("\r\n");
+                    }
+                    out.add("==========\r\n");
                     ++count;
                 }
                 for (const auto& bm : bp.bookmarks) {
@@ -742,8 +769,14 @@ static std::string lua_escape(const std::string& s) {
     return out;
 }
 
+static std::mutex& koreader_sdr_mutex() {
+    static std::mutex s_mu;
+    return s_mu;
+}
+
 bool BookProgressStore::export_koreader_sdr(const std::string& book_path, const BookProgress& prog) {
     if (book_path.empty()) return false;
+    std::lock_guard<std::mutex> lock(koreader_sdr_mutex());
     std::string lua_path = koreader_sdr_metadata_path(book_path);
     std::error_code ec;
     fs::create_directories(fs::path(lua_path).parent_path(), ec);
@@ -763,8 +796,17 @@ bool BookProgressStore::export_koreader_sdr(const std::string& book_path, const 
             const auto& hl = prog.highlights[i];
             f.fmt("        [%zu] = {\n            [\"chapter\"] = %d,\n            [\"page\"] = %d,\n            [\"text\"] = \"",
                   i + 1, hl.chapter_idx, hl.page_idx)
-             .add(lua_escape(hl.text)).fmt("\",\n            [\"pos0\"] = \"ch%dp%d\",\n        },\n",
+             .add(lua_escape(hl.text)).fmt("\",\n            [\"pos0\"] = \"ch%dp%d\",\n",
                                            hl.chapter_idx, hl.page_idx);
+            if (!hl.note.empty()) {
+                f.add("            [\"note\"] = \"").add(lua_escape(hl.note)).add("\",\n");
+            }
+            if (hl.start_para >= 0 && hl.end_para >= 0) {
+                f.fmt("            [\"start_para\"] = %d,\n            [\"start_word\"] = %d,\n"
+                      "            [\"end_para\"] = %d,\n            [\"end_word\"] = %d,\n",
+                      hl.start_para, hl.start_para_word, hl.end_para, hl.end_para_word);
+            }
+            f.add("        },\n");
         }
         f.add("    },\n}\n");
         if (!write_file_str(tmp, f.str())) {
@@ -777,6 +819,7 @@ bool BookProgressStore::export_koreader_sdr(const std::string& book_path, const 
 
 bool BookProgressStore::import_koreader_sdr(const std::string& book_path, BookProgress& prog) {
     if (book_path.empty()) return false;
+    std::lock_guard<std::mutex> lock(koreader_sdr_mutex());
     std::string raw;
     if (!read_file_str(koreader_sdr_metadata_path(book_path), raw)) return false;
     bool in_hl = false;
@@ -817,20 +860,49 @@ bool BookProgressStore::import_koreader_sdr(const std::string& book_path, BookPr
     for_each_line(raw, [&](const std::string& line) {
         if (line.find("[\"highlight\"]") != std::string::npos) { in_hl = true; in_bm = false; return; }
         if (line.find("[\"bookmarks\"]") != std::string::npos) { in_bm = true; in_hl = false; return; }
+        size_t a = 0;
+        while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) ++a;
+        size_t b = line.size();
+        while (b > a && (line[b - 1] == ' ' || line[b - 1] == '\t' || line[b - 1] == '\r')) --b;
+        const std::string_view tline(line.data() + a, b - a);
+        const bool is_entry_end = (tline == "}," || tline == "}");
         if (in_hl) {
             extract_lua_int(line, "[\"chapter\"]", cur_hl.chapter_idx);
             extract_lua_int(line, "[\"page\"]", cur_hl.page_idx);
+            extract_lua_int(line, "[\"start_para\"]", cur_hl.start_para);
+            extract_lua_int(line, "[\"start_word\"]", cur_hl.start_para_word);
+            extract_lua_int(line, "[\"end_para\"]", cur_hl.end_para);
+            extract_lua_int(line, "[\"end_word\"]", cur_hl.end_para_word);
+            extract_lua_str(line, "[\"note\"]", cur_hl.note);
             std::string tx;
             if (extract_lua_str(line, "[\"text\"]", tx) && !tx.empty()) {
                 cur_hl.text = tx;
-                bool dup = false;
-                for (const auto& existing : prog.highlights) {
-                    if (existing.chapter_idx == cur_hl.chapter_idx && existing.text == cur_hl.text) {
-                        dup = true; break;
+            }
+            if (is_entry_end) {
+                if (!cur_hl.text.empty()) {
+                    bool dup = false;
+                    for (auto& existing : prog.highlights) {
+                        if (existing.chapter_idx == cur_hl.chapter_idx && existing.text == cur_hl.text) {
+                            if (existing.note.empty() && !cur_hl.note.empty()) {
+                                existing.note = cur_hl.note;
+                                changed = true;
+                            }
+                            if (existing.start_para < 0 && cur_hl.start_para >= 0) {
+                                existing.start_para = cur_hl.start_para;
+                                existing.start_para_word = cur_hl.start_para_word;
+                                existing.end_para = cur_hl.end_para;
+                                existing.end_para_word = cur_hl.end_para_word;
+                                changed = true;
+                            }
+                            dup = true;
+                            break;
+                        }
                     }
+                    if (!dup) { prog.highlights.push_back(cur_hl); changed = true; }
+                    cur_hl = Highlight{};
+                } else if (a <= 4) {
+                    in_hl = false;
                 }
-                if (!dup) { prog.highlights.push_back(cur_hl); changed = true; }
-                cur_hl = Highlight{};
             }
         } else if (in_bm) {
             extract_lua_int(line, "[\"chapter\"]", cur_bm.chapter_idx);

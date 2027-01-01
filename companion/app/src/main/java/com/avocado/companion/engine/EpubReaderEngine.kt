@@ -68,13 +68,6 @@ data class ResolvedBookLink(
     val isSameChapter: Boolean
 )
 
-data class ReaderPage(
-    val pageIndex: Int,
-    val firstParaIdx: Int,
-    val lastParaIdx: Int,
-    val segments: List<Pair<Int, String>>
-)
-
 data class ParsedBook(
     val title: String,
     val author: String,
@@ -218,10 +211,6 @@ object EpubReaderEngine {
         ZipFile(src).use { zip -> parseChapterBlocksFromZip(zip, ch) }
     }
 
-    suspend fun loadChapterParagraphs(book: ParsedBook, chapterIdx: Int): List<String> = withContext(Dispatchers.IO) {
-        loadChapterBlocks(book, chapterIdx).map { it.text }
-    }
-
     suspend fun searchBook(book: ParsedBook, query: String, maxResults: Int = 60): List<BookSearchHit> =
         withContext(Dispatchers.IO) {
             val q = query.trim()
@@ -359,72 +348,6 @@ object EpubReaderEngine {
         return chMin to bookMin
     }
 
-    fun paginateChapter(paragraphs: List<String>, maxCharsPerPage: Int = 1150): List<ReaderPage> {
-        if (paragraphs.isEmpty()) return listOf(ReaderPage(0, 0, 0, emptyList()))
-        val pages = mutableListOf<ReaderPage>()
-        var curSegs = mutableListOf<Pair<Int, String>>()
-        var curChars = 0
-
-        fun flushPage() {
-            if (curSegs.isEmpty()) return
-            pages += ReaderPage(
-                pageIndex = pages.size,
-                firstParaIdx = curSegs.first().first,
-                lastParaIdx = curSegs.last().first,
-                segments = curSegs.toList()
-            )
-            curSegs = mutableListOf()
-            curChars = 0
-        }
-
-        val limit = maxCharsPerPage.coerceIn(450, 2200)
-        for ((idx, raw) in paragraphs.withIndex()) {
-            val p = raw.trim()
-            if (p.isEmpty()) continue
-            if (p.length <= limit) {
-                if (curChars > 0 && curChars + p.length + 24 > limit) flushPage()
-                curSegs += idx to p
-                curChars += p.length + 40
-            } else {
-                var start = 0
-                while (start < p.length) {
-                    val room = (limit - curChars).coerceAtLeast(limit / 2)
-                    var end = (start + room).coerceAtMost(p.length)
-                    if (end < p.length) {
-                        val sp = p.lastIndexOf(' ', end)
-                        if (sp > start + 80) end = sp
-                    }
-                    val chunk = p.substring(start, end).trim()
-                    if (chunk.isNotEmpty()) {
-                        if (curChars > 0 && curChars + chunk.length > limit) flushPage()
-                        curSegs += idx to chunk
-                        curChars += chunk.length + 20
-                        if (end < p.length) flushPage()
-                    }
-                    start = end
-                    while (start < p.length && p[start] == ' ') start++
-                }
-            }
-        }
-        flushPage()
-        return if (pages.isEmpty()) listOf(ReaderPage(0, 0, 0, emptyList())) else pages
-    }
-
-    fun computeProgressPct(
-        chapters: List<ReaderChapter>,
-        chapterIdx: Int,
-        paraIdx: Int,
-        curChapterParaCount: Int = -1
-    ): Int {
-        if (chapters.isEmpty()) return 0
-        val ch = chapterIdx.coerceIn(0, chapters.lastIndex)
-        val cur = chapters[ch]
-        val rawCount = if (curChapterParaCount > 0) curChapterParaCount else cur.paragraphs.size
-        val paraCount = rawCount.coerceAtLeast(1)
-        val fracInChapter = ((paraIdx + 1).toDouble() / paraCount.toDouble()).coerceIn(0.0, 1.0).toFloat()
-        return computeProgressPctFromFrac(chapters, ch, fracInChapter)
-    }
-
     fun computeProgressPctFromFrac(
         chapters: List<ReaderChapter>,
         chapterIdx: Int,
@@ -471,13 +394,6 @@ object EpubReaderEngine {
             acc += len
         }
         return 0 to 0f
-    }
-
-    fun mapProgressPctToChapterPara(chapters: List<ReaderChapter>, pct: Int): Pair<Int, Int> {
-        val (ch, frac) = mapProgressPctToChapterAndFrac(chapters, pct)
-        val c = chapters.getOrNull(ch) ?: return ch to 0
-        val para = (frac * (c.paragraphs.size - 1).coerceAtLeast(0)).roundToInt()
-        return ch to para
     }
 
     private fun loadTxt(file: File, fallbackTitle: String, fallbackAuthor: String): ParsedBook {
@@ -548,14 +464,10 @@ object EpubReaderEngine {
                 val entry = zip.getEntry(fullPath)
                     ?: zip.getEntry(cleanHref)
                     ?: continue
-                val readableBytes = runCatching {
-                    zip.getInputStream(entry).use { countPlainTextBytes(it) }
-                }.getOrElse {
-                    when {
-                        entry.size > 0L -> entry.size
-                        entry.compressedSize > 0L -> entry.compressedSize * 2L
-                        else -> 2048L
-                    }
+                val readableBytes = when {
+                    entry.size > 0L -> (entry.size * 3L) / 4L
+                    entry.compressedSize > 0L -> entry.compressedSize * 2L
+                    else -> 2048L
                 }
                 val tocTitle = tocTitles[fullPath]
                     ?: tocTitles[cleanHref]
@@ -644,28 +556,6 @@ object EpubReaderEngine {
             if (href.isNotBlank() && label.isNotBlank() && !map.containsKey(href)) map[href] = label
         }
         return map
-    }
-
-    private fun countPlainTextBytes(inp: java.io.InputStream): Long {
-        val buf = ByteArray(4096)
-        var inTag = false
-        var prevSpace = true
-        var count = 0L
-        while (true) {
-            val n = inp.read(buf)
-            if (n <= 0) break
-            for (i in 0 until n) {
-                val c = buf[i].toInt() and 0xFF
-                when {
-                    c == '<'.code -> inTag = true
-                    c == '>'.code -> { inTag = false; prevSpace = false }
-                    inTag -> Unit
-                    c <= ' '.code -> if (!prevSpace) { count++; prevSpace = true }
-                    else -> { count++; prevSpace = false }
-                }
-            }
-        }
-        return count
     }
 
     private fun parseTocTitles(zip: ZipFile, opfDir: String, ncxHref: String?, navHref: String?): Map<String, String> {

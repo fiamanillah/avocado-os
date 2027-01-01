@@ -119,7 +119,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/tests/test_kosync_gdrive \
 	$(BUILD_DIR)/tests/test_web_drop \
 	$(BUILD_DIR)/tests/test_keyboard \
-	$(BUILD_DIR)/tests/test_app_refresh
+	$(BUILD_DIR)/tests/test_app_refresh \
+	$(BUILD_DIR)/tests/test_plugins
 
 .PHONY: all sim run test test-core test-epub test-audio test-net test-ui test-asan firmware flasher clean
 
@@ -207,6 +208,10 @@ $(BUILD_DIR)/tests/test_app_refresh: $(LVGL_OBJS) $(APP_LIB_OBJS) tests/ui/test_
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(PKG_LIBS) -lm -lpthread
 
+$(BUILD_DIR)/tests/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -o $@ tests/ui/test_plugins.cc
+
 test-core: $(BUILD_DIR)/tests/test_path_resolver $(BUILD_DIR)/tests/test_util_security $(BUILD_DIR)/tests/test_config_keys $(BUILD_DIR)/tests/test_stats_diag
 	@for t in $^; do ./$$t || exit 1; done
 
@@ -219,7 +224,7 @@ test-audio: $(BUILD_DIR)/tests/test_stardict_audio
 test-net: $(BUILD_DIR)/tests/test_kosync_gdrive $(BUILD_DIR)/tests/test_web_drop
 	@for t in $^; do ./$$t || exit 1; done
 
-test-ui: $(BUILD_DIR)/tests/test_keyboard $(BUILD_DIR)/tests/test_app_refresh
+test-ui: $(BUILD_DIR)/tests/test_keyboard $(BUILD_DIR)/tests/test_app_refresh $(BUILD_DIR)/tests/test_plugins
 	@for t in $^; do ./$$t || exit 1; done
 
 test: $(TEST_BINS) $(SIM_BIN)
@@ -247,7 +252,8 @@ ASAN_BINS := \
 	$(BUILD_DIR)/asan/test_kosync_gdrive \
 	$(BUILD_DIR)/asan/test_web_drop \
 	$(BUILD_DIR)/asan/test_keyboard \
-	$(BUILD_DIR)/asan/test_app_refresh
+	$(BUILD_DIR)/asan/test_app_refresh \
+	$(BUILD_DIR)/asan/test_plugins
 
 $(BUILD_DIR)/asan/test_path_resolver: $(BUILD_DIR)/asan/obj/avocado/core/avocado_paths.o tests/core/test_path_resolver.cc
 	@mkdir -p $(dir $@)
@@ -289,6 +295,9 @@ $(BUILD_DIR)/asan/test_keyboard: tests/ui/test_keyboard.cc
 $(BUILD_DIR)/asan/test_app_refresh: $(LVGL_OBJS) $(ASAN_APP_OBJS) tests/ui/test_app_refresh.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ $(PKG_LIBS) -lm -lpthread
+$(BUILD_DIR)/asan/test_plugins: tests/ui/test_plugins.cc plugins/calculator/calculator.c plugins/tasks/tasks.c
+	@mkdir -p $(dir $@)
+	$(CXX) $(ASAN_FLAGS) -o $@ tests/ui/test_plugins.cc
 
 test-asan: $(ASAN_BINS)
 	@for t in $(ASAN_BINS); do ./$$t || exit 1; done

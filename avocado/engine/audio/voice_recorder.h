@@ -46,16 +46,18 @@ public:
     uint8_t playback_progress_pct() const;
     uint8_t level_pct() const { return level_pct_; }
     const std::string& active_path() const { return active_path_; }
+    const std::string& last_error() const { return last_error_; }
 
     static uint32_t wav_duration_sec(const std::string& wav_path);
 
 private:
-    void write_wav_header(FILE* fp, uint32_t data_bytes) const;
+    bool write_wav_header(FILE* fp, uint32_t data_bytes) const;
 
     Hal& hal_;
     RecorderState state_ = RecorderState::Idle;
     FILE* fp_ = nullptr;
     std::string active_path_;
+    std::string last_error_;
     uint32_t rec_samples_ = 0;
     uint32_t play_data_bytes_ = 0;
     uint32_t play_bytes_read_ = 0;

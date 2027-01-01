@@ -9,20 +9,26 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
     if (modal == ReaderModal::Toc) {
         build_reader_sub_header("Contents");
 
-        // Filter TOC entries if user typed a search filter
+        // Filter TOC entries if user typed a search filter (keep original book_.toc() index for fragment anchors)
         const auto& raw_toc = book_.toc();
         std::vector<TocItem> filtered;
+        std::vector<size_t> filtered_raw_idx;
         std::string lf = reader_toc_filter_;
         std::transform(lf.begin(), lf.end(), lf.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        for (const auto& t : raw_toc) {
+        for (size_t ri = 0; ri < raw_toc.size(); ++ri) {
+            const auto& t = raw_toc[ri];
             if (lf.empty()) {
                 filtered.push_back(t);
+                filtered_raw_idx.push_back(ri);
             } else {
                 std::string lt = t.title;
                 std::transform(lt.begin(), lt.end(), lt.begin(),
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (lt.find(lf) != std::string::npos) filtered.push_back(t);
+                if (lt.find(lf) != std::string::npos) {
+                    filtered.push_back(t);
+                    filtered_raw_idx.push_back(ri);
+                }
             }
         }
 
@@ -112,12 +118,44 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
             char cn[16];
             std::snprintf(cn, sizeof(cn), "%d", ti.chapter_idx + 1);
             lv_obj_align(r_label(row, cn, f_xs(), active ? rc_paper() : rc_muted()), LV_ALIGN_RIGHT_MID, 0, 0);
-            lv_obj_set_user_data(row, reinterpret_cast<void*>(static_cast<uintptr_t>(ti.chapter_idx)));
+            lv_obj_set_user_data(row, reinterpret_cast<void*>(filtered_raw_idx[static_cast<size_t>(i)]));
             lv_obj_add_event_cb(row, [](lv_event_t* e) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                int ch = static_cast<int>(reinterpret_cast<uintptr_t>(
-                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->jump_to_chapter(ch, 0);
+                size_t raw_i = reinterpret_cast<size_t>(
+                    lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                const auto& rtoc = a->book_.toc();
+                if (raw_i >= rtoc.size()) return;
+                const TocItem ti = rtoc[raw_i];
+                if (!ti.fragment.empty()) {
+                    std::vector<Paragraph> loaded;
+                    const std::vector<Paragraph>* pvec = &a->cur_paragraphs_;
+                    if (ti.chapter_idx != a->cur_chapter_) {
+                        if (a->book_.load_chapter(ti.chapter_idx, loaded)) pvec = &loaded;
+                        else pvec = nullptr;
+                    }
+                    int target_para = -1;
+                    if (pvec) {
+                        for (int pi = 0; pi < static_cast<int>(pvec->size()); ++pi) {
+                            const auto& aids = (*pvec)[static_cast<size_t>(pi)].anchor_ids;
+                            if (std::find(aids.begin(), aids.end(), ti.fragment) != aids.end()) {
+                                target_para = pi;
+                                break;
+                            }
+                        }
+                    }
+                    if (!loaded.empty() && ti.chapter_idx != a->cur_chapter_) {
+                        a->preloaded_chapter_idx_ = ti.chapter_idx;
+                        a->preloaded_chapter_paras_ = std::move(loaded);
+                        a->preloaded_chapter_page0_ready_ = false;
+                        a->preloaded_chapter_pages_.clear();
+                        a->renderer_.clear_preloaded_chapter();
+                    }
+                    if (target_para >= 0) {
+                        a->jump_to_anchor(ti.chapter_idx, target_para, false);
+                        return;
+                    }
+                }
+                a->jump_to_chapter(ti.chapter_idx, 0);
             }, LV_EVENT_CLICKED, this);
         }
 
@@ -279,7 +317,10 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                             a->clippings_dirty_ = true;
                             a->clippings_dirty_ms_ = a->last_tick_ms_;
                             a->save_current_progress();
-                            BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                            {
+                                std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                            }
                             a->reader_marks_page_dirty_ = true;
                             a->open_reader_marks(0);
                         }
@@ -294,15 +335,21 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                 for (size_t i = 0; i < book_prog_.highlights.size(); ++i) {
                     const auto& hl = book_prog_.highlights[i];
                     lv_obj_t* row = lv_button_create(list);
-                    lv_obj_set_size(row, kDisplayWidth - 48, 92);
+                    lv_obj_set_size(row, kDisplayWidth - 48, 96);
                     lv_obj_add_style(row, &st_row_, 0);
                     lv_obj_set_style_border_color(row, rc_ink(), 0);
                     lv_obj_t* l = make_ui_text(row, ("\"" + hl.text + "\"").c_str(), f_sm(), rc_ink(),
-                                               kDisplayWidth - 150, 1, LV_TEXT_ALIGN_LEFT);
-                    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, 12);
-                    char sb[64];
-                    std::snprintf(sb, sizeof(sb), "Chapter %d · Page %d", hl.chapter_idx + 1, hl.page_idx + 1);
-                    lv_obj_align(r_label(row, sb, f_xs(), rc_muted()), LV_ALIGN_BOTTOM_LEFT, 0, -12);
+                                               kDisplayWidth - 220, 1, LV_TEXT_ALIGN_LEFT);
+                    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, 10);
+                    char sb[160];
+                    if (!hl.note.empty()) {
+                        std::snprintf(sb, sizeof(sb), "Ch %d · Note: %s", hl.chapter_idx + 1, hl.note.c_str());
+                    } else {
+                        std::snprintf(sb, sizeof(sb), "Chapter %d · Page %d", hl.chapter_idx + 1, hl.page_idx + 1);
+                    }
+                    lv_obj_t* sub = make_ui_text(row, sb, f_xs(), rc_muted(),
+                                                 kDisplayWidth - 220, 1, LV_TEXT_ALIGN_LEFT);
+                    lv_obj_align(sub, LV_ALIGN_BOTTOM_LEFT, 0, -10);
                     lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
                     lv_obj_add_event_cb(row, [](lv_event_t* e) {
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
@@ -310,9 +357,50 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                             lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
                         if (idx < a->book_prog_.highlights.size()) {
                             auto h = a->book_prog_.highlights[idx];
-                            a->jump_to_clipping_in_reader(h.chapter_idx, h.page_idx);
+                            a->jump_to_clipping_in_reader(h.chapter_idx, h.page_idx, h.text,
+                                                          h.start_para, h.start_para_word);
                         }
                     }, LV_EVENT_CLICKED, this);
+
+                    lv_obj_t* nb = lv_button_create(row);
+                    lv_obj_set_size(nb, 44, 44);
+                    lv_obj_align(nb, LV_ALIGN_RIGHT_MID, -52, 0);
+                    lv_obj_add_style(nb, &st_row_, 0);
+                    lv_obj_set_style_border_color(nb, rc_ink(), 0);
+                    lv_obj_set_style_radius(nb, 22, 0);
+                    lv_obj_set_style_pad_all(nb, 0, 0);
+                    lv_obj_clear_flag(nb, LV_OBJ_FLAG_EVENT_BUBBLE);
+                    lv_obj_center(font_icon_xs_ ? r_icon(nb, icons::ICON_FILE_TEXT, font_icon_xs_, rc_ink())
+                                                 : r_label(nb, "N", f_xs(), rc_ink()));
+                    lv_obj_set_user_data(nb, reinterpret_cast<void*>(i));
+                    lv_obj_add_event_cb(nb, [](lv_event_t* e) {
+                        lv_event_stop_bubbling(e);
+                        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+                        size_t idx = reinterpret_cast<size_t>(
+                            lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_current_target(e))));
+                        if (idx >= a->book_prog_.highlights.size()) return;
+                        KeyboardConfig kc;
+                        kc.title = "Highlight Note";
+                        kc.placeholder = "Add a note to this clipping...";
+                        kc.initial_text = a->book_prog_.highlights[idx].note;
+                        kc.submit_label = "Save";
+                        kc.max_length = 240;
+                        kc.on_submit = [a, idx](const std::string& note_val) {
+                            if (idx < a->book_prog_.highlights.size()) {
+                                a->book_prog_.highlights[idx].note = note_val;
+                                a->clippings_dirty_ = true;
+                                a->clippings_dirty_ms_ = a->last_tick_ms_;
+                                a->save_current_progress();
+                                {
+                                    std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                    BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                                }
+                            }
+                            a->open_reader_marks(1);
+                        };
+                        a->open_keyboard(kc);
+                    }, LV_EVENT_CLICKED, this);
+
                     add_del_btn(row, i, [](lv_event_t* e) {
                         lv_event_stop_bubbling(e);
                         auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
@@ -321,19 +409,15 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                         if (idx < a->book_prog_.highlights.size()) {
                             const int rm_ch = a->book_prog_.highlights[idx].chapter_idx;
                             a->book_prog_.highlights.erase(a->book_prog_.highlights.begin() + static_cast<ptrdiff_t>(idx));
-                            for (auto& slot : a->page_cache_) {
-                                if (slot.chapter == rm_ch) {
-                                    slot.chapter = -1;
-                                    slot.page = -1;
-                                    slot.pixels.clear();
-                                    slot.words.clear();
-                                }
-                            }
+                            a->invalidate_page_cache_chapter(rm_ch);
                             a->clippings_dirty_ = true;
                             a->clippings_dirty_ms_ = a->last_tick_ms_;
                             a->reader_marks_page_dirty_ = true;
                             a->save_current_progress();
-                            BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                            {
+                                std::lock_guard<std::mutex> clk(a->companion_mu_);
+                                BookProgressStore::export_koreader_sdr(a->book_.meta().path, a->book_prog_);
+                            }
                             a->open_reader_marks(1);
                         }
                     });
@@ -433,12 +517,15 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
                 lv_obj_t* sn = make_ui_text(row, h.snippet.c_str(), f_sm(), rc_ink(),
                                             kDisplayWidth - 96, 2, LV_TEXT_ALIGN_LEFT);
                 lv_obj_align(sn, LV_ALIGN_BOTTOM_LEFT, 0, -8);
-                lv_obj_set_user_data(row, reinterpret_cast<void*>(static_cast<uintptr_t>(h.chapter_idx)));
+                lv_obj_set_user_data(row, reinterpret_cast<void*>(i));
                 lv_obj_add_event_cb(row, [](lv_event_t* e) {
                     auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    int ch = static_cast<int>(reinterpret_cast<uintptr_t>(
-                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                    a->jump_to_chapter(ch, 0);
+                    size_t idx = reinterpret_cast<size_t>(
+                        lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e))));
+                    if (idx < a->reader_search_hits_.size()) {
+                        const auto h = a->reader_search_hits_[idx];
+                        a->jump_to_anchor(h.chapter_idx, h.para_idx, true);
+                    }
                 }, LV_EVENT_CLICKED, this);
             }
         }

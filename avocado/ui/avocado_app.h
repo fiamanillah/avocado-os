@@ -77,8 +77,10 @@ public:
     void apply_reader_orientation(int orient, bool persist = true);
     bool move_book_file(const std::string& src_path, const std::string& dst_dir, std::string* out_new_path = nullptr);
     void jump_to_chapter(int chapter_idx, int page_idx = 0, bool apply_chapter_frac = false);
-    bool open_book_at_clipping(const std::string& path, int clip_ch, int clip_pg);
-    void jump_to_clipping_in_reader(int clip_ch, int clip_pg);
+    bool open_book_at_clipping(const std::string& path, int clip_ch, int clip_pg,
+                               const std::string& clip_text = "", int sp = -1, int spw = -1);
+    void jump_to_clipping_in_reader(int clip_ch, int clip_pg,
+                                    const std::string& clip_text = "", int sp = -1, int spw = -1);
     void resume_reading_from_clipping();
     bool clipping_peek_active() const { return clipping_peek_active_; }
     bool open_audiobook_path(const std::string& path, const std::string& start_track_path = "");
@@ -286,6 +288,21 @@ public:
     const std::string& transfer_error() const { return transfer_status_; }
     size_t highlights_count() const { return all_highlights_.size(); }
     const DeviceConfig& config() const { return cfg_; }
+    int reader_page_for_test() const { return cur_page_; }
+    const BookProgress& book_progress_for_test() const { return book_prog_; }
+    void set_reading_font_size_for_test(uint8_t sz) { cfg_.reading_font_size = sz; }
+    void reader_highlight_selection_for_test() { reader_highlight_selection(); }
+    void reader_repaginate_for_test(bool force = true) { reader_repaginate_keep_pos(force); }
+    bool renderer_has_fonts_for_test() const { return renderer_.has_fonts(); }
+    std::vector<std::pair<int, int>> reader_page_highlight_ranges_for_test() const {
+        std::vector<std::pair<int, int>> ranges;
+        std::unordered_set<int> lines;
+        const RenderedPage* pg = (cur_page_ >= 0 && cur_page_ < static_cast<int>(cur_pages_.size()))
+                                     ? &cur_pages_[static_cast<size_t>(cur_page_)]
+                                     : nullptr;
+        collect_page_highlights(cur_chapter_, cur_page_, pg, &cur_paragraphs_, ranges, lines);
+        return ranges;
+    }
 
 private:
     void init_styles();
@@ -398,8 +415,10 @@ private:
     bool ensure_dict_open();
     bool perform_dict_lookup(const std::string& raw_word);
     void render_shaped_text_canvas(lv_obj_t* parent, const std::string& raw_text,
-                                   int canvas_w, int canvas_h, int font_size = 24);
-    void render_dict_definition_canvas(lv_obj_t* parent, int canvas_w, int canvas_h);
+                                   int canvas_w, int canvas_h, int font_size = 24,
+                                   int page_idx = 0, int* out_total_pages = nullptr);
+    void render_dict_definition_canvas(lv_obj_t* parent, int canvas_w, int canvas_h,
+                                       int page_idx = 0, int* out_total_pages = nullptr);
 
     void open_reader_modal(ReaderModal modal);
     lv_obj_t* build_reader_sub_header(const char* heading, const char* right_ic = nullptr,
@@ -415,6 +434,16 @@ private:
                                     ReaderStatusZoneWidgets* zw, bool interactive);
     bool update_reader_in_place(bool allow_modal = false);
     bool reader_selection_is_highlighted() const;
+    bool resolve_highlight_para_span(const Highlight& h, const std::vector<Paragraph>& paras,
+                                     int& out_sp, int& out_spw, int& out_ep, int& out_epw) const;
+    void collect_page_highlights(int ch, int pg, const RenderedPage* page,
+                                 const std::vector<Paragraph>* ch_paras,
+                                 std::vector<std::pair<int, int>>& word_ranges,
+                                 std::unordered_set<int>& line_indices) const;
+    bool page_has_highlights(int ch, int pg, const RenderedPage* page = nullptr,
+                             const std::vector<Paragraph>* ch_paras = nullptr) const;
+    bool load_chapter_or_retry(int ch, std::vector<Paragraph>& out);
+    void invalidate_page_cache_chapter(int ch);
     void reader_refresh_page_only();
     void reader_repaginate_keep_pos(bool force_rebuild = false);
     void update_reader_hub_stepper_in_place(uint8_t k, const std::string& val_txt);
@@ -579,6 +608,7 @@ private:
     uint32_t app_now_ms() const;
     void request_wifi_off_async();
     void wait_wifi_off_worker();
+    void rebuild_apps_drawer();
     void render_flashcard_content(lv_obj_t* body);
     void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
     std::string build_web_status_json();
@@ -712,6 +742,10 @@ private:
     bool flashcard_revealed_ = false;
     uint16_t flashcard_reviewed_session_ = 0;
     uint16_t flashcard_total_session_ = 0;
+    int flashcard_def_page_ = 0;
+    int flashcard_def_total_pages_ = 1;
+    int dict_def_page_ = 0;
+    int dict_def_total_pages_ = 1;
 
     // Reader in-page link back stack & clipping-peek resume state
     std::vector<std::pair<int, int>> reader_link_back_stack_;
@@ -727,8 +761,20 @@ private:
     int apps_page_ = 0;
     int apps_total_pages_ = 1;
     int stats_tab_ = 0;       // 0=Overview & Chart, 1=Goals & Sync
+    struct HomeRecentItem {
+        std::string path;
+        std::string title;
+        std::string author;
+        uint8_t progress = 0;
+        uint64_t last_ts = 0;
+        bool is_current = false;
+    };
     int home_recent_idx_ = 0;
     int home_recent_count_ = 1;
+    std::vector<HomeRecentItem> home_recents_;
+    uint32_t home_recents_lib_rev_ = 0;
+    uint32_t home_recents_sync_rev_ = 0;
+    std::string home_recents_cur_path_;
     std::string home_selected_book_path_;
     std::string home_selected_title_;
     std::string home_selected_author_;
@@ -885,7 +931,6 @@ private:
     bool reader_repaginate_pending_ = false;
     bool reader_refresh_only_pending_ = false;
     uint32_t reader_repaginate_at_ms_ = 0;
-    uint8_t reader_repaginate_old_size_ = 26;
     bool reader_last_page_had_image_ = false;
 
     // Audio Library & Chapters pagination state
@@ -1058,8 +1103,10 @@ private:
     uint32_t progress_dirty_ms_ = 0;
     bool config_dirty_ = false;
     bool keys_dirty_ = false;
+    bool vocab_dirty_ = false;
     uint32_t config_dirty_ms_ = 0;
     uint32_t stats_dirty_ms_ = 0;
+    uint32_t vocab_dirty_ms_ = 0;
     uint8_t prev_brightness_ = 35;
     uint8_t prev_volume_ = 60;
     int last_random_wallpaper_idx_ = -1;
@@ -1092,6 +1139,7 @@ private:
     lv_font_t* font_icon_md_ = nullptr;
     lv_font_t* font_icon_lg_ = nullptr;
     lv_font_t* font_icon_back_ = nullptr;
+    lv_font_t* font_icon_xl_ = nullptr;
     std::vector<lv_font_t*> ui_fallback_fonts_;
 };
 

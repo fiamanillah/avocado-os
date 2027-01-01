@@ -117,6 +117,7 @@ bool ZipReader::open(const std::string& path) {
 
         if (pos + 46 + name_len > cd.size()) break;
         std::string name(reinterpret_cast<const char*>(&cd[pos + 46]), name_len);
+        std::replace(name.begin(), name.end(), '\\', '/');
         entries_.emplace(std::move(name), e);
         pos += 46 + name_len + extra_len + cmt_len;
     }
@@ -148,20 +149,78 @@ bool ZipReader::open_indexed(const std::string& path,
     return !entries_.empty();
 }
 
+const ZipEntry* ZipReader::find_entry_ptr(const std::string& name) const {
+    if (name.empty()) return nullptr;
+    auto it = entries_.find(name);
+    if (it != entries_.end()) return &it->second;
+
+    std::string norm = name;
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    while (norm.size() >= 2 && norm[0] == '.' && norm[1] == '/') norm.erase(0, 2);
+    if (!norm.empty() && norm[0] == '/') norm.erase(0, 1);
+    if (norm != name) {
+        it = entries_.find(norm);
+        if (it != entries_.end()) return &it->second;
+    }
+
+    auto ieq_ascii = [](const std::string& a, const std::string& b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    auto hex_dec = [](const std::string& s) -> std::string {
+        std::string out;
+        out.reserve(s.size());
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+                int h1 = hv(s[i + 1]);
+                int h2 = hv(s[i + 2]);
+                if (h1 >= 0 && h2 >= 0) {
+                    out.push_back(static_cast<char>((h1 << 4) | h2));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    };
+
+    for (const auto& kv : entries_) {
+        if (ieq_ascii(kv.first, norm)) return &kv.second;
+        if (kv.first.find('%') != std::string::npos && ieq_ascii(hex_dec(kv.first), norm)) {
+            return &kv.second;
+        }
+    }
+    return nullptr;
+}
+
 bool ZipReader::has_entry(const std::string& name) const {
-    return entries_.find(name) != entries_.end();
+    return find_entry_ptr(name) != nullptr;
 }
 
 bool ZipReader::get_entry(const std::string& name, ZipEntry& out) const {
-    auto it = entries_.find(name);
-    if (it == entries_.end()) return false;
-    out = it->second;
+    const ZipEntry* e = find_entry_ptr(name);
+    if (!e) return false;
+    out = *e;
     return true;
 }
 
 uint32_t ZipReader::entry_uncomp_size(const std::string& name) const {
-    auto it = entries_.find(name);
-    return (it == entries_.end()) ? 0u : it->second.uncomp_size;
+    const ZipEntry* e = find_entry_ptr(name);
+    return e ? e->uncomp_size : 0u;
 }
 
 std::vector<std::string> ZipReader::list_entries() const {
@@ -173,10 +232,10 @@ std::vector<std::string> ZipReader::list_entries() const {
 
 bool ZipReader::prepare_entry_read(const std::string& name, ZipEntry& out_entry) const {
     if (!fp_) return false;
-    auto it = entries_.find(name);
-    if (it == entries_.end()) return false;
+    const ZipEntry* ep = find_entry_ptr(name);
+    if (!ep) return false;
 
-    const ZipEntry& e = it->second;
+    const ZipEntry& e = *ep;
     // Sanity guard against corrupt entries & ZIP bombs (deflate max ~1032:1)
 #ifdef AVOCADO_TARGET_ESP32S31
     constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
@@ -284,9 +343,9 @@ bool ZipReader::read_entry_raw(const ZipEntry& e, std::string* dst_str, std::vec
 bool ZipReader::read_entry_prefix(const std::string& name, std::vector<uint8_t>& out, size_t max_bytes) const {
     out.clear();
     if (!fp_ || max_bytes == 0) return false;
-    auto it = entries_.find(name);
-    if (it == entries_.end()) return false;
-    const ZipEntry& e = it->second;
+    const ZipEntry* ep = find_entry_ptr(name);
+    if (!ep) return false;
+    const ZipEntry& e = *ep;
 #ifdef AVOCADO_TARGET_ESP32S31
     constexpr uint32_t kMaxEntryBytes = 8u * 1024u * 1024u;
 #else

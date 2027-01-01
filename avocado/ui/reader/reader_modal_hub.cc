@@ -186,7 +186,6 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
             } else {
                 bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
                 auto& fs_ref = pb ? a->book_prog_.fmt.font_size : a->cfg_.reading_font_size;
-                if (!a->reader_repaginate_pending_) a->reader_repaginate_old_size_ = fs_ref;
                 int v = fs_ref;
                 if (code == 2) v = 28;
                 else if (code == 0) v = std::max(18, v - 2);

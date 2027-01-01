@@ -82,67 +82,8 @@ class UsbOtgDeviceTransport(
         }.getOrDefault(false)
     }
 
-    private data class SafChild(
-        val name: String,
-        val uri: Uri,
-        val isDir: Boolean,
-        val size: Long,
-        val lastModified: Long,
-        val doc: DocumentFile? = null
-    )
-
-    private fun listChildrenFast(dir: DocumentFile): List<SafChild> {
-        val treeUri = treeUriProvider()
-        if (treeUri != null) {
-            val queried = runCatching {
-                val dirId = DocumentsContract.getDocumentId(dir.uri)
-                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
-                val proj = arrayOf(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    DocumentsContract.Document.COLUMN_MIME_TYPE,
-                    DocumentsContract.Document.COLUMN_SIZE,
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
-                )
-                val out = mutableListOf<SafChild>()
-                context.contentResolver.query(childrenUri, proj, null, null, null)?.use { c ->
-                    val iId = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val iName = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val iMime = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    val iSize = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                    val iMod = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                    while (c.moveToNext()) {
-                        val cid = if (iId >= 0) c.getString(iId) else continue
-                        val nm = (if (iName >= 0) c.getString(iName) else null)?.takeIf { it.isNotBlank() } ?: continue
-                        val mime = if (iMime >= 0) c.getString(iMime) else ""
-                        val sz = if (iSize >= 0 && !c.isNull(iSize)) c.getLong(iSize) else 0L
-                        val mod = if (iMod >= 0 && !c.isNull(iMod)) c.getLong(iMod) else 0L
-                        val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cid)
-                        out += SafChild(
-                            name = nm,
-                            uri = childUri,
-                            isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR,
-                            size = sz,
-                            lastModified = mod
-                        )
-                    }
-                }
-                out
-            }.getOrNull()
-            if (queried != null) return queried
-        }
-        return dir.listFiles().mapNotNull { c ->
-            val nm = c.name ?: return@mapNotNull null
-            SafChild(
-                name = nm,
-                uri = c.uri,
-                isDir = c.isDirectory,
-                size = c.length(),
-                lastModified = c.lastModified(),
-                doc = c
-            )
-        }
-    }
+    private fun listChildrenFast(dir: DocumentFile): List<SafChild> =
+        SafFastHelper.listChildrenFast(context, treeUriProvider(), dir)
 
     private fun readText(uri: Uri): String? = runCatching {
         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
@@ -349,11 +290,17 @@ class UsbOtgDeviceTransport(
         out
     }
 
-    override suspend fun fetchStats(): List<DailyStatEntity> = withContext(Dispatchers.IO) {
-        val r = rootDoc() ?: return@withContext emptyList()
-        val f = findPath(r, "metalio/e-ink/settings/reading_stats.tsv") ?: return@withContext emptyList()
-        readText(f)?.let { TsvSyncCodec.parseReadingStatsTsv(it) }.orEmpty()
+    override suspend fun fetchStatsResult(): Result<StatsSyncPayload> = withContext(Dispatchers.IO) {
+        val r = rootDoc() ?: return@withContext Result.failure(java.io.IOException("USB OTG drive disconnected"))
+        val f = findPath(r, "metalio/e-ink/settings/reading_stats.tsv")
+            ?: return@withContext Result.success(StatsSyncPayload(summary = null, days = emptyList()))
+        val text = readText(f) ?: return@withContext Result.failure(java.io.IOException("Could not read reading_stats.tsv"))
+        val days = TsvSyncCodec.parseReadingStatsTsv(text)
+        Result.success(StatsSyncPayload(summary = null, days = days))
     }
+
+    override suspend fun fetchStats(): List<DailyStatEntity> =
+        fetchStatsResult().getOrNull()?.days.orEmpty()
 
     override suspend fun pushCategories(books: List<BookEntity>): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
@@ -421,7 +368,7 @@ class UsbOtgDeviceTransport(
                 }
             }
         }
-        val sdrDir = bookRelPath.substringBeforeLast('.') + ".sdr"
+        val sdrDir = norm.substringBeforeLast('.') + ".sdr"
         findPath(r, "books/$sdrDir")?.let { sdr ->
             sdr.listFiles().forEach { it.delete() }
             if (sdr.delete()) ok = true
@@ -473,19 +420,20 @@ class UsbOtgDeviceTransport(
             }
             val cur = if (dir.isBlank()) base else findPath(base, dir)
                 ?: return@withContext emptyList<RemoteFsItem>() to emptyList()
-            val items = cur.listFiles().mapNotNull { c ->
-                val nm = c.name ?: return@mapNotNull null
-                if (nm.startsWith(".")) return@mapNotNull null
-                RemoteFsItem(nm, c.isDirectory, if (c.isDirectory) 0 else (c.length() + 1023) / 1024)
+            val items = listChildrenFast(cur).mapNotNull { c ->
+                if (c.name.startsWith(".")) return@mapNotNull null
+                RemoteFsItem(c.name, c.isDir, if (c.isDir) 0 else (c.size + 1023) / 1024)
             }
             val folders = mutableListOf<String>()
             fun collect(d: DocumentFile, p: String) {
-                for (c in d.listFiles()) {
-                    val nm = c.name ?: continue
-                    if (c.isDirectory && !nm.startsWith(".")) {
-                        val rel = if (p.isEmpty()) nm else "$p/$nm"
+                for (c in listChildrenFast(d)) {
+                    if (c.isDir && !c.name.startsWith(".")) {
+                        val rel = if (p.isEmpty()) c.name else "$p/${c.name}"
                         folders += rel
-                        if (folders.size < 64) collect(c, rel)
+                        if (folders.size < 64) {
+                            val subDoc = c.doc ?: DocumentFile.fromTreeUri(context, c.uri)
+                            if (subDoc != null) collect(subDoc, rel)
+                        }
                     }
                 }
             }
@@ -521,29 +469,6 @@ class UsbOtgDeviceTransport(
     override suspend fun mkdir(root: String, dir: String): Boolean = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext false
         ensureDir(r, "$root/$dir") != null
-    }
-
-    override suspend fun moveFs(root: String, src: String, dst: String): Boolean = withContext(Dispatchers.IO) {
-        val r = rootDoc() ?: return@withContext false
-        val srcNorm = src.replace('\\', '/').trim('/')
-        val dstNorm = dst.replace('\\', '/').trim('/')
-        val doc = findPath(r, "$root/$srcNorm") ?: return@withContext false
-        val srcDir = srcNorm.substringBeforeLast('/', "")
-        val dstDir = dstNorm.substringBeforeLast('/', "")
-        val newName = dstNorm.substringAfterLast('/')
-        if (srcDir == dstDir) return@withContext doc.renameTo(newName)
-        if (!doc.isFile) return@withContext false
-        val targetDir = ensureDir(r, if (dstDir.isEmpty()) root else "$root/$dstDir") ?: return@withContext false
-        targetDir.findFile(newName)?.delete()
-        val dstDoc = targetDir.createFile("application/octet-stream", newName) ?: return@withContext false
-        val ok = runCatching {
-            val inp = context.contentResolver.openInputStream(doc.uri) ?: return@runCatching false
-            val out = context.contentResolver.openOutputStream(dstDoc.uri) ?: run { inp.close(); return@runCatching false }
-            inp.use { i -> out.use { o -> i.copyTo(o) } }
-            true
-        }.getOrDefault(false)
-        if (ok) doc.delete() else dstDoc.delete()
-        ok
     }
 
     override suspend fun deleteFs(root: String, path: String): Boolean = withContext(Dispatchers.IO) {
@@ -642,7 +567,6 @@ class UsbOtgDeviceTransport(
         }
         writeText(settingsDir, "sys_config.json", obj.toString(2) + "\n")
     }
-    override suspend fun precacheAll(): Boolean = false
 
     override suspend fun fetchPlugins(): List<PluginInfoDto> = withContext(Dispatchers.IO) {
         val r = rootDoc() ?: return@withContext emptyList()

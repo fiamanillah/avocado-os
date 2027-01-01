@@ -84,12 +84,12 @@ public:
 
     // Spaced-repetition review (quality: 0=Again, 1=Good, 2=Easy).
     static uint16_t preview_next_interval(const VocabEntry& e, uint8_t quality);
-    bool review_word(const std::string& word, uint8_t quality, int64_t today_serial);
+    bool review_word(const std::string& word, uint8_t quality, int64_t today_serial, bool persist = true);
+    bool save() const;
     size_t due_count(int64_t today_serial) const;
     size_t mastered_count() const;
 
 private:
-    bool save() const;
     std::string file_path() const;
 
     std::string settings_dir_;

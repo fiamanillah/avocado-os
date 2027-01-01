@@ -2,14 +2,20 @@ package com.avocado.companion
 
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.ClippingEntity
+import com.avocado.companion.data.local.DailyStatEntity
 import com.avocado.companion.data.remote.PublicBookMetadata
+import com.avocado.companion.data.sync.BookIdentity
 import com.avocado.companion.data.sync.BookSyncRepository
 import com.avocado.companion.data.sync.DeviceBookMeta
+import com.avocado.companion.data.sync.DeviceStatsSummary
 import com.avocado.companion.data.sync.DeviceStatus
+import com.avocado.companion.data.sync.DeviceTransport
 import com.avocado.companion.data.sync.ManifestBookRow
 import com.avocado.companion.data.sync.PluginInfoDto
 import com.avocado.companion.data.sync.PosCodec
+import com.avocado.companion.data.sync.StatsSyncPayload
 import com.avocado.companion.data.sync.TsvSyncCodec
+import com.avocado.companion.data.sync.WifiDeviceTransport
 import com.avocado.companion.data.sync.parseWifiUrlAndToken
 import kotlinx.serialization.json.Json
 import com.avocado.companion.engine.EpubOpfHelper
@@ -206,14 +212,12 @@ class TsvAndOptimizerTest {
             ReaderChapter(0, "One", listOf("a", "b"), 100L),
             ReaderChapter(1, "Two", listOf("c", "d"), 100L)
         )
-        assertEquals(25, EpubReaderEngine.computeProgressPct(chs, 0, 0))
-        assertEquals(75, EpubReaderEngine.computeProgressPct(chs, 1, 0))
-        val mapped = EpubReaderEngine.mapProgressPctToChapterPara(chs, 75)
-        assertEquals(1, mapped.first)
+        assertEquals(25, EpubReaderEngine.computeProgressPctFromFrac(chs, 0, 0.5f))
+        assertEquals(75, EpubReaderEngine.computeProgressPctFromFrac(chs, 1, 0.5f))
         val (fCh, fFrac) = EpubReaderEngine.mapProgressPctToChapterAndFrac(chs, 75)
         assertEquals(1, fCh)
         assertEquals(0.5f, fFrac, 0.05f)
-        assertEquals(75, EpubReaderEngine.computeProgressPct(chs.map { it.copy(paragraphs = emptyList()) }, 1, 0, 2))
+        assertEquals(75, EpubReaderEngine.computeProgressPctFromFrac(chs.map { it.copy(paragraphs = emptyList()) }, 1, 0.5f))
     }
 
     @Test
@@ -731,5 +735,271 @@ class TsvAndOptimizerTest {
             "SciFi/Dune.epub",
             PosCodec.normalizeMediaRelKey("/metalio/e-ink/books/SciFi/Dune.epub")
         )
+    }
+
+    @Test
+    fun bookIdentitySeparatesVolumesAndMergesDuplicatesKeepingProgress() {
+        val vol1 = BookEntity(
+            relPath = "Islam & Quran/The Biography of Prophet Muhammad (Vol. 1 - Makkah).epub",
+            fileName = "The Biography of Prophet Muhammad (Vol. 1 - Makkah).epub",
+            title = "The Biography of Prophet Muhammad — Vol. 1: Makkah",
+            author = "Mohammed Thajammul Hussain Manna",
+            category = "Islam & Quran",
+            series = "The Biography of Prophet Muhammad",
+            seriesIndex = 1f,
+            sizeBytes = 1_200_000L,
+            bookHash = "hash_v1"
+        )
+        val vol2 = BookEntity(
+            relPath = "Islam & Quran/The Biography of Prophet Muhammad (Vol. 2 - Madinah).epub",
+            fileName = "The Biography of Prophet Muhammad (Vol. 2 - Madinah).epub",
+            title = "The Biography of Prophet Muhammad — Vol. 2: Madinah",
+            author = "Mohammed Thajammul Hussain Manna",
+            category = "Islam & Quran",
+            series = "The Biography of Prophet Muhammad",
+            seriesIndex = 2f,
+            sizeBytes = 1_300_000L,
+            bookHash = "hash_v2"
+        )
+        // Separate volumes must never collide
+        assertTrue(!BookIdentity.isSameBook(vol1, vol2))
+
+        // Duplicate copy of Vol 1 (old uncategorized file on device vs newer categorized SAF update)
+        val oldDeviceVol1 = vol1.copy(
+            relPath = "Uncategorized/The Biography of Prophet Muhammad (Vol. 1 - Makkah) (1).epub",
+            fileName = "The Biography of Prophet Muhammad (Vol. 1 - Makkah) (1).epub",
+            category = "Uncategorized",
+            bookHash = "hash_v1_old",
+            onDevice = true,
+            progressPct = 42,
+            chapterIdx = 18,
+            pageIdx = 7,
+            readingSeconds = 5400L,
+            updatedTs = 1700000000L,
+            highlightCount = 4
+        )
+        val newLocalVol1 = vol1.copy(
+            sizeBytes = 1_450_000L,
+            onDevice = false,
+            pendingUploadToDevice = true,
+            progressPct = 0,
+            updatedTs = 1798708000L // newer file mtime from updated EPUB
+        )
+        assertTrue(BookIdentity.isSameBook(oldDeviceVol1, newLocalVol1))
+
+        val merged = BookIdentity.chooseWinnerAndMerge(
+            group = listOf(oldDeviceVol1, newLocalVol1),
+            inSafPaths = setOf(newLocalVol1.relPath),
+            fileMtimes = mapOf(newLocalVol1.relPath to 1798708000_000L)
+        )
+        assertEquals(newLocalVol1.relPath, merged.winner.relPath)
+        assertEquals(listOf(oldDeviceVol1.relPath), merged.losers.map { it.relPath })
+        // Active reading progress & stats from the older duplicate MUST survive on the updated file!
+        assertEquals(42, merged.winner.progressPct)
+        assertEquals(18, merged.winner.chapterIdx)
+        assertEquals(7, merged.winner.pageIdx)
+        assertEquals(5400L, merged.winner.readingSeconds)
+        assertEquals(4, merged.winner.highlightCount)
+        assertEquals(true, merged.winner.pendingUploadToDevice)
+        assertEquals("Islam & Quran", merged.winner.category)
+    }
+
+    @Test
+    fun reconcileLibraryStateDeduplicatesSafAndDbAndPrunesMissingLocal() {
+        val staleSaf = BookEntity(
+            relPath = "The Biography (1).epub",
+            fileName = "The Biography (1).epub",
+            title = "The Biography",
+            author = "Manna",
+            category = "Uncategorized",
+            bookHash = "h_old",
+            sizeBytes = 500_000L,
+            onDevice = true,
+            progressPct = 35,
+            readingSeconds = 900L,
+            updatedTs = 1000L
+        )
+        val freshSaf = BookEntity(
+            relPath = "Islam & Quran/The Biography.epub",
+            fileName = "The Biography.epub",
+            title = "The Biography",
+            author = "Manna",
+            category = "Islam & Quran",
+            bookHash = "h_new",
+            sizeBytes = 620_000L,
+            onDevice = false,
+            pendingUploadToDevice = true,
+            updatedTs = 2000L
+        )
+        val deletedLocal = BookEntity(
+            relPath = "Removed.epub",
+            fileName = "Removed.epub",
+            title = "Removed Book",
+            author = "Someone",
+            onDevice = false
+        )
+        val deviceOnlyDb = BookEntity(
+            relPath = "OldFolder/The Biography.epub",
+            fileName = "The Biography.epub",
+            title = "The Biography",
+            author = "Manna",
+            bookHash = "h_dev",
+            onDevice = true,
+            bookmarkCount = 3
+        )
+
+        val res = BookIdentity.reconcileLibraryState(
+            scannedFiles = listOf(
+                BookIdentity.ScannedBookInput(staleSaf.relPath, 1000L, staleSaf, dirty = false),
+                BookIdentity.ScannedBookInput(freshSaf.relPath, 2000L, freshSaf, dirty = true)
+            ),
+            existingBooks = listOf(staleSaf, freshSaf, deletedLocal, deviceOnlyDb),
+            prevCatalogBookRels = setOf(staleSaf.relPath, deletedLocal.relPath)
+        )
+
+        assertEquals(listOf(freshSaf.relPath), res.survivingByDocRel.keys.toList())
+        assertEquals(listOf(staleSaf.relPath), res.loserDocRels)
+        assertTrue(res.deleteRelPaths.contains(staleSaf.relPath))
+        assertTrue(res.deleteRelPaths.contains(deletedLocal.relPath))
+        assertTrue(res.deleteRelPaths.contains(deviceOnlyDb.relPath))
+        assertTrue(res.deviceCleanupPaths.contains(staleSaf.relPath))
+        assertTrue(res.deviceCleanupPaths.contains(deviceOnlyDb.relPath))
+
+        val winner = res.survivingByDocRel[freshSaf.relPath]!!
+        assertEquals(35, winner.progressPct)
+        assertEquals(900L, winner.readingSeconds)
+        assertEquals(3, winner.bookmarkCount)
+        assertEquals(true, winner.pendingUploadToDevice)
+    }
+
+    @Test
+    fun diffManifestPreservesPendingUploadWhenLocalFileSizeDiffers() {
+        val modifiedLocal = BookEntity(
+            relPath = "Islam & Quran/Vol1.epub",
+            fileName = "Vol1.epub",
+            title = "Vol 1",
+            author = "Manna",
+            category = "Islam & Quran",
+            sizeBytes = 2_450_000L,
+            bookHash = "abc",
+            onDevice = true,
+            pendingUploadToDevice = true,
+            progressPct = 10,
+            updatedTs = 1000L
+        )
+        val staleRemoteRow = ManifestBookRow(
+            relPath = "Islam & Quran/Vol1.epub",
+            bookHash = "abc",
+            sizeBytes = 2_100_000L,
+            mtimeSec = 900L,
+            progressPct = 25,
+            chapterIdx = 5,
+            pageIdx = 2,
+            finished = false,
+            readingSeconds = 400L,
+            updatedTs = 1200L,
+            highlightCount = 1,
+            bookmarkCount = 0,
+            category = "Islam & Quran"
+        )
+        val diff = TsvSyncCodec.diffManifestBooks(listOf(modifiedLocal), listOf(staleRemoteRow))
+        assertEquals(1, diff.updatedEntities.size)
+        val updated = diff.updatedEntities.first()
+        // Reading progress merges from reader, while pendingUploadToDevice + new size stay intact!
+        assertEquals(25, updated.progressPct)
+        assertEquals(2_450_000L, updated.sizeBytes)
+        assertEquals(true, updated.pendingUploadToDevice)
+    }
+
+    @Test
+    fun diffManifestPrefersEreaderProgressWhenNotPendingLocalPush() {
+        val localStalePreview = BookEntity(
+            relPath = "Fiction/Dune.epub",
+            fileName = "Dune.epub",
+            title = "Dune",
+            author = "Frank Herbert",
+            sizeBytes = 1_000_000L,
+            bookHash = "h1",
+            onDevice = true,
+            pendingProgressSync = false,
+            progressPct = 60,
+            chapterIdx = 8,
+            pageIdx = 12,
+            readingSeconds = 4000L,
+            finished = false,
+            updatedTs = 5000L // even if phone preview timestamp looked newer
+        )
+        val eReaderPrimary = ManifestBookRow(
+            relPath = "Fiction/Dune.epub",
+            bookHash = "h1",
+            sizeBytes = 1_000_000L,
+            mtimeSec = 1000L,
+            progressPct = 35,
+            chapterIdx = 4,
+            pageIdx = 3,
+            finished = false,
+            readingSeconds = 2200L,
+            updatedTs = 2000L,
+            highlightCount = 0,
+            bookmarkCount = 0,
+            category = "Fiction"
+        )
+        val diff = TsvSyncCodec.diffManifestBooks(listOf(localStalePreview), listOf(eReaderPrimary))
+        assertEquals(1, diff.updatedEntities.size)
+        val updated = diff.updatedEntities.first()
+        assertEquals(35, updated.progressPct)
+        assertEquals(4, updated.chapterIdx)
+        assertEquals(3, updated.pageIdx)
+        assertEquals(2200L, updated.readingSeconds)
+        assertEquals(2000L, updated.updatedTs)
+    }
+
+    @Test
+    fun findParagraphMatchingClipFindsExactPrefixAndFallsBack() {
+        val paras = listOf(
+            "Opening sentence of chapter.",
+            "I must not fear. Fear is the mind-killer. Fear is the little-death.",
+            "Closing thought."
+        )
+        assertEquals(
+            1,
+            EpubReaderEngine.findParagraphMatchingClip(paras, "Fear is the mind-killer.", fallbackIdx = 0)
+        )
+        assertEquals(
+            1,
+            EpubReaderEngine.findParagraphMatchingClip(paras, "   I must not fear. Fear is the mind-killer.  ", fallbackIdx = 2)
+        )
+        assertEquals(
+            2,
+            EpubReaderEngine.findParagraphMatchingClip(paras, "Nonexistent quote", fallbackIdx = 2)
+        )
+    }
+
+    @Test
+    fun posCodecAndCorruptPosOrImageSafe() {
+        val corrupt = "corrupt_line_without_equals\nchapter=notanumber\nprogress=999\nhighlight_c=bad|parts\n"
+        val rec = TsvSyncCodec.parsePosFile(corrupt)
+        assertEquals(0, rec.chapterIdx)
+        assertEquals(100, rec.progressPct)
+        assertTrue(rec.highlights.isEmpty())
+
+        assertTrue(MediaImageDecoder.decodeBmpToArgbPixels(ByteArray(4)) == null)
+    }
+
+    @Test
+    fun deviceTransportFetchStatsResultPropagatesFailuresAndSummary() {
+        val failing = WifiDeviceTransport(
+            baseUrlProvider = { "http://127.0.0.1:1" },
+            tokenProvider = { "" }
+        )
+        val res = kotlinx.coroutines.runBlocking { failing.fetchStatsResult() }
+        assertTrue(res.isFailure)
+
+        val payload = StatsSyncPayload(
+            summary = DeviceStatsSummary(todayMinutes = 25, weekMinutes = 140, currentStreak = 5, booksFinishedYear = 3),
+            days = listOf(DailyStatEntity("2026-12-31", minutes = 25, pages = 40))
+        )
+        assertEquals(140, payload.summary?.weekMinutes)
+        assertEquals(1, payload.days.size)
     }
 }

@@ -8,6 +8,7 @@ import com.avocado.companion.data.local.BookDao
 import com.avocado.companion.data.local.BookEntity
 import com.avocado.companion.data.local.CategoryDao
 import com.avocado.companion.data.local.CategoryEntity
+import com.avocado.companion.data.local.ClippingDao
 import com.avocado.companion.engine.EpubOpfHelper
 import com.avocado.companion.engine.EpubOptimizationOptions
 import com.avocado.companion.engine.EpubOptimizer
@@ -21,7 +22,9 @@ import java.io.File
 data class LocalScanResult(
     val discoveredCount: Int,
     val totalFiles: Int,
-    val folderLabel: String
+    val folderLabel: String,
+    val updatedCount: Int = 0,
+    val deduplicatedCount: Int = 0
 )
 
 /**
@@ -69,6 +72,12 @@ class LocalLibraryStore(
             return cleanCat to fileName
         }
     }
+
+    private val catalogLock = Any()
+    @Volatile
+    private var cachedCatalogTreeUri: String? = null
+    @Volatile
+    private var cachedCatalogMap: MutableMap<String, CatalogEntry>? = null
 
     private fun rootDoc(): DocumentFile? {
         val uri = treeUriProvider() ?: return null
@@ -119,6 +128,13 @@ class LocalLibraryStore(
     }.getOrNull()
 
     private fun readCatalog(metaDir: DocumentFile): MutableMap<String, CatalogEntry> {
+        val uriKey = treeUriProvider()?.toString()
+        synchronized(catalogLock) {
+            val cached = cachedCatalogMap
+            if (cached != null && cachedCatalogTreeUri == uriKey) {
+                return LinkedHashMap(cached)
+            }
+        }
         val map = linkedMapOf<String, CatalogEntry>()
         val txt = readText(metaDir.findFile(CATALOG_FILE_NAME)) ?: return map
         for (line in txt.lineSequence()) {
@@ -131,6 +147,10 @@ class LocalLibraryStore(
                 bookRelPath = cols[3],
                 bookHash = cols[4]
             )
+        }
+        synchronized(catalogLock) {
+            cachedCatalogTreeUri = uriKey
+            cachedCatalogMap = LinkedHashMap(map)
         }
         return map
     }
@@ -145,7 +165,12 @@ class LocalLibraryStore(
                     .append(e.bookHash).append('\n')
             }
         }
-        writeBytes(metaDir, CATALOG_FILE_NAME, "text/tab-separated-values", body.toByteArray(Charsets.UTF_8))
+        if (writeBytes(metaDir, CATALOG_FILE_NAME, "text/tab-separated-values", body.toByteArray(Charsets.UTF_8))) {
+            synchronized(catalogLock) {
+                cachedCatalogTreeUri = treeUriProvider()?.toString()
+                cachedCatalogMap = LinkedHashMap(entries)
+            }
+        }
     }
 
     data class CatalogEntry(
@@ -186,21 +211,6 @@ class LocalLibraryStore(
         val catalog = readCatalog(metaDir)
         catalog.putAll(updates)
         writeCatalog(metaDir, catalog)
-    }
-
-    suspend fun hasBook(book: BookEntity): Boolean = withContext(Dispatchers.IO) {
-        val root = rootDoc() ?: return@withContext false
-        val metaDir = root.findFile(METADATA_DIR_NAME)
-        if (metaDir != null) {
-            val cat = readCatalog(metaDir)
-            val hit = cat.values.firstOrNull {
-                it.bookRelPath == book.relPath || (book.bookHash.isNotBlank() && it.bookHash == book.bookHash)
-            }
-            if (hit != null && findDocByRel(root, hit.docRelPath)?.exists() == true) return@withContext true
-        }
-        val (catDir, formattedName) = formatStructuredSubpath(book.category, book.title, book.author, book.fileName)
-        findDocByRel(root, "$catDir/$formattedName")?.exists() == true ||
-            findDocByRel(root, book.relPath)?.exists() == true
     }
 
     suspend fun copyBookOut(book: BookEntity, destFile: File): Boolean = withContext(Dispatchers.IO) {
@@ -263,27 +273,20 @@ class LocalLibraryStore(
         true
     }
 
-    suspend fun saveMetadataSnapshot(book: BookEntity, coverFile: File? = null): Unit = withContext(Dispatchers.IO) {
-        if (coverFile == null || !coverFile.exists() || coverFile.length() <= 64L) return@withContext
-        val root = rootDoc() ?: return@withContext
-        val (_, coversDir) = ensureMetadataDirs(root) ?: return@withContext
-        val hash = book.bookHash.ifBlank { TsvSyncCodec.fnv1a64FilenameHex(book.relPath) }
-        if (coversDir.findFile("$hash.jpg") == null) {
-            writeFileStream(coversDir, "$hash.jpg", "image/jpeg", coverFile)
-        }
-    }
-
     suspend fun scanAndDiscover(
         bookDao: BookDao,
         categoryDao: CategoryDao,
         onProgress: ((done: Int, total: Int, label: String, etaSec: Int?) -> Unit)? = null,
-        onSaveKoHash: ((String, String) -> Unit)? = null
+        onSaveKoHash: ((String, String) -> Unit)? = null,
+        clippingDao: ClippingDao? = null,
+        onPendingDeviceDeletes: ((Set<String>) -> Unit)? = null
     ): LocalScanResult = withContext(Dispatchers.IO) {
         val root = rootDoc() ?: return@withContext LocalScanResult(0, 0, "")
         val (metaDir, coversDir) = ensureMetadataDirs(root)
             ?: return@withContext LocalScanResult(0, 0, folderDisplayName())
 
         val catalog = readCatalog(metaDir)
+        val prevCatalogBookRels = catalog.values.mapTo(HashSet()) { it.bookRelPath }
         val existingBooks = bookDao.getAll()
         val byRel = existingBooks.associateBy { it.relPath }
         val byHash = existingBooks.filter { it.bookHash.isNotBlank() }.associateBy { it.bookHash }
@@ -301,15 +304,17 @@ class LocalLibraryStore(
             }
         }
 
-        val discoveredFiles = mutableListOf<Triple<DocumentFile, String, String>>() // doc, relDocPath, topFolderCat
+        val treeUri = treeUriProvider()
+        val discoveredFiles = mutableListOf<Triple<SafChild, String, String>>() // child, relDocPath, topFolderCat
         fun walk(dir: DocumentFile, relPrefix: String, topCat: String) {
-            for (child in dir.listFiles()) {
-                val nm = child.name ?: continue
+            for (child in SafFastHelper.listChildrenFast(context, treeUri, dir)) {
+                val nm = child.name
                 if (nm.startsWith(".") || (relPrefix.isEmpty() && nm.equals(METADATA_DIR_NAME, ignoreCase = true))) continue
                 val rel = if (relPrefix.isEmpty()) nm else "$relPrefix/$nm"
-                if (child.isDirectory) {
+                if (child.isDir) {
                     val cat = if (topCat.isEmpty()) nm else topCat
-                    walk(child, rel, cat)
+                    val subDoc = child.doc ?: DocumentFile.fromTreeUri(context, child.uri)
+                    if (subDoc != null) walk(subDoc, rel, cat)
                 } else if (nm.endsWith(".epub", true) || nm.endsWith(".txt", true)) {
                     discoveredFiles += Triple(child, rel, topCat)
                 }
@@ -318,11 +323,15 @@ class LocalLibraryStore(
         walk(root, "", "")
 
         var discoveredCount = 0
+        var updatedCount = 0
         val nextCatalog = linkedMapOf<String, CatalogEntry>()
-        val pendingBooks = mutableListOf<BookEntity>()
+        val docByRel = HashMap<String, SafChild>(discoveredFiles.size * 2 + 1)
+        val scannedInputs = mutableListOf<BookIdentity.ScannedBookInput>()
+        val claimedExistingRels = HashSet<String>(existingBooks.size * 2 + 1)
+        val explicitReplacements = mutableListOf<Pair<BookEntity, String>>()
         val existingCatNames = categoryDao.getAll().mapTo(HashSet()) { it.name.lowercase() }
         val newCategories = linkedMapOf<String, CategoryEntity>()
-        val existingCoverFiles = coversDir.listFiles().mapNotNullTo(HashSet()) { it.name }
+        val existingCoverFiles = SafFastHelper.listChildrenFast(context, treeUri, coversDir).mapTo(HashSet()) { it.name }
 
         val totalFiles = discoveredFiles.size
         val scanStartedMs = System.currentTimeMillis()
@@ -331,27 +340,34 @@ class LocalLibraryStore(
         for ((doc, docRel, topCat) in discoveredFiles) {
             currentCoroutineContext().ensureActive()
             processedFiles++
-            val size = doc.length()
-            val mtime = doc.lastModified()
-            val isEpub = (doc.name ?: "").endsWith(".epub", true)
+            docByRel[docRel] = doc
+            val size = doc.size
+            val mtime = doc.lastModified
+            val isEpub = doc.name.endsWith(".epub", true)
             val prevCat = catalog[docRel]
             val prevBook = prevCat?.bookRelPath?.let { byRel[it] }
+            val fileChanged = prevCat == null || prevCat.size != size || prevCat.mtime != mtime
             val missingCover = isEpub && prevBook != null && (
                 prevBook.localCoverPath.isBlank() ||
                     !File(prevBook.localCoverPath).exists() ||
                     !existingCoverFiles.contains("${prevCat.bookHash}.jpg")
                 )
-            val cachedExistingFile = prevBook?.localFilePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 16L }
-            val needsAutoOpt = isEpub && (prevBook == null || !prevBook.onDevice) &&
+            // Never read stale cached bytes when the SAF source file itself changed on disk
+            val cachedExistingFile = if (!fileChanged) {
+                prevBook?.localFilePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 16L }
+            } else null
+            val needsAutoOpt = isEpub && (prevBook == null || !prevBook.onDevice || fileChanged) &&
                 (cachedExistingFile == null || EpubOptimizer.needsReaderOptimization(cachedExistingFile))
 
-            if (prevCat != null && prevCat.size == size && prevCat.mtime == mtime && prevBook != null && !missingCover && !needsAutoOpt) {
+            if (!fileChanged && prevBook != null && !missingCover && !needsAutoOpt) {
                 nextCatalog[docRel] = prevCat
+                scannedInputs += BookIdentity.ScannedBookInput(docRel, mtime, prevBook, dirty = false)
+                claimedExistingRels += prevBook.relPath
                 continue
             }
 
-            // Copy briefly to tempDir only if we don't already have the cached local copy on disk
-            val fileName = doc.name ?: "book.epub"
+            // Copy briefly to tempDir whenever we don't already have an up-to-date cached copy on disk
+            val fileName = doc.name
             val elapsedMs = (System.currentTimeMillis() - scanStartedMs).coerceAtLeast(1L)
             val etaSec = if (processedFiles >= 2 && totalFiles > processedFiles) {
                 ((elapsedMs / processedFiles.toDouble()) * (totalFiles - processedFiles) / 1000.0).toInt().coerceAtLeast(1)
@@ -382,8 +398,8 @@ class LocalLibraryStore(
             try {
                 var effectiveSize = size
                 var effectiveMtime = mtime
-                // Auto-optimize newly dropped / offline EPUBs for smooth ESP32-S31 reading while preserving full color
-                if (isEpub && (prevBook == null || !prevBook.onDevice) && EpubOptimizer.needsReaderOptimization(probeSource)) {
+                // Auto-optimize newly dropped / updated offline EPUBs for smooth ESP32-S31 reading while preserving full color
+                if (isEpub && (prevBook == null || !prevBook.onDevice || fileChanged) && EpubOptimizer.needsReaderOptimization(probeSource)) {
                     if (!tempDir.exists()) tempDir.mkdirs()
                     val optOut = File(tempDir, "opt_${System.currentTimeMillis()}_$fileName")
                     tmpOptFile = optOut
@@ -413,11 +429,23 @@ class LocalLibraryStore(
                         } else {
                             val parentRel = docRel.substringBeforeLast('/', "")
                             val parentDir = if (parentRel == docRel || parentRel.isBlank()) root else findDocByRel(root, parentRel)
-                            if (parentDir != null) writeFileStream(parentDir, fileName, "application/epub+zip", optOut) else null
+                            if (parentDir != null) {
+                                writeFileStream(parentDir, fileName, "application/epub+zip", optOut)?.let { w ->
+                                    SafChild(
+                                        name = w.name ?: fileName,
+                                        uri = w.uri,
+                                        isDir = false,
+                                        size = w.length(),
+                                        lastModified = w.lastModified(),
+                                        doc = w
+                                    )
+                                }
+                            } else null
                         }
                         if (updatedSafDoc != null) {
+                            docByRel[docRel] = updatedSafDoc
                             effectiveSize = optOut.length()
-                            effectiveMtime = updatedSafDoc.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                            effectiveMtime = updatedSafDoc.lastModified.takeIf { it > 0L } ?: System.currentTimeMillis()
                             if (cachedExistingFile != null) {
                                 runCatching { optOut.copyTo(cachedExistingFile, overwrite = true) }
                                 probeSource = cachedExistingFile
@@ -441,19 +469,50 @@ class LocalLibraryStore(
                 )
                 val hash = TsvSyncCodec.fnv1a64FilenameHex(docRel)
 
-                val matchedExisting = prevBook
-                    ?: byRel[docRel]
-                    ?: byHash[hash]
-                    ?: byFormatted[docRel.lowercase()]
-                    ?: (if (topCat.isBlank()) byRootFile[fileName.lowercase()] else null)
-                    ?: bySizeTitle[effectiveSize to title.lowercase()]
+                val probeCandidate = BookEntity(
+                    relPath = docRel,
+                    fileName = fileName,
+                    title = title,
+                    author = author,
+                    category = inferredCategory,
+                    series = probe?.series.orEmpty(),
+                    genresCsv = probe?.genres.orEmpty(),
+                    sizeBytes = effectiveSize,
+                    bookHash = hash
+                )
+                fun unclaimed(b: BookEntity?): BookEntity? =
+                    b?.takeIf { it.relPath !in claimedExistingRels || it.relPath == prevBook?.relPath }
 
-                val relPath = matchedExisting?.relPath ?: docRel
+                val matchedExisting = prevBook
+                    ?: unclaimed(byRel[docRel])
+                    ?: unclaimed(byHash[hash])
+                    ?: unclaimed(byFormatted[docRel.lowercase()])
+                    ?: (if (topCat.isBlank()) unclaimed(byRootFile[fileName.lowercase()]) else null)
+                    ?: unclaimed(bySizeTitle[effectiveSize to title.lowercase()])
+                    ?: existingBooks.firstOrNull { it.relPath !in claimedExistingRels && BookIdentity.isSameBook(it, probeCandidate) }
+
+                val relPath = when {
+                    matchedExisting == null -> docRel
+                    prevCat != null && prevCat.bookRelPath == matchedExisting.relPath -> matchedExisting.relPath
+                    matchedExisting.relPath == docRel -> docRel
+                    matchedExisting.onDevice &&
+                        (matchedExisting.sizeBytes <= 0L || effectiveSize <= 0L || matchedExisting.sizeBytes == effectiveSize) &&
+                        topCat.equals(matchedExisting.relPath.substringBefore('/', ""), ignoreCase = true) -> matchedExisting.relPath
+                    else -> docRel
+                }
+                val relocatedFromOldPath = matchedExisting != null && relPath != matchedExisting.relPath
+                if (matchedExisting != null && relPath != matchedExisting.relPath) {
+                    explicitReplacements += matchedExisting to relPath
+                }
+
                 var localFilePath = matchedExisting?.localFilePath.orEmpty()
-                if ((localFilePath.isBlank() || !File(localFilePath).exists()) && localCacheDir != null && tmpFile != null) {
+                val shouldRefreshCache = fileChanged || relocatedFromOldPath ||
+                    localFilePath.isBlank() || !File(localFilePath).exists()
+                if (shouldRefreshCache && localCacheDir != null && tmpFile != null) {
                     val safeRel = relPath.replace('\\', '/').trimStart('/').replace("..", "_")
                     val cacheTarget = File(localCacheDir, safeRel)
                     cacheTarget.parentFile?.mkdirs()
+                    if (cacheTarget.exists()) cacheTarget.delete()
                     if (tmpFile.renameTo(cacheTarget) || runCatching { tmpFile.copyTo(cacheTarget, overwrite = true); true }.getOrDefault(false)) {
                         localFilePath = cacheTarget.absolutePath
                     }
@@ -464,32 +523,61 @@ class LocalLibraryStore(
 
                 var localCover = matchedExisting?.localCoverPath.orEmpty()
                 val coverBytes = probe?.coverBytes
-                if (coverBytes != null && coverBytes.size > 64) {
+                val effectiveHash = if (relPath == docRel) hash else (matchedExisting?.bookHash?.ifBlank { hash } ?: hash)
+                if (coverBytes != null && coverBytes.size > 64 &&
+                    (fileChanged || relocatedFromOldPath || localCover.isBlank() || !File(localCover).exists())
+                ) {
                     if (!coverCacheDir.exists()) coverCacheDir.mkdirs()
                     val key = TsvSyncCodec.md5Hex(relPath)
                     val coverFile = File(coverCacheDir, "$key.img")
                     coverFile.writeBytes(coverBytes)
                     localCover = coverFile.absolutePath
-                    writeBytes(coversDir, "$hash.jpg", "image/jpeg", coverBytes)
-                    existingCoverFiles += "$hash.jpg"
+                    writeBytes(coversDir, "$effectiveHash.jpg", "image/jpeg", coverBytes)
+                    existingCoverFiles += "$effectiveHash.jpg"
                 }
 
+                val sizeChanged = matchedExisting != null &&
+                    matchedExisting.sizeBytes > 0L &&
+                    effectiveSize > 0L &&
+                    matchedExisting.sizeBytes != effectiveSize
+                val contentUpdated = matchedExisting != null && ((prevCat != null && fileChanged) || sizeChanged)
+                if (contentUpdated) updatedCount++
+
                 val finalBook = if (matchedExisting != null) {
+                    val resolvedExplicitCat = when {
+                        topCat.isNotBlank() && !topCat.equals("Uncategorized", true) -> topCat
+                        matchedExisting.category != "Uncategorized" -> matchedExisting.category
+                        else -> inferredCategory
+                    }
+                    val nextTitle = if (fileChanged && !probe?.title.isNullOrBlank()) title else matchedExisting.title.ifBlank { title }
+                    val nextAuthor = if (fileChanged && !probe?.author.isNullOrBlank() && !probe!!.author.equals("Unknown Author", true)) {
+                        author
+                    } else if (matchedExisting.author == "Unknown Author" || matchedExisting.author.isBlank()) {
+                        author
+                    } else {
+                        matchedExisting.author
+                    }
+                    val nextSeries = if (fileChanged && !probe?.series.isNullOrBlank()) probe!!.series else matchedExisting.series.ifBlank { probe?.series.orEmpty() }
+                    val nextGenres = if (fileChanged && !probe?.genres.isNullOrBlank()) probe!!.genres else matchedExisting.genresCsv.ifBlank { probe?.genres.orEmpty() }
                     val nextCat = EpubOpfHelper.inferCategory(
-                        explicitCategory = if (matchedExisting.category != "Uncategorized") matchedExisting.category else inferredCategory,
-                        genresCsv = matchedExisting.genresCsv.ifBlank { probe?.genres.orEmpty() },
-                        series = matchedExisting.series.ifBlank { probe?.series.orEmpty() }
+                        explicitCategory = resolvedExplicitCat,
+                        genresCsv = nextGenres,
+                        series = nextSeries
                     )
                     matchedExisting.copy(
-                        title = matchedExisting.title.ifBlank { title },
-                        author = if (matchedExisting.author == "Unknown Author" || matchedExisting.author.isBlank()) author else matchedExisting.author,
-                        series = matchedExisting.series.ifBlank { probe?.series.orEmpty() },
-                        genresCsv = matchedExisting.genresCsv.ifBlank { probe?.genres.orEmpty() },
+                        relPath = relPath,
+                        fileName = if (relPath == docRel) fileName else matchedExisting.fileName,
+                        title = nextTitle,
+                        author = nextAuthor,
+                        series = nextSeries,
+                        genresCsv = nextGenres,
                         category = nextCat,
                         localCoverPath = localCover.ifBlank { matchedExisting.localCoverPath },
                         localFilePath = localFilePath.ifBlank { matchedExisting.localFilePath },
                         sizeBytes = if (effectiveSize > 0) effectiveSize else matchedExisting.sizeBytes,
-                        bookHash = matchedExisting.bookHash.ifBlank { hash }
+                        bookHash = if (relPath == docRel) hash else matchedExisting.bookHash.ifBlank { hash },
+                        onDevice = if (relocatedFromOldPath) false else matchedExisting.onDevice,
+                        pendingUploadToDevice = matchedExisting.pendingUploadToDevice || contentUpdated || !matchedExisting.onDevice || relocatedFromOldPath
                     )
                 } else {
                     discoveredCount++
@@ -510,10 +598,9 @@ class LocalLibraryStore(
                         updatedTs = (effectiveMtime / 1000L).takeIf { it > 0L } ?: (System.currentTimeMillis() / 1000L)
                     )
                 }
-                pendingBooks += finalBook
-                if (finalBook.category.isNotBlank() && existingCatNames.add(finalBook.category.lowercase())) {
-                    newCategories[finalBook.category] = CategoryEntity(name = finalBook.category)
-                }
+                if (matchedExisting != null) claimedExistingRels += matchedExisting.relPath
+                claimedExistingRels += finalBook.relPath
+                scannedInputs += BookIdentity.ScannedBookInput(docRel, effectiveMtime, finalBook, dirty = true)
                 nextCatalog[docRel] = CatalogEntry(
                     docRelPath = docRel,
                     size = effectiveSize,
@@ -527,17 +614,73 @@ class LocalLibraryStore(
             }
         }
 
-        // Also ensure every category currently assigned to any book in the app exists in CategoryEntity
+        // Reconcile duplicates across SAF files and Room DB, keeping one merged canonical copy per book
+        val reconciled = BookIdentity.reconcileLibraryState(
+            scannedFiles = scannedInputs,
+            existingBooks = existingBooks,
+            prevCatalogBookRels = prevCatalogBookRels,
+            explicitReplacements = explicitReplacements
+        )
+
+        for (loserDocRel in reconciled.loserDocRels) {
+            runCatching {
+                val c = docByRel[loserDocRel]
+                val d = c?.doc ?: c?.uri?.let { DocumentFile.fromSingleUri(context, it) }
+                d?.delete()
+            }
+            nextCatalog.remove(loserDocRel)
+        }
+        for ((docRel, survivingBook) in reconciled.survivingByDocRel) {
+            nextCatalog[docRel]?.let { entry ->
+                if (entry.bookRelPath != survivingBook.relPath || entry.bookHash != survivingBook.bookHash) {
+                    nextCatalog[docRel] = entry.copy(
+                        bookRelPath = survivingBook.relPath,
+                        bookHash = survivingBook.bookHash
+                    )
+                }
+            }
+            val cat = survivingBook.category.trim()
+            if (cat.isNotBlank() && existingCatNames.add(cat.lowercase())) {
+                newCategories[cat] = CategoryEntity(name = cat)
+            }
+        }
+        for (stalePath in reconciled.staleCachePaths) {
+            if (localCacheDir != null && stalePath.startsWith(localCacheDir.absolutePath)) {
+                runCatching { File(stalePath).delete() }
+            }
+        }
+        if (clippingDao != null) {
+            for ((oldRel, newRel) in reconciled.rekeyPairs) {
+                if (oldRel != newRel) clippingDao.rekeyBook(oldRel, newRel)
+            }
+        }
+
+        // Also ensure every category currently assigned to remaining device books exists in CategoryEntity
         for (b in existingBooks) {
+            if (b.relPath in reconciled.deleteRelPaths) continue
             val cat = b.category.trim()
             if (cat.isNotBlank() && existingCatNames.add(cat.lowercase())) {
                 newCategories[cat] = CategoryEntity(name = cat)
             }
         }
 
-        if (pendingBooks.isNotEmpty()) bookDao.upsertAll(pendingBooks)
+        if (reconciled.upserts.isNotEmpty()) bookDao.upsertAll(reconciled.upserts)
+        if (reconciled.deleteRelPaths.isNotEmpty()) {
+            for (chunk in reconciled.deleteRelPaths.toList().chunked(500)) {
+                bookDao.deleteByRelPaths(chunk)
+            }
+        }
         if (newCategories.isNotEmpty()) categoryDao.upsertAll(newCategories.values.toList())
+        if (reconciled.deviceCleanupPaths.isNotEmpty()) {
+            onPendingDeviceDeletes?.invoke(reconciled.deviceCleanupPaths)
+        }
         writeCatalog(metaDir, nextCatalog)
-        LocalScanResult(discoveredCount, discoveredFiles.size, folderDisplayName())
+        LocalScanResult(
+            discoveredCount = discoveredCount,
+            totalFiles = discoveredFiles.size,
+            folderLabel = folderDisplayName(),
+            updatedCount = updatedCount,
+            deduplicatedCount = reconciled.deduplicatedCount
+        )
     }
 }

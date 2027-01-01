@@ -125,20 +125,22 @@ object TsvSyncCodec {
             val keepLocalProg = old.pendingProgressSync && old.updatedTs >= row.updatedTs
             val useRemote = !keepLocalProg && (
                 row.updatedTs > old.updatedTs ||
-                    (!old.pendingProgressSync && (row.progressPct != old.progressPct || row.chapterIdx != old.chapterIdx))
+                    (!old.pendingProgressSync && (row.progressPct != old.progressPct || row.chapterIdx != old.chapterIdx || row.pageIdx != old.pageIdx))
                 )
             val nextPct = if (useRemote) row.progressPct else old.progressPct
             val nextCh = if (useRemote) row.chapterIdx else old.chapterIdx
             val nextPg = if (useRemote) row.pageIdx else old.pageIdx
-            val nextSec = maxOf(row.readingSeconds, old.readingSeconds)
-            val nextFin = row.finished || old.finished || nextPct >= 100
-            val nextTs = maxOf(row.updatedTs, old.updatedTs)
+            val nextSec = if (!keepLocalProg) row.readingSeconds else maxOf(row.readingSeconds, old.readingSeconds)
+            val nextFin = if (!keepLocalProg) (row.finished || nextPct >= 100) else (row.finished || old.finished || nextPct >= 100)
+            val nextTs = if (useRemote) row.updatedTs else maxOf(row.updatedTs, old.updatedTs)
             val nextCat = if (old.category != "Uncategorized" && cat == "Uncategorized") old.category else cat
             val movedRel = old.relPath != row.relPath
 
+            val pendingLocalReplace = old.pendingUploadToDevice &&
+                (old.onDevice || (old.sizeBytes > 0L && row.sizeBytes > 0L && old.sizeBytes != row.sizeBytes))
             val isDirty = movedRel ||
                 !old.onDevice ||
-                old.pendingUploadToDevice ||
+                (old.pendingUploadToDevice && !pendingLocalReplace) ||
                 nextPct != old.progressPct ||
                 nextCh != old.chapterIdx ||
                 nextPg != old.pageIdx ||
@@ -148,19 +150,19 @@ object TsvSyncCodec {
                 row.highlightCount != old.highlightCount ||
                 row.bookmarkCount != old.bookmarkCount ||
                 nextCat != old.category ||
-                (row.bookHash.isNotBlank() && old.bookHash != row.bookHash) ||
-                (row.sizeBytes > 0L && old.sizeBytes != row.sizeBytes)
+                (!pendingLocalReplace && row.bookHash.isNotBlank() && old.bookHash != row.bookHash) ||
+                (!pendingLocalReplace && row.sizeBytes > 0L && old.sizeBytes != row.sizeBytes)
 
             if (!isDirty) {
                 aligned++
             } else {
                 updated += old.copy(
-                    relPath = row.relPath,
-                    fileName = row.relPath.substringAfterLast('/'),
-                    bookHash = row.bookHash.ifBlank { old.bookHash },
-                    sizeBytes = if (row.sizeBytes > 0L) row.sizeBytes else old.sizeBytes,
+                    relPath = if (pendingLocalReplace) old.relPath else row.relPath,
+                    fileName = if (pendingLocalReplace) old.fileName else row.relPath.substringAfterLast('/'),
+                    bookHash = if (pendingLocalReplace) old.bookHash else row.bookHash.ifBlank { old.bookHash },
+                    sizeBytes = if (pendingLocalReplace) old.sizeBytes else if (row.sizeBytes > 0L) row.sizeBytes else old.sizeBytes,
                     onDevice = true,
-                    pendingUploadToDevice = false,
+                    pendingUploadToDevice = pendingLocalReplace,
                     pendingProgressSync = keepLocalProg,
                     progressPct = nextPct,
                     chapterIdx = nextCh,

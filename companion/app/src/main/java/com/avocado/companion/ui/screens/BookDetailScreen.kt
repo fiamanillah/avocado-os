@@ -2,6 +2,7 @@ package com.avocado.companion.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,6 +71,7 @@ fun BookDetailScreen(
     allClippings: List<ClippingEntity>,
     isConnected: Boolean,
     onRead: () -> Unit,
+    onOpenClip: (ClippingEntity) -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -92,7 +94,7 @@ fun BookDetailScreen(
     val bookClippings = remember(allClippings, book) {
         allClippings.filter {
             it.bookRelPath == book.relPath ||
-                (book.title.isNotBlank() && it.bookTitle.equals(book.title, ignoreCase = true))
+                (it.bookRelPath.isBlank() && book.title.isNotBlank() && it.bookTitle.equals(book.title, ignoreCase = true))
         }
     }
 
@@ -366,7 +368,12 @@ fun BookDetailScreen(
                 }
             } else {
                 items(bookClippings, key = { it.id }) { clip ->
-                    FolioCard(modifier = Modifier.fillMaxWidth()) {
+                    FolioCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.large)
+                            .clickable { onOpenClip(clip) }
+                    ) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.md)) {
                             Box(
                                 modifier = Modifier
@@ -395,7 +402,7 @@ fun BookDetailScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Eyebrow("CH ${clip.chapterIdx + 1} · P.${clip.pageIdx + 1}", color = Folio.Leaf)
+                            Eyebrow("CH ${clip.chapterIdx + 1} · P.${clip.pageIdx + 1} · TAP TO OPEN", color = Folio.Leaf)
                             IconAction(
                                 Icons.Outlined.DeleteOutline,
                                 "Delete highlight",

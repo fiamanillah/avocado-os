@@ -187,75 +187,23 @@ internal fun ReaderScrollView(
                         )
                         .padding(horizontal = if (isSpoken) 8.dp else 0.dp, vertical = if (isSpoken) 4.dp else 0.dp)
 
-                    when (blk.kind) {
-                        BlockKind.SCENE_BREAK -> Text(
-                            text = styledText,
-                            style = TextStyle(
-                                fontSize = rp.fontSizeSp.sp,
-                                fontFamily = fontFamily,
-                                textAlign = TextAlign.Center,
-                                letterSpacing = 4.sp
-                            ),
-                            color = theme.muted,
-                            modifier = modifier
-                        )
-                        BlockKind.CODE_BLOCK -> Box(
-                            modifier = modifier
-                                .background(theme.muted.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
-                                .padding(10.dp)
-                        ) {
-                            Text(
-                                text = styledText,
-                                style = TextStyle(
-                                    fontSize = (rp.fontSizeSp * 0.88f).sp,
-                                    lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 0.90f).sp,
-                                    fontFamily = FontFamily.Monospace
-                                ),
-                                color = theme.fg
-                            )
-                        }
-                        BlockKind.HEADING -> Text(
-                            text = styledText,
-                            style = TextStyle(
-                                fontSize = (rp.fontSizeSp * 1.15f).sp,
-                                lineHeight = (rp.fontSizeSp * rp.lineHeightMult * 1.12f).sp,
-                                fontFamily = fontFamily,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Start
-                            ),
-                            color = theme.fg,
-                            modifier = modifier
-                        )
-                        BlockKind.QUOTE -> Row(
-                            modifier = modifier.height(IntrinsicSize.Min).padding(start = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(Modifier.width(2.5.dp).fillMaxHeight().background(theme.muted.copy(alpha = 0.45f)))
-                            Text(
-                                text = styledText,
-                                style = TextStyle(
-                                    fontSize = (rp.fontSizeSp * 0.94f).sp,
-                                    lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
-                                    fontFamily = fontFamily,
-                                    fontStyle = FontStyle.Italic,
-                                    textAlign = TextAlign.Start
-                                ),
-                                color = theme.fg.copy(alpha = 0.92f),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        else -> Text(
-                            text = styledText,
-                            style = TextStyle(
-                                fontSize = rp.fontSizeSp.sp,
-                                lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
-                                fontFamily = fontFamily,
-                                textAlign = textAlign
-                            ),
-                            color = theme.fg,
-                            modifier = modifier
+                    val scrollBodyStyle = remember(fontFamily, rp.fontSizeSp, rp.lineHeightMult, textAlign) {
+                        TextStyle(
+                            fontSize = rp.fontSizeSp.sp,
+                            lineHeight = (rp.fontSizeSp * rp.lineHeightMult).sp,
+                            fontFamily = fontFamily,
+                            textAlign = textAlign
                         )
                     }
+                    ReaderBlockContent(
+                        kind = blk.kind,
+                        styledText = styledText,
+                        bodyStyle = scrollBodyStyle,
+                        fontSizeSp = rp.fontSizeSp,
+                        lineHeightMult = rp.lineHeightMult,
+                        theme = theme,
+                        modifier = modifier
+                    )
                 }
             }
             item {

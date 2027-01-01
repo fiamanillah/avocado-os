@@ -454,6 +454,135 @@ static void test_xhtml_css_xml_audit_fixes() {
     TEST_CHECK(!zr.read_entry("bomb", vout));
     TEST_CHECK(!zr.read_entry("store", sout));
     TEST_CHECK(!zr.read_entry("store", vout));
+
+    // TOC #fragment preservation + multi-hit per-chapter search with para_idx
+    std::string frag_epub = (ztmp.path() / "frag_search.epub").string();
+    {
+        auto put_u16 = [](std::string& b, uint16_t v) {
+            b.push_back(static_cast<char>(v & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto put_u32 = [](std::string& b, uint32_t v) {
+            for (int s = 0; s < 32; s += 8) b.push_back(static_cast<char>((v >> s) & 0xFF));
+        };
+        std::vector<std::pair<std::string, std::string>> entries = {
+            {"mimetype", "application/epub+zip"},
+            {"META-INF/container.xml",
+             "<?xml version=\"1.0\"?><container version=\"1.0\"><rootfiles>"
+             "<rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>"},
+            {"OEBPS/content.opf",
+             "<package><metadata><dc:title>Frag Search</dc:title></metadata>"
+             "<manifest>"
+             "<item id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"/>"
+             "<item id=\"c1\" href=\"book.xhtml\" media-type=\"application/xhtml+xml\"/>"
+             "</manifest><spine toc=\"ncx\"><itemref idref=\"c1\"/></spine></package>"},
+            {"OEBPS/toc.ncx",
+             "<ncx><navMap>"
+             "<navPoint id=\"n1\"><navLabel><text>Part One</text></navLabel><content src=\"book.xhtml#sec1\"/></navPoint>"
+             "<navPoint id=\"n2\"><navLabel><text>Part Two</text></navLabel><content src=\"book.xhtml#sec2\"/></navPoint>"
+             "</navMap></ncx>"},
+            {"OEBPS/book.xhtml",
+             "<html><body>"
+             "<h2 id=\"sec1\">Part One</h2><p>Alpha needle here.</p>"
+             "<h2 id=\"sec2\">Part Two</h2><p>Another needle later in same file.</p>"
+             "</body></html>"},
+        };
+        std::string zip_bytes, cd;
+        uint16_t cnt = 0;
+        for (const auto& [name, data] : entries) {
+            uint32_t lho = static_cast<uint32_t>(zip_bytes.size());
+            zip_bytes += "PK\x03\x04";
+            put_u16(zip_bytes, 20); put_u16(zip_bytes, 0); put_u16(zip_bytes, 0);
+            put_u16(zip_bytes, 0); put_u16(zip_bytes, 0);
+            put_u32(zip_bytes, 0);
+            put_u32(zip_bytes, static_cast<uint32_t>(data.size()));
+            put_u32(zip_bytes, static_cast<uint32_t>(data.size()));
+            put_u16(zip_bytes, static_cast<uint16_t>(name.size()));
+            put_u16(zip_bytes, 0);
+            zip_bytes += name + data;
+            cd += "PK\x01\x02";
+            put_u16(cd, 20); put_u16(cd, 20); put_u16(cd, 0); put_u16(cd, 0);
+            put_u16(cd, 0); put_u16(cd, 0);
+            put_u32(cd, 0);
+            put_u32(cd, static_cast<uint32_t>(data.size()));
+            put_u32(cd, static_cast<uint32_t>(data.size()));
+            put_u16(cd, static_cast<uint16_t>(name.size()));
+            put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0);
+            put_u32(cd, 0); put_u32(cd, lho);
+            cd += name;
+            ++cnt;
+        }
+        uint32_t cd_off = static_cast<uint32_t>(zip_bytes.size());
+        zip_bytes += cd + "PK\x05\x06";
+        put_u16(zip_bytes, 0); put_u16(zip_bytes, 0); put_u16(zip_bytes, cnt); put_u16(zip_bytes, cnt);
+        put_u32(zip_bytes, static_cast<uint32_t>(cd.size()));
+        put_u32(zip_bytes, cd_off); put_u16(zip_bytes, 0);
+        std::ofstream ef(frag_epub, std::ios::binary);
+        ef.write(zip_bytes.data(), static_cast<std::streamsize>(zip_bytes.size()));
+    }
+    avocado::BookDocument fdoc;
+    TEST_CHECK(fdoc.open(frag_epub, ztmp.str()));
+    TEST_CHECK(fdoc.toc().size() == 2);
+    TEST_CHECK(fdoc.toc()[0].fragment == "sec1" && fdoc.toc()[1].fragment == "sec2");
+    std::vector<avocado::BookSearchHit> bhits;
+    fdoc.search_text("needle", bhits, 10);
+    TEST_CHECK(bhits.size() == 2 && bhits[0].para_idx != bhits[1].para_idx);
+
+    // Audit fixes #2/#3: ZipReader path normalization (\, ./, case, %XX) + HTML comments before <body>
+    std::string messy_zip = (ztmp.path() / "messy_paths.zip").string();
+    {
+        auto put_u16 = [](std::string& b, uint16_t v) {
+            b.push_back(static_cast<char>(v & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto put_u32 = [](std::string& b, uint32_t v) {
+            for (int s = 0; s < 32; s += 8) b.push_back(static_cast<char>((v >> s) & 0xFF));
+        };
+        std::vector<std::pair<std::string, std::string>> zentries = {
+            {"OEBPS\\Text\\Chapter%20One.xhtml",
+             "<!-- <body>fake comment body</body> --><style>body{color:black}</style>"
+             "<html><body><article><p>Alpha chapter body</p></article></body></html>"},
+        };
+        std::string zb, cd;
+        uint16_t cnt = 0;
+        for (const auto& [name, data] : zentries) {
+            uint32_t lho = static_cast<uint32_t>(zb.size());
+            zb += "PK\x03\x04";
+            put_u16(zb, 20); put_u16(zb, 0); put_u16(zb, 0); put_u16(zb, 0); put_u16(zb, 0);
+            put_u32(zb, 0);
+            put_u32(zb, static_cast<uint32_t>(data.size()));
+            put_u32(zb, static_cast<uint32_t>(data.size()));
+            put_u16(zb, static_cast<uint16_t>(name.size()));
+            put_u16(zb, 0);
+            zb += name + data;
+            cd += "PK\x01\x02";
+            put_u16(cd, 20); put_u16(cd, 20); put_u16(cd, 0); put_u16(cd, 0);
+            put_u16(cd, 0); put_u16(cd, 0); put_u32(cd, 0);
+            put_u32(cd, static_cast<uint32_t>(data.size()));
+            put_u32(cd, static_cast<uint32_t>(data.size()));
+            put_u16(cd, static_cast<uint16_t>(name.size()));
+            put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0); put_u16(cd, 0);
+            put_u32(cd, 0); put_u32(cd, lho);
+            cd += name;
+            ++cnt;
+        }
+        uint32_t cd_off = static_cast<uint32_t>(zb.size());
+        zb += cd + "PK\x05\x06";
+        put_u16(zb, 0); put_u16(zb, 0); put_u16(zb, cnt); put_u16(zb, cnt);
+        put_u32(zb, static_cast<uint32_t>(cd.size()));
+        put_u32(zb, cd_off); put_u16(zb, 0);
+        std::ofstream zf(messy_zip, std::ios::binary);
+        zf.write(zb.data(), static_cast<std::streamsize>(zb.size()));
+    }
+    avocado::ZipReader mz;
+    TEST_CHECK(mz.open(messy_zip));
+    TEST_CHECK(mz.has_entry("OEBPS/Text/Chapter%20One.xhtml"));
+    TEST_CHECK(mz.has_entry("./oebps/text/chapter%20one.xhtml"));
+    std::string xhtml_data;
+    TEST_CHECK(mz.read_entry("OEBPS/Text/Chapter One.xhtml", xhtml_data));
+    std::vector<avocado::Paragraph> messy_paras;
+    avocado::epub_internal::parse_xhtml_to_paragraphs(xhtml_data, "", empty_classes, empty_classes, messy_paras);
+    TEST_CHECK(messy_paras.size() == 1 && messy_paras[0].text == "Alpha chapter body");
 }
 
 int main() {

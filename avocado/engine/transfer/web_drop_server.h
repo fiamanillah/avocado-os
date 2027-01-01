@@ -115,6 +115,8 @@ private:
     std::string last_file_;
     mutable std::mutex trusted_mu_;
     std::vector<std::string> trusted_tokens_;
+    mutable std::mutex folders_mu_;
+    mutable std::unordered_map<std::string, std::vector<std::string>> folder_cache_;
     ConfigCallback on_cfg_;
     UploadCallback on_upload_;
     StatusCallback on_status_;

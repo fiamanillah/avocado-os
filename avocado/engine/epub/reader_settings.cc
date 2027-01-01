@@ -169,8 +169,8 @@ uint16_t VocabularyStore::preview_next_interval(const VocabEntry& e, uint8_t qua
     return static_cast<uint16_t>(std::clamp<uint32_t>(next, base + 2u, 365u));
 }
 
-bool VocabularyStore::review_word(const std::string& word, uint8_t quality, int64_t today_serial) {
-    load();
+bool VocabularyStore::review_word(const std::string& word, uint8_t quality, int64_t today_serial, bool persist) {
+    if (!loaded_) load();
     std::string lw = to_lower_str(word);
     for (auto& e : entries_) {
         if (to_lower_str(e.word) != lw) continue;
@@ -190,7 +190,7 @@ bool VocabularyStore::review_word(const std::string& word, uint8_t quality, int6
             e.ease_x100 = static_cast<uint16_t>(std::min(300, static_cast<int>(e.ease_x100) + 15));
             e.due_serial = today_serial + next_iv;
         }
-        return save();
+        return persist ? save() : true;
     }
     return false;
 }

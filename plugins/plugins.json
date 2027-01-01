@@ -3,22 +3,22 @@
     {
       "id": "calculator",
       "name": "Calculator",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "12-digit sequential calculator",
       "icon": "calculator",
       "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-app.elf",
       "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/calculator-manifest.json",
-      "sha256": "370f0cdc4cf6af607619de0b0367786017ffc506a766413291a7648bca4a632f"
+      "sha256": "908d772660fd9c0364b65ad31c3c4d04615f5e53867d371071a4e0253a3df273"
     },
     {
       "id": "tasks",
       "name": "Tasks",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "description": "Simple task checklist",
       "icon": "tasks",
       "elf_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-app.elf",
       "manifest_url": "https://github.com/fiamanillah/avocado-os/releases/latest/download/tasks-manifest.json",
-      "sha256": "020c14106596b1a344e6708ad874f708a09b8c58153eb0f4dca22010b3d8fa0c"
+      "sha256": "d0769a2d9b275f49365eec46ab942290217a783f51cca7f69e893440650721e9"
     }
   ]
 }

@@ -32,10 +32,12 @@ struct Paragraph {
 struct TocItem {
     std::string title;
     int chapter_idx = 0;
+    std::string fragment;
 };
 
 struct BookSearchHit {
     int chapter_idx = 0;
+    int para_idx = -1;
     std::string chapter_title;
     std::string snippet;
 };

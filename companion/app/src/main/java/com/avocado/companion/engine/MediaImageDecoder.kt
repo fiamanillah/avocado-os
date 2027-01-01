@@ -3,6 +3,7 @@ package com.avocado.companion.engine
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
@@ -15,14 +16,24 @@ import java.io.File
  */
 object MediaImageDecoder {
 
+    private val memCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1024)
+    }
+
     suspend fun loadOrDecode(
         context: Context,
         cacheKey: String,
+        sizeHintKb: Long = 0L,
+        maxDim: Int = 1600,
         forceRefresh: Boolean = false,
         fetcher: suspend () -> ByteArray?
     ): ImageBitmap? = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, "media_cache").apply { mkdirs() }
-        val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeKey = "${cacheKey}_s$sizeHintKb".replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val memKey = "${safeKey}_$maxDim"
+        if (!forceRefresh) {
+            memCache.get(memKey)?.let { return@withContext it.asImageBitmap() }
+        }
         val cachedFile = File(dir, safeKey)
 
         var bytes: ByteArray? = if (!forceRefresh && cachedFile.exists() && cachedFile.length() > 16) {
@@ -35,13 +46,22 @@ object MediaImageDecoder {
                 runCatching { cachedFile.writeBytes(bytes) }
             }
         }
-        decodeBytes(bytes)?.asImageBitmap()
+        val decoded = decodeBytes(bytes, maxDim = maxDim) ?: return@withContext null
+        memCache.put(memKey, decoded)
+        decoded.asImageBitmap()
     }
 
     fun evict(context: Context, cacheKey: String) {
         val dir = File(context.filesDir, "media_cache")
-        val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        File(dir, safeKey).delete()
+        val prefix = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        dir.listFiles()?.forEach { f ->
+            if (f.name == prefix || f.name.startsWith("${prefix}_s")) f.delete()
+        }
+        memCache.snapshot().keys.filter { it.startsWith(prefix) }.forEach { memCache.remove(it) }
+    }
+
+    fun clearMemoryCache() {
+        memCache.evictAll()
     }
 
     internal data class DecodedBmp(val width: Int, val height: Int, val argbPixels: IntArray)

@@ -125,17 +125,21 @@ object DeviceDiscovery {
             .apply { wifiFactory?.let { socketFactory(it) } }
             .build()
 
-        // Priority 1: Fast parallel direct probe (Hotspot AP + saved URL + Wi-Fi gateways)
+        // Priority 1: Fast parallel direct probe (Hotspot AP + saved URL + Wi-Fi gateways + saved USB OTG)
         val fastCandidates = linkedSetOf<String>()
         val savedBase = parseWifiUrlAndToken(savedWifiUrl).first
         if (savedBase.isNotBlank()) fastCandidates += savedBase
         fastCandidates += "http://192.168.4.1:8080"
         collectGatewayCandidates(context).forEach { fastCandidates += "http://$it:8080" }
 
-        val directHit = coroutineScope {
-            fastCandidates.map { cand ->
+        val (directHit, usbProbeStatus) = coroutineScope {
+            val wifiHitsDeferred = fastCandidates.map { cand ->
                 async(Dispatchers.IO) { if (isAvocadoReachable(probeClient, cand)) cand else null }
-            }.awaitAll().firstOrNull { it != null }
+            }
+            val usbDeferred = async(Dispatchers.IO) {
+                if (savedTreeUri != null) UsbOtgDeviceTransport(context) { savedTreeUri }.ping() else null
+            }
+            wifiHitsDeferred.awaitAll().firstOrNull { it != null } to usbDeferred.await()
         }
         if (directHit != null) {
             return@withContext AutoDetectResult(
@@ -145,7 +149,16 @@ object DeviceDiscovery {
             )
         }
 
-        // Priority 2: Fast parallel /24 subnet scan sharing baseClient's connection pool & dispatcher
+        if (usbProbeStatus != null) {
+            return@withContext AutoDetectResult(
+                usbReady = true,
+                usbStatus = usbProbeStatus,
+                usbHardware = usbHw.copy(detected = true, hasMountedTree = true),
+                statusNote = "Detected Metalio USB OTG Drive"
+            )
+        }
+
+        // Priority 2: Bounded Wi-Fi/hotspot /24 subnet scan (skip non-Wi-Fi/VPN interfaces)
         val lanClient = baseClient.newBuilder()
             .connectTimeout(220, TimeUnit.MILLISECONDS)
             .readTimeout(450, TimeUnit.MILLISECONDS)
@@ -153,31 +166,17 @@ object DeviceDiscovery {
         val wifiScanClient = if (wifiFactory != null) lanClient.newBuilder()
             .socketFactory(wifiFactory)
             .build() else lanClient
-        val subnets = collectCandidateSubnets(context)
-        for ((ifaceIp, prefix, isWifiIface) in subnets) {
+        val subnets = collectCandidateSubnets(context).filter { it.third }
+        for ((ifaceIp, prefix, _) in subnets) {
             val hosts = (1..254)
                 .map { "$prefix.$it" }
                 .filter { it != ifaceIp }
-            val scanClient = if (isWifiIface) wifiScanClient else lanClient
-            val found = scanSubnetForAvocado(scanClient, hosts)
+            val found = scanSubnetForAvocado(wifiScanClient, hosts)
             if (found != null) {
                 return@withContext AutoDetectResult(
                     wifiUrl = found,
                     usbHardware = usbHw,
                     statusNote = "Auto-discovered Metalio at $found"
-                )
-            }
-        }
-
-        // Priority 3: Check persisted USB OTG SAF tree
-        if (savedTreeUri != null) {
-            val usbStatus = UsbOtgDeviceTransport(context) { savedTreeUri }.ping()
-            if (usbStatus != null) {
-                return@withContext AutoDetectResult(
-                    usbReady = true,
-                    usbStatus = usbStatus,
-                    usbHardware = usbHw.copy(detected = true, hasMountedTree = true),
-                    statusNote = "Detected Metalio USB OTG Drive"
                 )
             }
         }
@@ -191,7 +190,7 @@ object DeviceDiscovery {
     }
 
     private suspend fun scanSubnetForAvocado(client: OkHttpClient, hosts: List<String>): String? = coroutineScope {
-        for (chunk in hosts.chunked(64)) {
+        for (chunk in hosts.chunked(24)) {
             val hits = chunk.map { ip ->
                 async(Dispatchers.IO) {
                     val url = "http://$ip:8080"

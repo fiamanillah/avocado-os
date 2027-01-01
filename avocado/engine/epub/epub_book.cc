@@ -136,7 +136,7 @@ bool BookDocument::open_txt(const std::string& path) {
     txt_chapters_.push_back(std::move(paras));
     spine_hrefs_.push_back("chapter_0");
     chapter_bytes_.push_back(std::max<uint32_t>(256u, txt_bytes));
-    toc_.push_back({meta_.title, 0});
+    toc_.push_back({meta_.title, 0, ""});
     open_ = true;
     return true;
 }
@@ -361,10 +361,11 @@ void BookDocument::parse_toc(const std::string& ncx_href, const std::string& nav
                 size_t cgt = chunk.find('>', cpos);
                 if (cgt != std::string_view::npos) {
                     std::string src = get_attr(chunk.substr(cpos, cgt - cpos), "src");
-                    std::string full = normalize_zip_path(ncx_dir, src);
+                    std::string full, frag;
+                    split_href_and_fragment(ncx_dir, src, full, frag);
                     auto it = href_to_idx.find(full);
                     if (it != href_to_idx.end()) {
-                        toc_.push_back({std::move(label), it->second});
+                        toc_.push_back({std::move(label), it->second, std::move(frag)});
                     }
                 }
             }
@@ -388,18 +389,20 @@ void BookDocument::parse_toc(const std::string& ncx_href, const std::string& nav
             if (gt == std::string_view::npos || end == std::string_view::npos) break;
             std::string href = get_attr(nsv.substr(pos, gt - pos), "href");
             std::string label = std::string(trim_sv(decode_entities(nsv.substr(gt + 1, end - gt - 1))));
-            std::string full = normalize_zip_path(nav_dir, href);
+            std::string full, frag;
+            split_href_and_fragment(nav_dir, href, full, frag);
             auto it = href_to_idx.find(full);
             if (!label.empty() && it != href_to_idx.end()) {
-                toc_.push_back({std::move(label), it->second});
+                toc_.push_back({std::move(label), it->second, std::move(frag)});
             }
             pos = end + 4;
         }
     }
 
     if (toc_.empty()) {
-        for (int i = 0; i < std::min<int>(static_cast<int>(spine_hrefs_.size()), 64); ++i) {
-            toc_.push_back({"Section " + std::to_string(i + 1), i});
+        const int lim = std::min<int>(static_cast<int>(spine_hrefs_.size()), 1024);
+        for (int i = 0; i < lim; ++i) {
+            toc_.push_back({"Section " + std::to_string(i + 1), i, ""});
         }
     }
 }
@@ -533,7 +536,8 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
     const int n_ch = chapter_count();
     for (int ch = 0; ch < n_ch && static_cast<int>(out.size()) < max_hits; ++ch) {
         if (!load_chapter(ch, paras)) continue;
-        for (const auto& p : paras) {
+        for (int pi = 0; pi < static_cast<int>(paras.size()) && static_cast<int>(out.size()) < max_hits; ++pi) {
+            const auto& p = paras[static_cast<size_t>(pi)];
             size_t pos = find_ci(p.text, lq);
             if (pos == std::string_view::npos) continue;
 
@@ -545,12 +549,12 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
 
             BookSearchHit hit;
             hit.chapter_idx = ch;
+            hit.para_idx = pi;
             auto tit = ch_titles.find(ch);
             hit.chapter_title = (tit != ch_titles.end()) ? tit->second : ("Chapter " + std::to_string(ch + 1));
             hit.snippet = (start > 0 ? "…" : "") + p.text.substr(start, end - start) +
                           (end < p.text.size() ? "…" : "");
             out.push_back(std::move(hit));
-            break;  // At most 1 hit per chapter keeps results broad and fast
         }
     }
 }

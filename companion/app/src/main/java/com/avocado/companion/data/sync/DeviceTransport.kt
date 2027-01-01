@@ -61,6 +61,28 @@ data class ManifestBookRow(
     val category: String
 )
 
+data class DeviceStatsSummary(
+    val todayMinutes: Int = 0,
+    val todayPages: Int = 0,
+    val weekMinutes: Int = 0,
+    val monthMinutes: Int = 0,
+    val totalMinutes: Int = 0,
+    val totalPages: Int = 0,
+    val avgWeekMinutes: Int = 0,
+    val currentStreak: Int = 0,
+    val longestStreak: Int = 0,
+    val activeDays: Int = 0,
+    val booksFinishedYear: Int = 0,
+    val booksFinishedTotal: Int = 0,
+    val dailyGoalMin: Int = 30,
+    val yearlyBookGoal: Int = 24
+)
+
+data class StatsSyncPayload(
+    val summary: DeviceStatsSummary? = null,
+    val days: List<DailyStatEntity> = emptyList()
+)
+
 data class DeviceSettingsSnapshot(
     val flEnabled: Boolean = true,
     val flBrightness: Int = 35,
@@ -176,7 +198,9 @@ interface DeviceTransport {
     suspend fun fetchClippingsForBook(relPath: String): List<ClippingEntity> =
         fetchClippings().filter { it.bookRelPath == relPath }
     suspend fun fetchClippingsResult(): Result<List<ClippingEntity>> = Result.success(fetchClippings())
-    suspend fun fetchStats(): List<DailyStatEntity>
+    suspend fun fetchStats(): List<DailyStatEntity> = emptyList()
+    suspend fun fetchStatsResult(): Result<StatsSyncPayload> =
+        runCatching { StatsSyncPayload(summary = null, days = fetchStats()) }
     suspend fun pushCategories(books: List<BookEntity>): Boolean
     suspend fun deleteClipping(
         bookRelPath: String,
@@ -190,11 +214,9 @@ interface DeviceTransport {
     suspend fun downloadFsBytes(root: String, path: String): ByteArray?
     suspend fun downloadFsToFile(root: String, path: String, destFile: File): Boolean
     suspend fun mkdir(root: String, dir: String): Boolean
-    suspend fun moveFs(root: String, src: String, dst: String): Boolean
     suspend fun deleteFs(root: String, path: String): Boolean
     suspend fun fetchSettings(): DeviceSettingsSnapshot?
     suspend fun saveSettings(pairs: Map<String, String>): Boolean
-    suspend fun precacheAll(): Boolean
     suspend fun fetchBookKoSyncHashes(relPath: String): Pair<String, String>? = null
     suspend fun pushBookProgress(
         bookRelPath: String,

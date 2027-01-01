@@ -84,9 +84,40 @@ static void test_stardict_lookup_and_corrupt() {
         TEST_CHECK(dict.lookup("\"Guidance.\"", e));
         TEST_CHECK(dict.lookup("disbelievers", e));
         TEST_CHECK(dict.lookup("running", e));
+        TEST_CHECK(dict.lookup("stopped", e));
+        TEST_CHECK(dict.lookup("tried", e));
         TEST_CHECK(!dict.lookup("zzzznotaword123", e));
         TEST_CHECK(!dict.lookup("", e));
     }
+    TEST_CHECK(avocado::StarDict::clean_word("\xe2\x80\x9c'cornerstone,'\xe2\x80\x9d") == "cornerstone");
+
+    // Duplicate headword across sparse 64-entry anchor boundary must still find first entry
+    avocado::test::TempDir dtmp("avocado_test_sd_dup");
+    {
+        auto wr32be = [](std::string& b, uint32_t v) {
+            b.push_back(static_cast<char>((v >> 24) & 0xFF));
+            b.push_back(static_cast<char>((v >> 16) & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+            b.push_back(static_cast<char>(v & 0xFF));
+        };
+        std::string idx, dict_dat = "DEF_FIRSTDEF_SECOND";
+        for (int i = 0; i < 65; ++i) {
+            std::string w = (i < 63) ? ("aa" + std::string(1, static_cast<char>('a' + i / 3)) + std::to_string(i % 3))
+                                     : (i == 63 ? "Apple" : "apple");
+            idx += w;
+            idx.push_back('\0');
+            wr32be(idx, (i == 63) ? 0u : 9u);
+            wr32be(idx, (i == 63) ? 9u : 10u);
+        }
+        dtmp.write_file("dup.idx", idx);
+        dtmp.write_file("dup.dict", dict_dat);
+        dtmp.write_file("dup.ifo", "StarDict's dict ifo file\nversion=2.4.2\nwordcount=65\nidxfilesize=" +
+                                       std::to_string(idx.size()) + "\nbookname=DupTest\n");
+    }
+    avocado::StarDict dup_d;
+    TEST_CHECK(dup_d.open((dtmp.path() / "dup.ifo").string()));
+    avocado::DictEntry de;
+    TEST_CHECK(dup_d.lookup("apple", de) && de.headword == "Apple" && de.definition == "DEF_FIRST");
 
     // Corrupt / missing dictionary files must fail cleanly without crashing
     avocado::test::TempDir tmp("avocado_test_stardict_bad");

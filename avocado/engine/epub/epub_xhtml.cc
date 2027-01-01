@@ -139,13 +139,46 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
         right_ptr = &local_right;
     }
 
-    size_t pos = find_ci(hview, "<body");
-    if (pos != std::string_view::npos) {
-        pos = hview.find('>', pos);
-        if (pos != std::string_view::npos) ++pos;
-        else pos = 0;
-    } else {
-        pos = 0;
+    // Advance past comments, <head>, <script>, and <style> before locating real <body>
+    size_t pos = 0;
+    {
+        size_t p = 0;
+        while (p < hview.size()) {
+            size_t lt = hview.find('<', p);
+            if (lt == std::string_view::npos) break;
+            if (hview.compare(lt, 4, "<!--") == 0) {
+                size_t ce = hview.find("-->", lt + 4);
+                p = (ce == std::string_view::npos) ? hview.size() : (ce + 3);
+                continue;
+            }
+            size_t gt = hview.find('>', lt + 1);
+            if (gt == std::string_view::npos) break;
+            std::string_view rt = trim_sv(hview.substr(lt + 1, gt - lt - 1));
+            if (!rt.empty() && rt[0] != '!' && rt[0] != '?' && rt[0] != '/') {
+                size_t ne = 0;
+                while (ne < rt.size() && !is_ascii_space(static_cast<unsigned char>(rt[ne])) && rt[ne] != '/') {
+                    ++ne;
+                }
+                std::string_view nm = rt.substr(0, ne);
+                if (iequals_ascii(nm, "body")) {
+                    pos = gt + 1;
+                    break;
+                }
+                if (rt.back() != '/' &&
+                    (iequals_ascii(nm, "head") || iequals_ascii(nm, "script") || iequals_ascii(nm, "style"))) {
+                    std::string close_pat = "</" + std::string(nm);
+                    size_t cpos = find_ci(hview, close_pat, gt + 1);
+                    if (cpos != std::string_view::npos) {
+                        size_t cgt = hview.find('>', cpos + close_pat.size());
+                        if (cgt != std::string_view::npos) {
+                            p = cgt + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            p = gt + 1;
+        }
     }
 
     Paragraph cur;
@@ -446,11 +479,15 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
                 continue;
             }
             bool is_heading = (iequals_ascii(name, "h1") || iequals_ascii(name, "h2") ||
-                               iequals_ascii(name, "h3") || iequals_ascii(name, "h4"));
+                               iequals_ascii(name, "h3") || iequals_ascii(name, "h4") ||
+                               iequals_ascii(name, "h5") || iequals_ascii(name, "h6"));
             bool is_container = iequals_ascii(name, "div") || iequals_ascii(name, "blockquote") ||
                                 iequals_ascii(name, "aside") || iequals_ascii(name, "section") ||
+                                iequals_ascii(name, "article") || iequals_ascii(name, "header") ||
+                                iequals_ascii(name, "footer") || iequals_ascii(name, "figure") ||
                                 iequals_ascii(name, "dl") || iequals_ascii(name, "dd");
             bool is_block = is_heading || is_container || iequals_ascii(name, "p") ||
+                            iequals_ascii(name, "pre") || iequals_ascii(name, "figcaption") ||
                             iequals_ascii(name, "li") || iequals_ascii(name, "tr") ||
                             iequals_ascii(name, "dt");
             if (is_block) {
