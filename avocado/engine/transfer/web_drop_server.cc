@@ -128,7 +128,7 @@ bool same_origin_for_cookie_mutation(const std::string& headers) {
     if (!origin.empty()) return extract_authority(origin) == host;
     const std::string referer = header_value(headers, "referer");
     if (!referer.empty()) return extract_authority(referer) == host;
-    return true;
+    return false;
 }
 
 std::string query_param(const std::string& target, const std::string& key) {
@@ -213,10 +213,6 @@ WebDropServer::~WebDropServer() { stop(); }
 
 std::string WebDropServer::query_param(const std::string& target, const std::string& key) {
     return avocado::query_param(target, key);
-}
-
-std::string WebDropServer::json_escape(const std::string& s) {
-    return avocado::json_escape(s);
 }
 
 std::string WebDropServer::base_url() const {

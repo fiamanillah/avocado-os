@@ -268,7 +268,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
         if (para.is_heading && st.y > st.eff_my) st.y += std::max(6, style_.font_size / 3);
 
         bool unicode_rtl_para = false;
-        if (para.is_rtl && !words.empty() && is_unicode_arabic(first_meaningful_cp(words[0]))) {
+        if (para.is_rtl && !words.empty() && avocado::utf8::is_arabic_cp(first_meaningful_cp(words[0]))) {
             unicode_rtl_para = true;
         }
 
@@ -380,7 +380,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                 return true;
             }
             for (size_t i = 0; i < w.size();) {
-                uint32_t cp = next_utf8(w, i);
+                uint32_t cp = avocado::utf8::decode_next(w, i);
                 if (is_cjk_cp(cp)) return true;
                 if ((cp == '-' || cp == '/') && i < w.size()) return true;
             }
@@ -430,7 +430,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
             size_t pos = 0;
             while (pos < tok.size()) {
                 size_t cur_pos = pos;
-                uint32_t cp = next_utf8(tok, pos);
+                uint32_t cp = avocado::utf8::decode_next(tok, pos);
                 if (is_cjk_cp(cp)) {
                     if (cur_pos > 0 && (cuts.empty() || cuts.back() != cur_pos)) cuts.push_back(cur_pos);
                     if (pos < tok.size()) cuts.push_back(pos);
@@ -485,7 +485,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                     int prev_w = 0;
                     while (p < tok.size()) {
                         size_t next_p = p;
-                        (void)next_utf8(tok, next_p);
+                        (void)avocado::utf8::decode_next(tok, next_p);
                         int cw = impl_->measure_word(tok.substr(seg_start, next_p - seg_start),
                                                      px, style_.letter_spacing_px);
                         if (cw > avail_here && prev_p > seg_start) break;

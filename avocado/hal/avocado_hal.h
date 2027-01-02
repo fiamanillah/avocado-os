@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.64";
+    std::string running_version = "0.8.65";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -280,6 +280,7 @@ struct Hal {
 
     // Audio PCM output (Simulator: SDL2 audio; ESP32-S31: I2S -> Speaker / UART1 BT)
     virtual bool audio_open(int sample_rate, int channels) { (void)sample_rate; (void)channels; return false; }
+    virtual void audio_set_speed(int speed_x100) { (void)speed_x100; }
     virtual void audio_queue_pcm(const int16_t* samples, size_t count) { (void)samples; (void)count; }
     virtual uint32_t audio_queued_bytes() const { return 0; }
     virtual uint32_t audio_queued_ms() const { return 0; }

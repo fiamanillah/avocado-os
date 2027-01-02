@@ -62,12 +62,6 @@ bool contains_ci(std::string_view hay, std::string_view needle) {
     return find_ci(hay, needle) != std::string_view::npos;
 }
 
-std::string to_lower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(ascii_lower(c)); });
-    return s;
-}
-
 std::string trim(const std::string& s) {
     return std::string(trim_sv(s));
 }
@@ -304,7 +298,7 @@ void parse_css_alignments(std::string_view css,
                 else break;
             }
             if (j > i + 1) {
-                std::string cls = to_lower(std::string(sel.substr(i + 1, j - i - 1)));
+                std::string cls = lower_ascii(sel.substr(i + 1, j - i - 1));
                 if (is_center) centered.insert(std::move(cls));
                 else right.insert(std::move(cls));
             }
@@ -335,7 +329,7 @@ bool match_class_attr(std::string_view class_attr,
         if (j > i) {
             std::string_view tok = class_attr.substr(i, j - i);
             if (check_builtin_center && is_builtin_center_class(tok)) return true;
-            std::string low = to_lower(std::string(tok));
+            std::string low = lower_ascii(tok);
             if (set.count(low) > 0) return true;
         }
         i = j;
@@ -377,13 +371,13 @@ std::string strip_inner_tags(const std::string& s) {
 // Extract clean primary author from OPF <metadata> (handles multiple <dc:creator>,
 // opf:role="aut", namespace-less <creator>, and entity/whitespace normalization).
 std::string extract_primary_author(const std::string& opf) {
-    std::string lopf = to_lower(opf);
+    std::string lopf = lower_ascii(opf);
     size_t meta_s = lopf.find("<metadata");
     size_t meta_e = (meta_s != std::string::npos) ? lopf.find("</metadata>", meta_s) : std::string::npos;
     const std::string scope = (meta_s != std::string::npos && meta_e != std::string::npos)
                                   ? opf.substr(meta_s, meta_e - meta_s)
                                   : opf;
-    const std::string lscope = to_lower(scope);
+    const std::string lscope = lower_ascii(scope);
 
     std::string first_any;
     std::string explicit_aut;
@@ -408,8 +402,8 @@ std::string extract_primary_author(const std::string& opf) {
             std::string val = strip_inner_tags(scope.substr(gt + 1, end - gt - 1));
             if (!val.empty()) {
                 if (first_any.empty()) first_any = val;
-                std::string role = to_lower(get_attr(open_tag, "opf:role"));
-                if (role.empty()) role = to_lower(get_attr(open_tag, "role"));
+                std::string role = lower_ascii(get_attr(open_tag, "opf:role"));
+                if (role.empty()) role = lower_ascii(get_attr(open_tag, "role"));
                 if (role == "aut" && explicit_aut.empty()) explicit_aut = val;
             }
             pos = end + close_pat.size();
@@ -420,13 +414,13 @@ std::string extract_primary_author(const std::string& opf) {
 }
 
 std::string extract_subjects(const std::string& opf) {
-    std::string lopf = to_lower(opf);
+    std::string lopf = lower_ascii(opf);
     size_t meta_s = lopf.find("<metadata");
     size_t meta_e = (meta_s != std::string::npos) ? lopf.find("</metadata>", meta_s) : std::string::npos;
     const std::string scope = (meta_s != std::string::npos && meta_e != std::string::npos)
                                   ? opf.substr(meta_s, meta_e - meta_s)
                                   : opf;
-    const std::string lscope = to_lower(scope);
+    const std::string lscope = lower_ascii(scope);
     std::string out;
     std::unordered_set<std::string> seen;
     const char* tags[] = {"dc:subject", "subject"};
@@ -450,7 +444,7 @@ std::string extract_subjects(const std::string& opf) {
                 if (ch == ',' || ch == '\t') ch = ' ';
             }
             val = normalize_space(val);
-            if (!val.empty() && val.size() <= 40 && seen.insert(to_lower(val)).second) {
+            if (!val.empty() && val.size() <= 40 && seen.insert(lower_ascii(val)).second) {
                 if (!out.empty()) out += ", ";
                 out += val;
                 if (out.size() >= 120) {
@@ -482,7 +476,7 @@ std::string find_opf_path_in_zip(const ZipReader& zip) {
         }
     }
     for (const auto& e : zip.list_entries()) {
-        if (to_lower(fs::path(e).extension().string()) == ".opf") return e;
+        if (lower_ascii(fs::path(e).extension().string()) == ".opf") return e;
     }
     return "";
 }
@@ -499,7 +493,7 @@ std::string peek_txt_author_hint(const std::string& path) {
         if (!res.empty() || lines_checked >= 6) return;
         ++lines_checked;
         std::string t = trim(line);
-        std::string lt = to_lower(t);
+        std::string lt = lower_ascii(t);
         if (lt.rfind("author:", 0) == 0) {
             std::string a = normalize_space(t.substr(7));
             if (!a.empty() && a.size() <= 80) res = a;

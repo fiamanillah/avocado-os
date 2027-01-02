@@ -27,14 +27,6 @@ inline uint64_t rd64be(const uint8_t* p) {
     return (static_cast<uint64_t>(rd32be(p)) << 32) | rd32be(p + 4);
 }
 
-std::string to_lower_ascii(const std::string& s) {
-    std::string out = s;
-    for (char& c : out) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return out;
-}
-
 // StarDict index ordering: zero-allocation case-insensitive ASCII compare against lowercased b.
 int stardict_cmp_sv(std::string_view a, std::string_view lower_b) {
     const size_t n = std::min(a.size(), lower_b.size());
@@ -409,7 +401,7 @@ std::string StarDict::clean_word(const std::string& raw) {
     }
     // Strip possessive 's
     if (s.size() > 2 && s.substr(s.size() - 2) == "'s") s.resize(s.size() - 2);
-    return to_lower_ascii(s);
+    return lower_ascii(s);
 }
 
 bool StarDict::lookup(const std::string& raw_word, DictEntry& out) const {

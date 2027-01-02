@@ -230,11 +230,17 @@ void EspHal::audio_tx_loop() {
 
 void EspHal::stop_audio_task_only() {
     audio_running_.store(false, std::memory_order_release);
-    if (audio_task_.load(std::memory_order_acquire) != nullptr) {
+    TaskHandle_t th = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(audio_mu_);
+        th = audio_task_.load(std::memory_order_acquire);
+        if (th) xTaskNotifyGive(th);
+    }
+    if (th != nullptr) {
         if (audio_done_sem_) {
             (void)xSemaphoreTake(audio_done_sem_, pdMS_TO_TICKS(5000));
         }
-        while (audio_task_.load(std::memory_order_acquire) != nullptr) {
+        for (int i = 0; i < 100 && audio_task_.load(std::memory_order_acquire) != nullptr; ++i) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
@@ -289,20 +295,37 @@ bool EspHal::audio_open(int sample_rate, int channels) {
     return true;
 }
 
+void EspHal::audio_set_speed(int speed_x100) {
+    const int clamped = std::clamp(speed_x100, 50, 300);
+    if (audio_speed_x100_.exchange(clamped, std::memory_order_relaxed) != clamped) {
+        std::lock_guard<std::mutex> lk(audio_mu_);
+        audio_resample_pos_ = 0.0;
+        audio_resample_carry_.clear();
+    }
+}
+
 void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
     if (!samples || count == 0 || !audio_running_.load(std::memory_order_relaxed)) return;
-    // Downmix to mono & resample continuously to 16 kHz I2S rate with persistent tail carry across chunks:
-    // - Downsampling (ratio > 1): 16-tap x 64-phase Hann-windowed sinc low-pass filter (eliminates metallic aliasing & chunk-edge clicks).
-    // - Upsampling (ratio < 1): continuous linear interpolation across chunk boundaries.
+    // Single-pass mono downmix + sample-rate & speed resampling to 16 kHz I2S rate:
+    // - Downsampling / speed-up (ratio > 1): 16-tap x 64-phase Hann-windowed sinc low-pass filter.
+    // - Upsampling / slow-down (ratio < 1): continuous linear interpolation across chunk boundaries.
     constexpr int kTaps = 16;
     constexpr int kHalfTaps = kTaps / 2;
     constexpr int kPhases = 64;
     const int ch = std::max(1, audio_src_ch_);
     const size_t frames = count / static_cast<size_t>(ch);
     if (frames == 0) return;
-    const double ratio = std::max(0.25, static_cast<double>(audio_src_rate_) / static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE));
+    const int speed_x100 = std::clamp(audio_speed_x100_.load(std::memory_order_relaxed), 50, 300);
+    const double ratio = std::max(
+        0.25, (static_cast<double>(audio_src_rate_) * static_cast<double>(speed_x100)) /
+                  (static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE) * 100.0));
+    auto clamp_i16 = [](float v) -> int16_t {
+        const float r = v + (v >= 0.0f ? 0.5f : -0.5f);
+        if (r >= 32767.0f) return 32767;
+        if (r <= -32768.0f) return -32768;
+        return static_cast<int16_t>(static_cast<int32_t>(r));
+    };
 
-    bool wake_tx = false;
     {
         std::lock_guard<std::mutex> lk(audio_mu_);
         const size_t cap = pcm_ring_.size();
@@ -316,21 +339,19 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
             return static_cast<float>(acc) / static_cast<float>(ch);
         };
 
-        if (audio_src_rate_ == AUDIO_OUTPUT_SAMPLE_RATE) {
+        if (audio_src_rate_ == AUDIO_OUTPUT_SAMPLE_RATE && speed_x100 == 100) {
             audio_resample_carry_.clear();
             audio_resample_pos_ = 0.0;
             for (size_t i = 0; i < frames && pcm_count_ < cap; ++i) {
-                pcm_ring_[pcm_tail_] = static_cast<int16_t>(
-                    std::clamp<long>(std::lround(mono_at(i)), -32768L, 32767L));
+                pcm_ring_[pcm_tail_] = clamp_i16(mono_at(i));
                 pcm_tail_ = (pcm_tail_ + 1) % cap;
                 ++pcm_count_;
             }
         } else if (ratio > 1.0001) {
-            if (audio_sinc_rate_ != audio_src_rate_) {
+            if (audio_sinc_rate_ != audio_src_rate_ || audio_sinc_speed_ != speed_x100) {
                 audio_sinc_table_.resize(kPhases * kTaps);
                 constexpr double kPi = 3.14159265358979323846;
-                const double cutoff = 0.9 * (static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE) /
-                                             static_cast<double>(audio_src_rate_));
+                const double cutoff = std::min(1.0, 0.9 / ratio);
                 for (int p = 0; p < kPhases; ++p) {
                     const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
                     double sum = 0.0;
@@ -348,6 +369,7 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
                     }
                 }
                 audio_sinc_rate_ = audio_src_rate_;
+                audio_sinc_speed_ = speed_x100;
             }
 
             if (audio_resample_carry_.empty()) {
@@ -375,8 +397,7 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
                 for (int t = 0; t < kTaps; ++t) {
                     acc += win_in[t] * coeffs[t];
                 }
-                pcm_ring_[pcm_tail_] = static_cast<int16_t>(
-                    std::clamp<long>(std::lround(acc), -32768L, 32767L));
+                pcm_ring_[pcm_tail_] = clamp_i16(acc);
                 pcm_tail_ = (pcm_tail_ + 1) % cap;
                 ++pcm_count_;
                 pos += ratio;
@@ -404,8 +425,7 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
                 const float s0 = audio_mono_scratch_[i0];
                 const float s1 = audio_mono_scratch_[i0 + 1];
                 const float val = s0 + (s1 - s0) * frac;
-                pcm_ring_[pcm_tail_] = static_cast<int16_t>(
-                    std::clamp<long>(std::lround(val), -32768L, 32767L));
+                pcm_ring_[pcm_tail_] = clamp_i16(val);
                 pcm_tail_ = (pcm_tail_ + 1) % cap;
                 ++pcm_count_;
                 pos += ratio;
@@ -415,11 +435,10 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
                                          audio_mono_scratch_.end());
             audio_resample_pos_ = pos - static_cast<double>(keep_from);
         }
-        wake_tx = (pcm_count_ >= AUDIO_CODEC_DMA_FRAME_NUM);
-    }
-    if (wake_tx) {
-        if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
-            xTaskNotifyGive(th);
+        if (pcm_count_ >= AUDIO_CODEC_DMA_FRAME_NUM) {
+            if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
+                xTaskNotifyGive(th);
+            }
         }
     }
 }
@@ -440,8 +459,10 @@ uint32_t EspHal::audio_free_input_frames() const {
     const size_t cap = pcm_ring_.size();
     if (cap <= pcm_count_ + 32u) return 0;
     const size_t free_out = cap - pcm_count_ - 32u;
-    const double ratio = std::max(0.25, static_cast<double>(audio_src_rate_) /
-                                            static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE));
+    const int speed_x100 = std::clamp(audio_speed_x100_.load(std::memory_order_relaxed), 50, 300);
+    const double ratio = std::max(
+        0.25, (static_cast<double>(audio_src_rate_) * static_cast<double>(speed_x100)) /
+                  (static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE) * 100.0));
     return static_cast<uint32_t>(static_cast<double>(free_out) * ratio);
 }
 
@@ -457,16 +478,25 @@ void EspHal::audio_clear_queue() {
 
 void EspHal::audio_pause(bool paused) {
     audio_paused_.store(paused, std::memory_order_relaxed);
-    if (paused && bt_audio_inited_) {
-        if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
-            xTaskNotifyGive(th);
+    if (paused) {
+        if (bt_audio_inited_) {
+            std::lock_guard<std::mutex> lk(audio_mu_);
+            if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
+                xTaskNotifyGive(th);
+            }
         }
-    } else if (!paused && audio_running_.load(std::memory_order_relaxed)) {
-        audio_fade_in_rem_.store(96, std::memory_order_relaxed);
-        if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Off) {
-            set_bt_audio_mode(BtAudioMode::Speaker);
-        }
-        start_audio_task();
+        return;
+    }
+    if (audio_src_rate_ <= 0) return;
+    audio_fade_in_rem_.store(96, std::memory_order_relaxed);
+    if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Off) {
+        set_bt_audio_mode(BtAudioMode::Speaker);
+    }
+    if (!audio_running_.load(std::memory_order_acquire)) {
+        audio_running_.store(true, std::memory_order_release);
+    }
+    if (start_audio_task()) {
+        std::lock_guard<std::mutex> lk(audio_mu_);
         if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
             xTaskNotifyGive(th);
         }
@@ -485,12 +515,14 @@ void EspHal::release_codec_if_idle() {
 }
 
 void EspHal::audio_stop() {
+    audio_src_rate_ = 0;
     stop_audio_task_only();
     if (bt_audio_inited_) {
         BluetoothAudio_SetPa(false);
         release_codec_if_idle();
     }
     // Keep BT chip mode alive (do NOT send AT+MODE=4!); only release idle power holds.
+    std::lock_guard<std::recursive_mutex> bmlk(bt_mode_mu_);
     if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Speaker) {
         PowerPolicy::GetInstance().Release(PowerNeed::LocalPlayback);
         PowerPolicy::GetInstance().Release(PowerNeed::StandbyInhibit);
@@ -570,7 +602,7 @@ void EspHal::audio_rx_loop() {
 bool EspHal::audio_rec_start(int sample_rate) {
     (void)sample_rate;
     audio_rec_stop();
-    stop_audio_task_only();
+    audio_stop();
     ensure_bt_audio_init();
 
     // Built-in mic DIN operates in Mode 1; suppress PA to prevent any speaker feedback!
@@ -675,7 +707,7 @@ void EspHal::audio_rec_stop() {
         if (rec_done_sem_) {
             (void)xSemaphoreTake(rec_done_sem_, pdMS_TO_TICKS(5000));
         }
-        while (rec_task_.load(std::memory_order_acquire) != nullptr) {
+        for (int i = 0; i < 100 && rec_task_.load(std::memory_order_acquire) != nullptr; ++i) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }

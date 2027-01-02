@@ -120,6 +120,12 @@ public:
     std::vector<uint16_t> haptic_ms;
     bool face_down_enabled = false;
     bool sim_face_down = false;
+    bool park_sd_for_sleep() override {
+        ++sd_park_calls;
+        return !sim_fail_sd_park;
+    }
+    bool sim_fail_sd_park = false;
+    int sd_park_calls = 0;
     bool sim_epd_busy = false;
     bool sim_touch_locked = false;
     void set_wifi_enabled(bool on) override {
@@ -1889,6 +1895,38 @@ static void test_plugin_entry_validation_and_home_prayer() {
     TEST_CHECK(!has_substr(lv_screen_active(), "Jumu'ah Jamat"));
 }
 
+static void test_sleep_sd_park_failure_resumes_book() {
+    const std::string epub_src = "simulator/sim_sdcard/books/quran_en.epub";
+    if (!std::filesystem::exists(epub_src)) return;
+
+    avocado::test::TempDir tmp("avocado_test_sdpark_fail");
+    std::filesystem::create_directories(tmp.path() / "books");
+    std::string book_path = (tmp.path() / "books" / "quran_en.epub").string();
+    std::filesystem::copy_file(epub_src, book_path);
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    hal.sim_fail_sd_park = true;
+    avocado::AvocadoApp app(hal);
+    app.init();
+    TEST_CHECK(app.open_book_path(book_path, false));
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+
+    // Enter Sleep, cross 15s SD-park window with park failing, then wake up -> Reader still turns chapters cleanly!
+    app.tick(200);
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Sleep);
+    app.tick(500);
+    app.tick(16000);
+    TEST_CHECK(hal.sd_park_calls >= 1);
+
+    app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    app.jump_to_anchor(1, 0, false);
+    app.on_key(avocado::HardwareKey::BezelNext, avocado::KeyPressType::Short);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1918,6 +1956,7 @@ int main() {
     TEST_CASE("datetime_footnote_back_and_lock_icon", test_datetime_footnote_back_and_lock_icon);
     TEST_CASE("highlight_reflow_and_white_screen_guards", test_highlight_reflow_and_white_screen_guards);
     TEST_CASE("plugin_entry_validation_and_home_prayer", test_plugin_entry_validation_and_home_prayer);
+    TEST_CASE("sleep_sd_park_failure_resumes_book", test_sleep_sd_park_failure_resumes_book);
 
     reset_lvgl_layers();
     lv_deinit();

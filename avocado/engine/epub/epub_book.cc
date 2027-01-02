@@ -95,7 +95,7 @@ void extract_series_meta(const std::string& opf, BookMeta& meta, const std::stri
 bool BookDocument::open(const std::string& path, const std::string& cache_dir) {
     close();
     meta_.path = path;
-    std::string ext = to_lower(fs::path(path).extension().string());
+    std::string ext = lower_ascii(fs::path(path).extension().string());
     if (ext == ".epub") return open_epub(path, cache_dir);
     return open_txt(path);
 }
@@ -251,8 +251,8 @@ bool BookDocument::open_epub(const std::string& path, const std::string& cache_d
     // Fallback 1: any image in manifest/zip whose path contains "cover"
     if (meta_.cover_href.empty()) {
         for (const auto& kv : id_to_href) {
-            std::string lp = to_lower(kv.second);
-            if ((lp.find("cover") != std::string::npos || to_lower(kv.first).find("cover") != std::string::npos) &&
+            std::string lp = lower_ascii(kv.second);
+            if ((lp.find("cover") != std::string::npos || lower_ascii(kv.first).find("cover") != std::string::npos) &&
                 (lp.size() > 4 && (lp.rfind(".jpg") == lp.size() - 4 || lp.rfind(".png") == lp.size() - 4 ||
                                    (lp.size() > 5 && lp.rfind(".jpeg") == lp.size() - 5)))) {
                 meta_.cover_href = kv.second;
@@ -523,7 +523,7 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
                                int max_hits) const {
     out.clear();
     if (!open_ || query.empty() || max_hits <= 0) return;
-    std::string lq = to_lower(trim(query));
+    std::string lq = lower_ascii(trim(query));
     if (lq.empty()) return;
 
     // Build quick chapter index -> TOC title lookup
@@ -564,7 +564,7 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
 BookMeta BookDocument::probe_meta(const std::string& path) {
     BookMeta m;
     m.path = path;
-    std::string ext = to_lower(fs::path(path).extension().string());
+    std::string ext = lower_ascii(fs::path(path).extension().string());
     if (ext == ".epub") {
         m.is_epub = true;
         ZipReader z;
@@ -593,7 +593,7 @@ BookMeta BookDocument::probe_meta(const std::string& path) {
 
 bool BookDocument::extract_cover_bytes(const std::string& path, std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
-    const std::string ext = to_lower(fs::path(path).extension().string());
+    const std::string ext = lower_ascii(fs::path(path).extension().string());
     if (ext != ".epub") return false;
     ZipReader z;
     if (!z.open(path)) return false;
@@ -642,8 +642,8 @@ bool BookDocument::extract_cover_bytes(const std::string& path, std::vector<uint
     }
     if (cover_href.empty()) {
         for (const auto& kv : id_to_href) {
-            std::string lp = to_lower(kv.second);
-            if ((lp.find("cover") != std::string::npos || to_lower(kv.first).find("cover") != std::string::npos) &&
+            std::string lp = lower_ascii(kv.second);
+            if ((lp.find("cover") != std::string::npos || lower_ascii(kv.first).find("cover") != std::string::npos) &&
                 (lp.size() > 4 && (lp.rfind(".jpg") == lp.size() - 4 || lp.rfind(".png") == lp.size() - 4 ||
                                    (lp.size() > 5 && lp.rfind(".jpeg") == lp.size() - 5)))) {
                 cover_href = kv.second;

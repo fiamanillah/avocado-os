@@ -466,7 +466,8 @@ private:
     void flush_pending_reader_repaginate();
     void populate_reader_display_body();
     void start_wifi_scan_async(bool enable_first = false);
-    void start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty = false);
+    void start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty = false,
+                             const std::string& connect_addr = "");
     void start_bt_scan_async();
     void start_bt_connect_async(const BtDevice& dev);
     void start_ble_toggle_async(bool enable);

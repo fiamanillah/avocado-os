@@ -127,6 +127,7 @@ public:
 
     // Audio PCM output (I2S Duplex -> Speaker / UART1 BT Audio)
     bool audio_open(int sample_rate, int channels) override;
+    void audio_set_speed(int speed_x100) override;
     void audio_queue_pcm(const int16_t* samples, size_t count) override;
     uint32_t audio_queued_bytes() const override;
     uint32_t audio_queued_ms() const override;
@@ -267,8 +268,10 @@ private:
     std::vector<float> audio_resample_carry_;
     std::vector<float> audio_sinc_table_;
     int audio_sinc_rate_ = 0;
-    int audio_src_rate_ = 16000;
+    int audio_sinc_speed_ = 100;
+    int audio_src_rate_ = 0;
     int audio_src_ch_ = 1;
+    std::atomic<int> audio_speed_x100_{100};
     std::atomic<uint16_t> audio_fade_in_rem_{0};
     std::atomic<bool> audio_running_{false};
     std::atomic<bool> audio_paused_{false};

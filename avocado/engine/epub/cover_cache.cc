@@ -52,13 +52,55 @@ void compute_jpeg_fit_scale(uint16_t src_w, uint16_t src_h, int max_w, int max_h
     if (out_h > src_h) out_h = src_h;
 }
 
+bool probe_jpeg_dims_mem(const uint8_t* data, size_t len, uint16_t& out_w, uint16_t& out_h) {
+    out_w = 0;
+    out_h = 0;
+    if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    size_t pos = 2;
+    while (pos + 1 < len) {
+        while (pos < len && data[pos] != 0xFF) ++pos;
+        while (pos < len && data[pos] == 0xFF) ++pos;
+        if (pos >= len) break;
+        const uint8_t m = data[pos++];
+        if (m == 0xD9 || m == 0xDA) break;
+        if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;
+        if (pos + 2 > len) break;
+        const uint16_t seg = static_cast<uint16_t>((static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1]);
+        if (seg < 2 || pos + seg > len) break;
+        const bool is_sof = (m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) ||
+                            (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF);
+        if (is_sof && seg >= 7) {
+            out_h = static_cast<uint16_t>((static_cast<uint16_t>(data[pos + 3]) << 8) | data[pos + 4]);
+            out_w = static_cast<uint16_t>((static_cast<uint16_t>(data[pos + 5]) << 8) | data[pos + 6]);
+            return out_w > 0 && out_h > 0 && out_w <= 4096 && out_h <= 4096;
+        }
+        pos += seg;
+    }
+    return false;
+}
+
 bool decode_jpeg_gray(const uint8_t* data, size_t len,
                       std::vector<uint8_t>& out, int& w, int& h,
                       int hint_w = 0, int hint_h = 0, bool* out_full_res = nullptr) {
     if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    const int max_w = (hint_w > 0) ? std::min(std::max(hint_w, 256), 684) : 684;
+    const int max_h = (hint_h > 0) ? std::min(std::max(hint_h, 256), 1216) : 1216;
+
     jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
     cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     cfg.rotate = JPEG_ROTATE_0D;
+
+    uint16_t src_w = 0, src_h = 0;
+    bool scaled = false;
+    if (probe_jpeg_dims_mem(data, len, src_w, src_h)) {
+        uint16_t sw = src_w, sh = src_h;
+        compute_jpeg_fit_scale(src_w, src_h, max_w, max_h, sw, sh);
+        scaled = (sw != src_w || sh != src_h);
+        if (scaled) {
+            cfg.scale.width = sw;
+            cfg.scale.height = sh;
+        }
+    }
 
     jpeg_dec_handle_t dec = nullptr;
     if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
@@ -73,23 +115,23 @@ bool decode_jpeg_gray(const uint8_t* data, size_t len,
         return false;
     }
 
-    const int max_w = (hint_w > 0) ? std::min(std::max(hint_w, 256), 684) : 684;
-    const int max_h = (hint_h > 0) ? std::min(std::max(hint_h, 256), 1216) : 1216;
-    uint16_t sw = info.width, sh = info.height;
-    compute_jpeg_fit_scale(info.width, info.height, max_w, max_h, sw, sh);
-    const bool scaled = (sw != info.width || sh != info.height);
-    if (scaled) {
-        jpeg_dec_close(dec);
-        dec = nullptr;
-        cfg.scale.width = sw;
-        cfg.scale.height = sh;
-        if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
-        io = jpeg_dec_io_t{};
-        io.inbuf = const_cast<uint8_t*>(data);
-        io.inbuf_len = static_cast<int>(len);
-        if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK) {
+    if (src_w == 0) {
+        uint16_t sw = info.width, sh = info.height;
+        compute_jpeg_fit_scale(info.width, info.height, max_w, max_h, sw, sh);
+        scaled = (sw != info.width || sh != info.height);
+        if (scaled) {
             jpeg_dec_close(dec);
-            return false;
+            dec = nullptr;
+            cfg.scale.width = sw;
+            cfg.scale.height = sh;
+            if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK || !dec) return false;
+            io = jpeg_dec_io_t{};
+            io.inbuf = const_cast<uint8_t*>(data);
+            io.inbuf_len = static_cast<int>(len);
+            if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK) {
+                jpeg_dec_close(dec);
+                return false;
+            }
         }
     }
 

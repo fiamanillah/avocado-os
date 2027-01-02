@@ -163,6 +163,24 @@ def main() -> int:
                 "CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n required so ESP32-S31 PMP allows PSRAM X"
             )
 
+        # 8. Verify ESP audio pause/stop/resume/recorder deadlock & lock invariants
+        hal_audio = (stage / "main" / "hal" / "esp_hal_audio.cc").read_text(encoding="utf-8")
+        stop_fn = hal_audio.split("void EspHal::stop_audio_task_only()")[1].split("bool EspHal::start_audio_task()")[0]
+        assert "xTaskNotifyGive(th);" in stop_fn, "stop_audio_task_only must wake paused audio_tx_loop"
+        assert "while (audio_task_" not in stop_fn, "stop_audio_task_only must not spin unboundedly"
+        pause_fn = hal_audio.split("void EspHal::audio_pause(bool paused)")[1].split("void EspHal::release_codec_if_idle()")[0]
+        assert "audio_src_rate_ <= 0" in pause_fn and "start_audio_task()" in pause_fn
+        stop_pub = hal_audio.split("void EspHal::audio_stop()")[1].split("void EspHal::set_audio_volume")[0]
+        assert "bt_mode_mu_" in stop_pub and "audio_src_rate_ = 0;" in stop_pub
+        rec_start_fn = hal_audio.split("bool EspHal::audio_rec_start(")[1].split("size_t EspHal::audio_rec_read_pcm")[0]
+        assert "audio_stop();" in rec_start_fn and "stop_audio_task_only();" not in rec_start_fn
+
+        # 9. Verify single-open JPEG SOF pre-parse and strict CSRF cookie mutation check
+        cov_cc = (root / "avocado" / "engine" / "epub" / "cover_cache.cc").read_text(encoding="utf-8")
+        assert "probe_jpeg_dims_mem(" in cov_cc
+        wd_cc = (root / "avocado" / "engine" / "transfer" / "web_drop_server.cc").read_text(encoding="utf-8")
+        assert "if (!referer.empty()) return extract_authority(referer) == host;\n    return false;" in wd_cc
+
     print("PASS: test_apply_overlay")
     return 0
 

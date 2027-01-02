@@ -631,6 +631,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                 reload_icon_fonts();
                 reload_ui_fonts();
                 dict_attempted_ = false;
+                if (book_.is_suspended_for_sleep()) (void)book_.resume_from_sleep();
                 // Keep display frozen until awake so the wallpaper stays intact on screen.
                 return;
             }
@@ -1099,7 +1100,12 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         kosync_push_job_.active.load(std::memory_order_relaxed) ||
         plugin_job_.active.load(std::memory_order_relaxed);
     if (any_net_job) return 80u;
-    if (audio_player_.state().playing) return 250u;
+    if (audio_player_.state().playing) {
+        const uint32_t q_ms = hal_.audio_queued_ms();
+        uint32_t w = (q_ms > 1000u) ? std::clamp<uint32_t>(q_ms - 1000u, 150u, 700u) : 150u;
+        if (audio_player_.state().sleep_timer_sec > 0) w = std::min<uint32_t>(w, 500u);
+        return w;
+    }
     // Wake cleanly at the exact next minute boundary while awake (zero idle 500 ms polling).
     const uint32_t sec = static_cast<uint32_t>(std::clamp(last_clock_sec_, 0, 59));
     uint32_t wait_ms = (60u - sec) * 1000u + 50u;

@@ -275,6 +275,13 @@ static void test_bounded_audio_ring_no_skip_overflow() {
         std::string sd_root() const override { return "simulator/sim_sdcard"; }
         void set_bt_audio_mode(avocado::BtAudioMode m) override { bt_mode = m; }
         avocado::BtAudioMode bt_audio_mode() const override { return bt_mode; }
+        void audio_pause(bool p) override { paused = p; }
+        void audio_stop() override { paused = false; queued = 0; }
+        bool epd_busy() const override { return sim_epd_busy; }
+        void audio_set_speed(int spd) override {
+            speed_x100 = std::clamp(spd, 50, 300);
+            last_speed = speed_x100;
+        }
         bool audio_open(int sr, int ch) override {
             src_sr = sr > 0 ? sr : 16000;
             src_ch = ch > 0 ? ch : 1;
@@ -284,7 +291,8 @@ static void test_bounded_audio_ring_no_skip_overflow() {
         }
         void audio_queue_pcm(const int16_t*, size_t count) override {
             const size_t in_frames = count / static_cast<size_t>(src_ch);
-            const double ratio = static_cast<double>(src_sr) / static_cast<double>(kRingOutRate);
+            const double ratio = (static_cast<double>(src_sr) * static_cast<double>(speed_x100)) /
+                                 (static_cast<double>(kRingOutRate) * 100.0);
             const size_t out_n = static_cast<size_t>(std::ceil(static_cast<double>(in_frames) / ratio));
             if (queued + out_n > kRingCapSamples) {
                 dropped += (queued + out_n - kRingCapSamples);
@@ -299,7 +307,8 @@ static void test_bounded_audio_ring_no_skip_overflow() {
         }
         uint32_t audio_free_input_frames() const override {
             if (queued + 4u >= kRingCapSamples) return 0;
-            const double ratio = static_cast<double>(src_sr) / static_cast<double>(kRingOutRate);
+            const double ratio = (static_cast<double>(src_sr) * static_cast<double>(speed_x100)) /
+                                 (static_cast<double>(kRingOutRate) * 100.0);
             return static_cast<uint32_t>(static_cast<double>(kRingCapSamples - queued - 4u) * ratio);
         }
         void audio_clear_queue() override { queued = 0; }
@@ -310,6 +319,10 @@ static void test_bounded_audio_ring_no_skip_overflow() {
         avocado::BtAudioMode bt_mode = avocado::BtAudioMode::Off;
         int src_sr = 44100;
         int src_ch = 2;
+        int speed_x100 = 100;
+        int last_speed = 100;
+        bool paused = false;
+        bool sim_epd_busy = false;
         size_t queued = 0;
         size_t dropped = 0;
     };
@@ -328,15 +341,30 @@ static void test_bounded_audio_ring_no_skip_overflow() {
     TEST_CHECK(hal.audio_queued_ms() >= 2100u && hal.audio_queued_ms() <= 2400u);
     TEST_CHECK(player.state().elapsed_sec <= 4);
 
-    // Cycle to 0.75x (worst-case expansion) — still 0 dropped samples!
+    // Cycle to 0.75x (worst-case expansion) — HAL receives speed & still 0 dropped samples!
     while (player.state().speed_x100 != 75) player.cycle_speed();
+    TEST_CHECK(hal.last_speed == 75);
     hal.drain_ms(1000);
     for (int i = 0; i < 20; ++i) {
         player.tick(static_cast<uint32_t>(600 + i * 10));
         hal.drain_ms(10);
     }
     TEST_CHECK(hal.dropped == 0);
+
+    // Seeking/pausing while EPD is busy defers microSD resume save until EPD becomes idle
+    hal.sim_epd_busy = true;
+    player.seek_absolute(12);
     player.pause();
+    TEST_CHECK(hal.paused == true);
+    TEST_CHECK(!player.read_resume_summary(ab_dir).has_resume ||
+               player.read_resume_summary(ab_dir).elapsed_sec < 12);
+    hal.sim_epd_busy = false;
+    player.play();
+    player.tick(31000);
+    auto saved_sum = player.read_resume_summary(ab_dir);
+    TEST_CHECK(saved_sum.has_resume && saved_sum.speed_x100 == 75 && saved_sum.elapsed_sec >= 12);
+    player.pause();
+    player.close();
 }
 
 int main() {

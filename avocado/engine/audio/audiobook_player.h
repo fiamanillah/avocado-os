@@ -75,6 +75,7 @@ private:
     bool open_track(int idx, int resume_sec);
     void close_decoder();
     void save_resume() const;
+    void mark_or_save_resume();
     bool load_resume(const std::string& key_dir, int& out_track, int& out_sec, int& out_speed) const;
     std::string resume_file_path(const std::string& key_dir) const;
 
@@ -85,6 +86,7 @@ private:
     AudiobookState state_;
     uint32_t last_timer_ms_ = 0;
     uint32_t last_save_ms_ = 0;
+    mutable bool resume_dirty_ = false;
 };
 
 }  // namespace avocado

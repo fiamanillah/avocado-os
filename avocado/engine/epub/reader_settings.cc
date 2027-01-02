@@ -13,12 +13,6 @@ namespace avocado {
 
 namespace {
 
-std::string to_lower_str(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
-
 std::string clean_tsv(std::string s) {
     for (char& c : s) {
         if (c == '\t' || c == '\n' || c == '\r') c = ' ';
@@ -132,9 +126,9 @@ void VocabularyStore::load() {
 }
 
 bool VocabularyStore::contains(const std::string& word) const {
-    std::string lw = to_lower_str(word);
+    std::string lw = lower_ascii(word);
     for (const auto& e : entries_) {
-        if (to_lower_str(e.word) == lw) return true;
+        if (lower_ascii(e.word) == lw) return true;
     }
     return false;
 }
@@ -171,9 +165,9 @@ uint16_t VocabularyStore::preview_next_interval(const VocabEntry& e, uint8_t qua
 
 bool VocabularyStore::review_word(const std::string& word, uint8_t quality, int64_t today_serial, bool persist) {
     if (!loaded_) load();
-    std::string lw = to_lower_str(word);
+    std::string lw = lower_ascii(word);
     for (auto& e : entries_) {
-        if (to_lower_str(e.word) != lw) continue;
+        if (lower_ascii(e.word) != lw) continue;
         uint16_t next_iv = preview_next_interval(e, quality);
         if (quality == 0) {
             e.reps = 0;
@@ -213,10 +207,10 @@ size_t VocabularyStore::mastered_count() const {
 
 bool VocabularyStore::remove_word(const std::string& word) {
     load();
-    std::string lw = to_lower_str(word);
+    std::string lw = lower_ascii(word);
     auto before = entries_.size();
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                  [&](const VocabEntry& e) { return to_lower_str(e.word) == lw; }),
+                                  [&](const VocabEntry& e) { return lower_ascii(e.word) == lw; }),
                    entries_.end());
     if (entries_.size() == before) return false;
     return save();

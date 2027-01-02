@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "avocado/core/avocado_util.h"
 #include "avocado/engine/epub/epub_book.h"
 #include "avocado/engine/epub/zip_reader.h"
 
@@ -17,7 +18,6 @@ std::string_view trim_sv(std::string_view s);
 bool iequals_ascii(std::string_view a, std::string_view b);
 size_t find_ci(std::string_view hay, std::string_view needle, size_t start = 0);
 bool contains_ci(std::string_view hay, std::string_view needle);
-std::string to_lower(std::string s);
 std::string trim(const std::string& s);
 std::string normalize_zip_path(const std::string& base_dir, const std::string& href);
 std::string dir_of(const std::string& p);

@@ -180,18 +180,18 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     reload_icon_fonts();
                     reload_ui_fonts();
                     dict_attempted_ = false;
-                    if (target == ScreenId::Reader && book_.is_suspended_for_sleep() &&
-                        book_.resume_from_sleep() && book_.meta().path == resume_book) {
-                        const int want_h = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
-                        if (cur_pages_.empty() || !renderer_.has_fonts() ||
-                            renderer_.width() != reader_view_w() || renderer_.height() != want_h) {
-                            configure_page_renderer();
-                        }
-                        show_screen(ScreenId::Reader, -1, false);
-                        opened_book = true;
-                    } else if (target == ScreenId::Reader && !resume_book.empty()) {
-                        opened_book = open_book_path(resume_book, /*precache_next=*/false);
+                }
+                if (target == ScreenId::Reader && book_.is_suspended_for_sleep() &&
+                    book_.resume_from_sleep() && (resume_book.empty() || book_.meta().path == resume_book)) {
+                    const int want_h = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
+                    if (cur_pages_.empty() || !renderer_.has_fonts() ||
+                        renderer_.width() != reader_view_w() || renderer_.height() != want_h) {
+                        configure_page_renderer();
                     }
+                    show_screen(ScreenId::Reader, -1, false);
+                    opened_book = true;
+                } else if (was_sd_parked && target == ScreenId::Reader && !resume_book.empty()) {
+                    opened_book = open_book_path(resume_book, /*precache_next=*/false);
                 }
                 if (!opened_book) {
                     show_screen(target, -1, false);

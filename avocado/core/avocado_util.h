@@ -113,7 +113,9 @@ inline std::string lower_ext(const std::string& path) {
 
 inline std::string lower_ascii(std::string_view s) {
     std::string out(s);
-    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
     return out;
 }
 

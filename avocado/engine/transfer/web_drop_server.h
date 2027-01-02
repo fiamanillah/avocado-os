@@ -69,7 +69,6 @@ public:
     static std::string auto_dest_for_filename(const std::string& filename);
     static std::string sanitize_rel_subpath(const std::string& raw);
     static std::string query_param(const std::string& target, const std::string& key);
-    static std::string json_escape(const std::string& s);
     std::string sanitize_filename(const std::string& raw) const;
 
 private:

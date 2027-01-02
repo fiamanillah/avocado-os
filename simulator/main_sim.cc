@@ -334,6 +334,7 @@ public:
         audio_stop();
         audio_sr_ = std::max(1, sample_rate);
         audio_ch_ = std::max(1, channels);
+        audio_speed_ = 100;
         if (headless_) return true;
         SDL_AudioSpec want{}, have{};
         want.freq = sample_rate;
@@ -347,19 +348,50 @@ public:
         }
         return true;
     }
+    void audio_set_speed(int speed_x100) override {
+        const int spd = std::clamp(speed_x100, 50, 300);
+        if (spd == audio_speed_) return;
+        audio_speed_ = spd;
+        if (audio_stream_) {
+            SDL_FreeAudioStream(audio_stream_);
+            audio_stream_ = nullptr;
+        }
+        if (!headless_ && spd != 100 && audio_sr_ > 0 && audio_ch_ > 0) {
+            audio_stream_ = SDL_NewAudioStream(
+                AUDIO_S16SYS, static_cast<Uint8>(audio_ch_), (audio_sr_ * spd) / 100,
+                AUDIO_S16SYS, static_cast<Uint8>(audio_ch_), audio_sr_);
+        }
+    }
     void audio_queue_pcm(const int16_t* samples, size_t count) override {
         if (headless_ || audio_dev_ == 0 || !samples || count == 0) return;
+        const int16_t* src = samples;
+        size_t src_count = count;
+        std::vector<int16_t> stretched;
+        if (audio_stream_) {
+            if (SDL_AudioStreamPut(audio_stream_, samples, static_cast<int>(count * sizeof(int16_t))) == 0) {
+                const int avail = SDL_AudioStreamAvailable(audio_stream_);
+                if (avail >= static_cast<int>(sizeof(int16_t))) {
+                    stretched.resize(static_cast<size_t>(avail) / sizeof(int16_t));
+                    const int got = SDL_AudioStreamGet(audio_stream_, stretched.data(), avail);
+                    if (got <= 0) return;
+                    src = stretched.data();
+                    src_count = static_cast<size_t>(got) / sizeof(int16_t);
+                } else {
+                    return;
+                }
+            }
+        }
         if (audio_vol_ >= 100) {
-            SDL_QueueAudio(audio_dev_, samples, static_cast<Uint32>(count * sizeof(int16_t)));
+            SDL_QueueAudio(audio_dev_, src, static_cast<Uint32>(src_count * sizeof(int16_t)));
             return;
         }
         int16_t buf[512];
         size_t pos = 0;
         const int32_t vol = audio_vol_;
-        while (pos < count) {
-            size_t n = std::min<size_t>(512, count - pos);
+        while (pos < src_count) {
+            size_t n = std::min<size_t>(512, src_count - pos);
             for (size_t i = 0; i < n; ++i) {
-                buf[i] = static_cast<int16_t>((static_cast<int32_t>(samples[pos + i]) * vol) / 100);
+                buf[i] = static_cast<int16_t>((static_cast<int32_t>(src[pos + i]) * vol) / 100);
             }
             SDL_QueueAudio(audio_dev_, buf, static_cast<Uint32>(n * sizeof(int16_t)));
             pos += n;
@@ -385,15 +417,21 @@ public:
         const uint64_t q = SDL_GetQueuedAudioSize(audio_dev_);
         const uint64_t cap = bps * 2u;  // Keep sim queue capped at ~2 s
         if (q >= cap) return 0;
-        return static_cast<uint32_t>((cap - q) / (static_cast<uint64_t>(audio_ch_) * 2u));
+        const uint64_t out_frames = (cap - q) / (static_cast<uint64_t>(audio_ch_) * 2u);
+        return static_cast<uint32_t>((out_frames * static_cast<uint64_t>(audio_speed_)) / 100u);
     }
     void audio_clear_queue() override {
+        if (audio_stream_) SDL_AudioStreamClear(audio_stream_);
         if (audio_dev_ != 0) SDL_ClearQueuedAudio(audio_dev_);
     }
     void audio_pause(bool paused) override {
         if (audio_dev_ != 0) SDL_PauseAudioDevice(audio_dev_, paused ? 1 : 0);
     }
     void audio_stop() override {
+        if (audio_stream_) {
+            SDL_FreeAudioStream(audio_stream_);
+            audio_stream_ = nullptr;
+        }
         if (audio_dev_ != 0) {
             SDL_CloseAudioDevice(audio_dev_);
             audio_dev_ = 0;
@@ -676,8 +714,10 @@ private:
     std::string sd_root_;
     bool headless_ = false;
     SDL_AudioDeviceID audio_dev_ = 0;
+    SDL_AudioStream* audio_stream_ = nullptr;
     int audio_sr_ = 16000;
     int audio_ch_ = 1;
+    int audio_speed_ = 100;
     uint8_t audio_vol_ = 80;
     FrontlightState fl_{};
     int16_t vcom_mv_ = -1600;

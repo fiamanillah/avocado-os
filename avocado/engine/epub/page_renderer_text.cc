@@ -76,27 +76,11 @@ bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& 
     return false;
 }
 
-uint32_t next_utf8(const std::string& s, size_t& i) {
-    return avocado::utf8::decode_next(s, i);
-}
-
-bool is_unicode_arabic(uint32_t cp) {
-    return avocado::utf8::is_arabic_cp(cp);
-}
-
-bool is_bengali_letter(uint32_t cp) {
-    return avocado::utf8::is_bengali_cp(cp);
-}
-
-bool is_preshaped_script(uint32_t cp) {
-    return avocado::utf8::is_preshaped_script_cp(cp);
-}
-
 uint32_t first_meaningful_cp(const std::string& word) {
     size_t i = 0;
     uint32_t first = 0;
     while (i < word.size()) {
-        uint32_t cp = next_utf8(word, i);
+        uint32_t cp = avocado::utf8::decode_next(word, i);
         if (first == 0) first = cp;
         if (cp > 0x7F && cp != 0x200C && cp != 0x200D) return cp;
     }
@@ -115,10 +99,10 @@ std::vector<ScriptRun> split_script_runs(const std::string& word) {
     {
         size_t p = 0;
         while (p < word.size()) {
-            uint32_t cp = next_utf8(word, p);
-            if (is_bengali_letter(cp)) { dominant = ScriptKind::Bengali; break; }
-            if (is_unicode_arabic(cp)) { dominant = ScriptKind::Arabic; break; }
-            if (is_preshaped_script(cp)) { dominant = ScriptKind::PreShaped; break; }
+            uint32_t cp = avocado::utf8::decode_next(word, p);
+            if (avocado::utf8::is_bengali_cp(cp)) { dominant = ScriptKind::Bengali; break; }
+            if (avocado::utf8::is_arabic_cp(cp)) { dominant = ScriptKind::Arabic; break; }
+            if (avocado::utf8::is_preshaped_script_cp(cp)) { dominant = ScriptKind::PreShaped; break; }
         }
     }
 
@@ -129,13 +113,13 @@ std::vector<ScriptRun> split_script_runs(const std::string& word) {
 
     while (i < word.size()) {
         size_t cp_pos = i;
-        uint32_t cp = next_utf8(word, i);
+        uint32_t cp = avocado::utf8::decode_next(word, i);
         ScriptKind sc = ScriptKind::Latin;
-        if (is_bengali_letter(cp)) {
+        if (avocado::utf8::is_bengali_cp(cp)) {
             sc = ScriptKind::Bengali;
-        } else if (is_unicode_arabic(cp)) {
+        } else if (avocado::utf8::is_arabic_cp(cp)) {
             sc = ScriptKind::Arabic;
-        } else if (is_preshaped_script(cp)) {
+        } else if (avocado::utf8::is_preshaped_script_cp(cp)) {
             sc = ScriptKind::PreShaped;
         } else if (cp == 0x200C || cp == 0x200D) {
             // Keep ZWJ/ZWNJ inside the active Bengali/Arabic run

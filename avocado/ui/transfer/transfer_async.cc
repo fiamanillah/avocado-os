@@ -66,7 +66,8 @@ void AvocadoApp::start_wifi_connect_async(const std::string& ssid, const std::st
     });
 }
 
-void AvocadoApp::start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty) {
+void AvocadoApp::start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty,
+                                     const std::string& connect_addr) {
     if (bt_job_.active.load(std::memory_order_relaxed)) return;
     if (bt_job_.worker.joinable()) bt_job_.worker.join();
     bt_job_.active.store(true, std::memory_order_relaxed);
@@ -75,8 +76,11 @@ void AvocadoApp::start_bt_mode_async(BtAudioMode mode, bool auto_scan_if_empty) 
     bt_job_.target_mode = mode;
     bt_job_.results.clear();
     const bool do_scan = auto_scan_if_empty && mode == BtAudioMode::HeadphonesTx && bt_audio_devices_.empty();
-    bt_job_.worker = std::thread([this, mode, do_scan]() {
+    bt_job_.worker = std::thread([this, mode, do_scan, connect_addr]() {
         hal_.set_bt_audio_mode(mode);
+        if (mode == BtAudioMode::HeadphonesTx && !connect_addr.empty() && hal_.bt_audio_device().empty()) {
+            hal_.connect_bt_audio(connect_addr);
+        }
         if (do_scan) bt_job_.results = hal_.scan_bt_audio();
         bt_job_.ok = true;
         bt_job_.done.store(true, std::memory_order_release);
@@ -692,7 +696,11 @@ void AvocadoApp::process_async_radio_jobs_tick(uint32_t now_ms) {
             }
         }
         refresh_status_bar();
-        if (screen_ == ScreenId::SettingsDetail && settings_detail_ == 4) {
+        if (quickbar_open()) {
+            open_quickbar();
+        } else if (screen_ == ScreenId::AudiobookPlayer) {
+            show_screen(ScreenId::AudiobookPlayer, -1, false);
+        } else if (screen_ == ScreenId::SettingsDetail && settings_detail_ == 4) {
             show_screen(ScreenId::SettingsDetail, 4, false);
         }
     }

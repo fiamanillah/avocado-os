@@ -320,13 +320,20 @@ static void test_live_web_drop_api_and_security() {
         "\r\nContent-Length: " + std::to_string(plugin_elf.size()) + "\r\n\r\n" + plugin_elf);
     TEST_CHECK(good_sha_plug.find("200") != std::string::npos);
 
-    // Cookie-authenticated mutation must block cross-site Origin
+    // Cookie-authenticated mutation must block cross-site Origin AND missing Origin/Referer
     std::string csrf_resp = raw_http_send(
         srv.port(),
         "POST /api/precache HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
         "Cookie: avocado_token=" + srv.auth_token() + "\r\n"
         "Origin: http://evil.example\r\nContent-Length: 0\r\n\r\n");
     TEST_CHECK(csrf_resp.find("403") != std::string::npos);
+
+    std::string csrf_no_hdr_resp = raw_http_send(
+        srv.port(),
+        "POST /api/precache HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "Cookie: avocado_token=" + srv.auth_token() + "\r\n"
+        "Content-Length: 0\r\n\r\n");
+    TEST_CHECK(csrf_no_hdr_resp.find("403") != std::string::npos);
 
     // Bad SHA-256 on /api/ota must return 422 before committing
     std::string sha_ota = std::string(1, '\xE9') + std::string(128, 'A');

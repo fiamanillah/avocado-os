@@ -1,5 +1,6 @@
 #pragma once
 
+#include "avocado/core/avocado_utf8.h"
 #include "avocado/engine/epub/page_renderer.h"
 #include "avocado/engine/epub/cover_cache.h"
 
@@ -74,10 +75,6 @@ namespace pr_internal {
 
 bool is_pure_ascii_word(const std::string& s);
 bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& out_h);
-uint32_t next_utf8(const std::string& s, size_t& i);
-bool is_unicode_arabic(uint32_t cp);
-bool is_bengali_letter(uint32_t cp);
-bool is_preshaped_script(uint32_t cp);
 uint32_t first_meaningful_cp(const std::string& word);
 std::vector<ScriptRun> split_script_runs(const std::string& word);
 void split_words_into(const std::string& text, std::vector<std::string>& out);
@@ -149,6 +146,11 @@ struct PageRenderer::Impl {
     int lut_cl = -1;
     bool lut_aa = true;
     uint8_t alpha_lut[256]{};
+
+    // Cached E-Ink embedded image LUT keyed by (image_contrast, invert_rule)
+    int img_lut_contrast = -1;
+    bool img_lut_invert = false;
+    uint8_t img_lut[256]{};
 
     // Bounded shaped-glyph-run cache split across 2 size banks (body + heading) to prevent thrashing.
     struct WordCacheBank {
@@ -508,7 +510,7 @@ struct PageRenderer::Impl {
                 auto covers_run = [&](const FontSlot& s) {
                     size_t p = 0;
                     while (p < run.text.size()) {
-                        uint32_t cp = next_utf8(run.text, p);
+                        uint32_t cp = avocado::utf8::decode_next(run.text, p);
                         if (cp > 0x20 && FT_Get_Char_Index(s.ft, cp) == 0) return false;
                     }
                     return true;
@@ -583,7 +585,7 @@ struct PageRenderer::Impl {
             hb_buffer_set_direction(hb_buf, HB_DIRECTION_LTR);
             hb_buffer_set_script(hb_buf, HB_SCRIPT_LATIN);
             uint32_t cp = first_meaningful_cp(run.text);
-            if (!is_preshaped_script(cp)) out_extra_sp = letter_spacing_px;
+            if (!avocado::utf8::is_preshaped_script_cp(cp)) out_extra_sp = letter_spacing_px;
         }
         hb_shape(out_slot->hb, hb_buf, nullptr, 0);
 

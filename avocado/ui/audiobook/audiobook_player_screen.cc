@@ -538,17 +538,13 @@ void AvocadoApp::render_audiobook_player() {
              auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
              if (a->is_power_saver() && a->hal_.bt_audio_mode() != BtAudioMode::HeadphonesTx) return;
              auto next = (a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx)
-                             ? BtAudioMode::Speaker
+                             ? (a->audio_player_.state().playing ? BtAudioMode::Speaker : BtAudioMode::Off)
                              : BtAudioMode::HeadphonesTx;
-             a->hal_.set_bt_audio_mode(next);
-             if (next == BtAudioMode::HeadphonesTx && !a->cfg_.bt_audio_paired_addr.empty() &&
-                 a->hal_.bt_audio_device().empty()) {
-                 a->hal_.connect_bt_audio(a->cfg_.bt_audio_paired_addr);
-             }
-             a->refresh_status_bar();
+             a->start_bt_mode_async(next, false,
+                                    next == BtAudioMode::HeadphonesTx ? a->cfg_.bt_audio_paired_addr : std::string());
              lv_obj_t* trig = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
              if (lv_obj_t* lbl = trig ? lv_obj_get_child(trig, lv_obj_get_child_count(trig) - 1) : nullptr) {
-                 lv_label_set_text(lbl, a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx ? "BT Audio" : "Speaker");
+                 lv_label_set_text(lbl, next == BtAudioMode::HeadphonesTx ? "Connecting…" : "Speaker");
              }
          });
 

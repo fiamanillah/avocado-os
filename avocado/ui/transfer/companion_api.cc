@@ -29,7 +29,7 @@ bool set_reply(int& out_code, std::string& out_ctype, std::string& out_body,
 bool set_json_err(int& out_code, std::string& out_ctype, std::string& out_body,
                   int code, const char* msg) {
     return set_reply(out_code, out_ctype, out_body, code,
-                     std::string("{\"ok\":false,\"error\":\"") + WebDropServer::json_escape(msg) + "\"}");
+                     std::string("{\"ok\":false,\"error\":\"") + avocado::json_escape(msg) + "\"}");
 }
 
 template <typename Fn>
@@ -604,7 +604,7 @@ bool AvocadoApp::handle_companion_api(const std::string& method, const std::stri
                                       std::string& out_ctype, std::string& out_body) {
     out_code = 200;
     out_ctype = "application/json";
-    auto esc = [](const std::string& s) { return WebDropServer::json_escape(s); };
+    auto esc = [](const std::string& s) { return avocado::json_escape(s); };
     auto resolve_book_full = [&](const std::string& rel_or_full) -> std::string {
         return resolve_companion_book_path(paths_, rel_or_full);
     };

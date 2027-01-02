@@ -96,7 +96,7 @@ std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return s;
     };
-    auto is_mp3 = [&](const fs::path& p) { return to_lower(p.extension().string()) == ".mp3"; };
+    auto is_mp3 = [&](const fs::path& p) { return lower_ascii(p.extension().string()) == ".mp3"; };
 
     // Summarize a directory's immediate & recursive MP3 layout cleanly
     struct DirInfo {
@@ -321,10 +321,10 @@ std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
 
     // Apply in-memory case-insensitive search filter
     if (!audio_search_.empty()) {
-        std::string ql = to_lower(audio_search_);
+        std::string ql = lower_ascii(audio_search_);
         all_items.erase(std::remove_if(all_items.begin(), all_items.end(), [&](const AudioBrowseItem& it) {
-            return to_lower(it.title).find(ql) == std::string::npos &&
-                   to_lower(it.subtitle).find(ql) == std::string::npos;
+            return lower_ascii(it.title).find(ql) == std::string::npos &&
+                   lower_ascii(it.subtitle).find(ql) == std::string::npos;
         }), all_items.end());
     }
 

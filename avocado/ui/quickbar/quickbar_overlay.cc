@@ -421,12 +421,13 @@ void AvocadoApp::open_quickbar() {
                     break;
                 case 1: {
                     if (a->is_power_saver()) break;  // Disabled in Light Mode
-                    if (a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx) {
-                        a->hal_.set_bt_audio_mode(a->audio_player_.state().playing ? BtAudioMode::Speaker
-                                                                                   : BtAudioMode::Off);
-                    } else {
-                        a->hal_.set_bt_audio_mode(BtAudioMode::HeadphonesTx);
-                    }
+                    const BtAudioMode next =
+                        (a->hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx)
+                            ? (a->audio_player_.state().playing ? BtAudioMode::Speaker : BtAudioMode::Off)
+                            : BtAudioMode::HeadphonesTx;
+                    a->start_bt_mode_async(next, false,
+                                           next == BtAudioMode::HeadphonesTx ? a->cfg_.bt_audio_paired_addr
+                                                                             : std::string());
                     a->refresh_status_bar();
                     a->open_quickbar();
                     break;

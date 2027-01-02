@@ -41,9 +41,7 @@ struct AudiobookPlayer::Impl {
     int channels = 2;
     uint64_t total_samples = 0;
     uint64_t played_samples = 0;
-    double speed_pos = 0.0;
     std::vector<int16_t> raw_buf;
-    std::vector<int16_t> out_buf;
 };
 
 AudiobookPlayer::AudiobookPlayer(Hal& hal, std::string settings_dir)
@@ -116,7 +114,14 @@ void AudiobookPlayer::save_resume() const {
     sb.fmt("track=%d\nsec=%d\nspeed=%d\n", state_.track_idx, state_.elapsed_sec, state_.speed_x100);
     if (!write_file_str(tmp, sb.str()) || !atomic_replace_file(tmp, dst)) {
         fs::remove(tmp, ec);
+        return;
     }
+    resume_dirty_ = false;
+}
+
+void AudiobookPlayer::mark_or_save_resume() {
+    resume_dirty_ = true;
+    if (!hal_.epd_busy()) save_resume();
 }
 
 bool AudiobookPlayer::load_resume(const std::string& key_dir, int& out_track, int& out_sec, int& out_speed) const {
@@ -178,11 +183,10 @@ void AudiobookPlayer::close() {
     close_decoder();
     impl_->raw_buf.clear();
     impl_->raw_buf.shrink_to_fit();
-    impl_->out_buf.clear();
-    impl_->out_buf.shrink_to_fit();
     state_ = AudiobookState{};
     last_timer_ms_ = 0;
     last_save_ms_ = 0;
+    resume_dirty_ = false;
 }
 
 bool AudiobookPlayer::open_book(const std::string& path, const std::string& start_track_path) {
@@ -284,7 +288,6 @@ bool AudiobookPlayer::open_track(int idx, int resume_sec) {
     impl_->sample_rate = impl_->dec.info.hz;
     impl_->channels = impl_->dec.info.channels;
     impl_->played_samples = 0;
-    impl_->speed_pos = 0.0;
 
     const uint64_t sps = static_cast<uint64_t>(impl_->sample_rate) * static_cast<uint64_t>(impl_->channels);
     if (impl_->dec.vbr_tag_found && impl_->dec.samples > 0 && sps > 0) {
@@ -311,6 +314,7 @@ bool AudiobookPlayer::open_track(int idx, int resume_sec) {
         hal_.set_bt_audio_mode(BtAudioMode::Speaker);
     }
     hal_.audio_open(impl_->sample_rate, impl_->channels);
+    hal_.audio_set_speed(state_.speed_x100);
     hal_.audio_pause(!state_.playing);
     hal_.log("audio", "Loaded '" + tr.title + "' (" + std::to_string(impl_->sample_rate) +
                           " Hz, " + std::to_string(impl_->channels) + "ch, " +
@@ -328,7 +332,7 @@ void AudiobookPlayer::play() {
 void AudiobookPlayer::pause() {
     state_.playing = false;
     hal_.audio_pause(true);
-    save_resume();
+    mark_or_save_resume();
 }
 
 void AudiobookPlayer::toggle_play() {
@@ -350,10 +354,9 @@ void AudiobookPlayer::seek_absolute(int sec) {
     if (mp3dec_ex_seek(&impl_->dec, byte_pos) == 0) {
         const uint64_t sps = static_cast<uint64_t>(impl_->sample_rate) * static_cast<uint64_t>(impl_->channels);
         impl_->played_samples = static_cast<uint64_t>(sec) * sps;
-        impl_->speed_pos = 0.0;
         state_.elapsed_sec = sec;
         hal_.audio_clear_queue();
-        save_resume();
+        mark_or_save_resume();
     }
 }
 
@@ -366,7 +369,7 @@ void AudiobookPlayer::next_track() {
         bool was_playing = state_.playing;
         if (open_track(state_.track_idx + 1, 0)) {
             if (was_playing) play();
-            save_resume();
+            mark_or_save_resume();
         }
     }
 }
@@ -378,7 +381,7 @@ void AudiobookPlayer::prev_track() {
         bool was_playing = state_.playing;
         if (open_track(state_.track_idx - 1, 0)) {
             if (was_playing) play();
-            save_resume();
+            mark_or_save_resume();
         }
     }
 }
@@ -387,7 +390,7 @@ void AudiobookPlayer::select_track(int idx) {
     bool was_playing = state_.playing;
     if (open_track(idx, 0)) {
         if (was_playing) play();
-        save_resume();
+        mark_or_save_resume();
     }
 }
 
@@ -396,12 +399,13 @@ void AudiobookPlayer::cycle_speed() {
     for (size_t i = 0; i < 6; ++i) {
         if (state_.speed_x100 == kSpeeds[i]) {
             state_.speed_x100 = kSpeeds[(i + 1) % 6];
-            impl_->speed_pos = 0.0;
-            save_resume();
+            hal_.audio_set_speed(state_.speed_x100);
+            mark_or_save_resume();
             return;
         }
     }
     state_.speed_x100 = 100;
+    hal_.audio_set_speed(100);
 }
 
 void AudiobookPlayer::cycle_sleep_timer() {
@@ -433,10 +437,13 @@ void AudiobookPlayer::tick(uint32_t now_ms) {
 
     if (!impl_->dec_open) return;
 
-    // Periodic checkpoint every 30s so unexpected power loss keeps resume progress without SD wear
+    // Periodic checkpoint every 30s, flushed to microSD only when EPD is idle
     if (last_save_ms_ == 0) last_save_ms_ = now_ms;
     if (now_ms - last_save_ms_ >= 30000) {
         last_save_ms_ = now_ms;
+        resume_dirty_ = true;
+    }
+    if (resume_dirty_ && !hal_.epd_busy()) {
         save_resume();
     }
 
@@ -445,9 +452,7 @@ void AudiobookPlayer::tick(uint32_t now_ms) {
     constexpr uint32_t kTargetQueuedMs = 2200u;
     int refills = 0;
     while (hal_.audio_queued_ms() < kTargetQueuedMs && refills < 16) {
-        const uint32_t free_in = hal_.audio_free_input_frames();
-        const uint32_t max_in = (static_cast<uint64_t>(free_in) *
-                                 static_cast<uint64_t>(std::max(75, state_.speed_x100))) / 100u;
+        const uint32_t max_in = hal_.audio_free_input_frames();
         if (max_in < 1152u) break;  // Less than 1 MP3 frame of headroom -> wait for next tick
         ++refills;
         const size_t want_frames = std::min<size_t>(2048u, max_in);
@@ -470,33 +475,7 @@ void AudiobookPlayer::tick(uint32_t now_ms) {
             state_.elapsed_sec = (state_.duration_sec > 0) ? std::min(el, state_.duration_sec) : el;
         }
 
-        if (state_.speed_x100 == 100) {
-            impl_->speed_pos = 0.0;
-            hal_.audio_queue_pcm(impl_->raw_buf.data(), read);
-        } else {
-            const int ch = impl_->channels;
-            const size_t in_frames = read / static_cast<size_t>(ch);
-            if (in_frames == 0) continue;
-            const double rate = static_cast<double>(state_.speed_x100) / 100.0;
-            impl_->out_buf.clear();
-            impl_->out_buf.reserve((static_cast<size_t>(in_frames / rate) + 2) * static_cast<size_t>(ch));
-            double src_f = impl_->speed_pos;
-            while (static_cast<size_t>(src_f) < in_frames) {
-                size_t i0 = static_cast<size_t>(src_f);
-                size_t i1 = std::min(in_frames - 1, i0 + 1);
-                double frac = src_f - static_cast<double>(i0);
-                for (int c = 0; c < ch; ++c) {
-                    double s0 = impl_->raw_buf[i0 * ch + c];
-                    double s1 = impl_->raw_buf[i1 * ch + c];
-                    impl_->out_buf.push_back(static_cast<int16_t>(s0 + (s1 - s0) * frac));
-                }
-                src_f += rate;
-            }
-            impl_->speed_pos = src_f - static_cast<double>(in_frames);
-            if (!impl_->out_buf.empty()) {
-                hal_.audio_queue_pcm(impl_->out_buf.data(), impl_->out_buf.size());
-            }
-        }
+        hal_.audio_queue_pcm(impl_->raw_buf.data(), read);
     }
 }
 

@@ -109,18 +109,23 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
         if (line.is_image) {
             const DecodedGrayImage* img = impl_->get_image(line.image_href, line.image_w, line.image_h);
             if (img && img->w > 0 && img->h > 0 && line.image_w > 0 && line.image_h > 0) {
-                uint8_t img_lut[256];
                 const bool invert_rule = (style_.dark_mode && line.image_h <= 12);
-                const float ig = (style_.image_contrast != 5)
-                                     ? (0.65f + (static_cast<float>(std::min<uint8_t>(style_.image_contrast, 10)) / 5.0f) * 0.35f)
-                                     : 1.0f;
-                for (int v = 0; v < 256; ++v) {
-                    float vf = static_cast<float>(v);
-                    if (style_.image_contrast != 5) vf = 128.0f + (vf - 128.0f) * ig;
-                    int val = std::clamp(static_cast<int>(vf + 0.5f), 0, 255);
-                    if (invert_rule) val = 255 - val;
-                    img_lut[v] = static_cast<uint8_t>(((val + 8) / 17) * 17);
+                const int ic = static_cast<int>(style_.image_contrast);
+                if (impl_->img_lut_contrast != ic || impl_->img_lut_invert != invert_rule) {
+                    const float ig = (ic != 5)
+                                         ? (0.65f + (static_cast<float>(std::min(ic, 10)) / 5.0f) * 0.35f)
+                                         : 1.0f;
+                    for (int v = 0; v < 256; ++v) {
+                        float vf = static_cast<float>(v);
+                        if (ic != 5) vf = 128.0f + (vf - 128.0f) * ig;
+                        int val = std::clamp(static_cast<int>(vf + 0.5f), 0, 255);
+                        if (invert_rule) val = 255 - val;
+                        impl_->img_lut[v] = static_cast<uint8_t>(((val + 8) / 17) * 17);
+                    }
+                    impl_->img_lut_contrast = ic;
+                    impl_->img_lut_invert = invert_rule;
                 }
+                const uint8_t* img_lut = impl_->img_lut;
 
                 const int dw = line.image_w;
                 const int dh = line.image_h;
