@@ -1,9 +1,9 @@
 {
   "id": "prayer",
   "name": "Daily Salah",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Hanafi prayer, Jumu'ah, Sehri/Iftar & Hijri calendar for 64 BD Zilas",
   "icon": "mosque",
   "entry": "app.elf",
-  "sha256": "0d6330801840696fc3445fa75e48c9a4bacb44124ead4458810cb77cab799b12"
+  "sha256": "5076f9179ac51ea10cdb2261dcf0ded8da5f1142d3d3064b85b5f0eb2a44e601"
 }

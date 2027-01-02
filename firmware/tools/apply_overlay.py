@@ -1515,6 +1515,15 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "static constexpr uint32_t kWaitMs = 20;",
             1,
         )
+        old_boot_isr = "    if (g_keys_task != nullptr) {\n        vTaskNotifyGiveFromISR(g_keys_task, &hp);\n    }"
+        new_boot_isr = (
+            "    if (g_keys_task != nullptr) {\n"
+            "        vTaskNotifyGiveFromISR(g_keys_task, &hp);\n"
+            "    }\n"
+            "    epd_board_adapter_ioexp_irq_wake_from_isr(&hp);"
+        )
+        if old_boot_isr in txt and "epd_board_adapter_ioexp_irq_wake_from_isr" not in txt:
+            txt = txt.replace(old_boot_isr, new_boot_isr, 1)
         old_keys_wait = "        const bool irq = epd_board_adapter_ioexp_irq_wait(kWaitMs);"
         new_keys_wait = (
             "        bool needs_fast = false;\n"
@@ -1527,7 +1536,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "                }\n"
             "            }\n"
             "        }\n"
-            "        const bool irq = epd_board_adapter_ioexp_irq_wait(needs_fast ? kWaitMs : 1000u);"
+            "        const bool irq = epd_board_adapter_ioexp_irq_wait(needs_fast ? kWaitMs : UINT32_MAX);"
         )
         if old_keys_wait in txt:
             txt = txt.replace(old_keys_wait, new_keys_wait, 1)
@@ -1643,12 +1652,17 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         atxt = accel_cc.read_text(encoding="utf-8")
         atxt = atxt.replace(
             "        ulTaskNotifyTake(pdTRUE, Tracking() ? pdMS_TO_TICKS(rapid ? 50 : 200) : portMAX_DELAY);",
-            "        const uint32_t notif = ulTaskNotifyTake(pdTRUE, Tracking() ? pdMS_TO_TICKS(rapid ? 80 : 250) : portMAX_DELAY);",
+            "        const uint32_t notif = ulTaskNotifyTake(pdTRUE, Tracking() ? pdMS_TO_TICKS(rapid ? 80 : 900) : portMAX_DELAY);",
             1,
         )
         atxt = atxt.replace(
             "        const bool motion = s_subscribe_irq && accel.ReadAndClearAoi1();",
             "        const bool motion = (notif > 0 && s_subscribe_irq) && accel.ReadAndClearAoi1();",
+            1,
+        )
+        atxt = atxt.replace(
+            "    return sampled != 0 && esp_timer_get_time() - sampled <= 500000;",
+            "    return sampled != 0 && esp_timer_get_time() - sampled <= 1500000;",
             1,
         )
         accel_cc.write_text(atxt, encoding="utf-8")
@@ -1913,7 +1927,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "esp_err_t epd_board_adapter_pa_set(bool on);\n"
                 "void epd_board_adapter_pa_set_suppressed(bool suppressed);\n"
                 "esp_err_t epd_board_adapter_bt_rail_set(bool on);\n"
-                "bool epd_board_adapter_bt_rail_is_on(void);",
+                "bool epd_board_adapter_bt_rail_is_on(void);\n"
+                "void epd_board_adapter_ioexp_irq_wake_from_isr(BaseType_t* higher_prio_woken);",
                 1,
             )
             epd_hdr.write_text(txt, encoding="utf-8")
@@ -1952,6 +1967,24 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             )
             # Keep P14 (CFG_PIN_BT_PA_PWR = VOUT) ON at boot: it feeds the EPD PMIC (SY7636A/TPS65185) I2C rail.
             # Standby light sleep cuts & restores P14 dynamically via avocado_s31_standby_sleep_once().
+            txt = txt.replace(
+                "    return xSemaphoreTake(s_ioexp_irq_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;",
+                "    const TickType_t ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);\n"
+                "    return xSemaphoreTake(s_ioexp_irq_sem, ticks) == pdTRUE;\n"
+                "}\n\n"
+                "void epd_board_adapter_ioexp_irq_wake_from_isr(BaseType_t* higher_prio_woken) {\n"
+                "    if (s_ioexp_irq_sem != NULL) {\n"
+                "        BaseType_t dummy = pdFALSE;\n"
+                "        xSemaphoreGiveFromISR(s_ioexp_irq_sem, higher_prio_woken ? higher_prio_woken : &dummy);\n"
+                "    }",
+                1,
+            )
+            txt = txt.replace(
+                "    ESP_LOGE(TAG, \"PMIC power-on failed after 3 retries; restarting\");\n"
+                "    esp_restart();",
+                "    ESP_LOGE(TAG, \"PMIC power-on failed after 3 retries; deferring draw\");",
+                1,
+            )
             epd_c.write_text(txt, encoding="utf-8")
 
     # Lock BT UART1 to the 40 MHz XTAL clock (exact 115200 baud, immune to BBPLL/XTAL_X2/DFS quirks on ESP32-S31)

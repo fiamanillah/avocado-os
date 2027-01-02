@@ -1152,6 +1152,34 @@ int main(int argc, char** argv) {
             lv_refr_now(disp);
             apply_eink_postprocess(hal, 3401);
             save_bmp("build-sim/tasks_preview.bmp", g_disp.eink_argb);
+            auto click_task_btn = [&](const char* needle, const char* out_bmp) {
+                std::vector<lv_obj_t*> st{lv_screen_active()};
+                while (!st.empty()) {
+                    lv_obj_t* o = st.back(); st.pop_back();
+                    if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
+                        lv_obj_t* ch = lv_obj_get_child(o, 0);
+                        const char* txt = ch ? lv_label_get_text(ch) : nullptr;
+                        if (txt && std::strcmp(txt, needle) == 0) {
+                            lv_obj_send_event(o, LV_EVENT_CLICKED, nullptr);
+                            lv_refr_now(disp);
+                            apply_eink_postprocess(hal, 3401);
+                            save_bmp(out_bmp, g_disp.eink_argb);
+                            return true;
+                        }
+                    }
+                    for (uint32_t ci = 0; ci < lv_obj_get_child_count(o); ++ci) {
+                        st.push_back(lv_obj_get_child(o, ci));
+                    }
+                }
+                return false;
+            };
+            click_task_btn("\xEE\x8A\xB9", "build-sim/tasks_cal_preview.bmp");
+            app.open_plugin_store();
+            app.open_plugin_app("tasks");
+            click_task_btn("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2", "build-sim/tasks_menu_preview.bmp");
+            app.open_plugin_store();
+            app.open_plugin_app("tasks");
+            click_task_btn("\xEE\x85\x94", "build-sim/tasks_options_preview.bmp");
             app.open_plugin_store();
         }
         app.open_plugin_app("prayer");

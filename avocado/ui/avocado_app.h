@@ -605,6 +605,7 @@ private:
     bool reader_has_pending_cache_work() const;
     bool chapter_page_has_highlight(int ch, int pg) const;
     void begin_power_off();
+    void finish_wake_from_sleep(bool restore_frontlight);
     void execute_key_action(KeyAction action);
     void stop_transfer_services();
     void stop_transfer_services_async(ScreenId return_screen = ScreenId::Transfer, int return_detail = -1);
@@ -793,6 +794,7 @@ private:
     uint32_t sleep_hw_enter_at_ms_ = 0;
     bool sleep_hw_entered_ = false;
     bool sleep_sd_parked_ = false;
+    bool sleep_restore_bt_tx_ = false;
     uint32_t sd_park_retry_ms_ = 0;
     uint32_t sd_park_fail_streak_ = 0;
     std::string sleep_resume_book_path_;

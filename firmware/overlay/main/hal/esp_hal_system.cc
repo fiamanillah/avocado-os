@@ -435,7 +435,6 @@ void EspHal::power_off() {
         (void)power_hw_power_off_pulse();
         vTaskDelay(pdMS_TO_TICKS(150));
     }
-    PowerPolicy::GetInstance().RequestPowerOff();
     // If PMIC latch didn't drop SYS rail (e.g., on battery with pulse miss), force deep-sleep floor.
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_deep_sleep_start();

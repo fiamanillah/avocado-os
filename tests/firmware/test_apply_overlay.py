@@ -86,9 +86,16 @@ def main() -> int:
         aud_cc = (stage / "main" / "boards" / "common" / "audio" / "audio_codec.cc").read_text(encoding="utf-8")
         assert "if (output_volume_.load() == volume)" in aud_cc
         exp_cc = (stage / "main" / "boards" / "common" / "input" / "buttons" / "io_expander" / "expander_button_input.cc").read_text(encoding="utf-8")
-        assert "needs_fast ? kWaitMs : 1000u" in exp_cc
+        assert "needs_fast ? kWaitMs : UINT32_MAX" in exp_cc
+        assert "epd_board_adapter_ioexp_irq_wake_from_isr" in exp_cc
         acc_cc = (stage / "main" / "boards" / "common" / "sensor" / "sc7a20h" / "accelerometer.cc").read_text(encoding="utf-8")
         assert "(notif > 0 && s_subscribe_irq) && accel.ReadAndClearAoi1()" in acc_cc
+        assert "pdMS_TO_TICKS(rapid ? 80 : 900)" in acc_cc
+        assert "sampled <= 1500000" in acc_cc
+        epd_c = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "panel" / "epd_board_adapter.c").read_text(encoding="utf-8")
+        assert "epd_board_adapter_ioexp_irq_wake_from_isr" in epd_c
+        assert "PMIC power-on failed after 3 retries; deferring draw" in epd_c
+        assert "esp_restart();" not in epd_c
         fl_cc = (stage / "main" / "boards" / "common" / "display" / "frontlight.cc").read_text(encoding="utf-8")
         assert "warmth_ == 0 || warmth_ == 100" in fl_cc and "500000u) / 1000000u" in fl_cc
         ws_h = (stage / "components" / "esp-wifi-connect" / "include" / "wifi_station.h").read_text(encoding="utf-8")
@@ -168,10 +175,13 @@ def main() -> int:
         stop_fn = hal_audio.split("void EspHal::stop_audio_task_only()")[1].split("bool EspHal::start_audio_task()")[0]
         assert "xTaskNotifyGive(th);" in stop_fn, "stop_audio_task_only must wake paused audio_tx_loop"
         assert "while (audio_task_" not in stop_fn, "stop_audio_task_only must not spin unboundedly"
-        pause_fn = hal_audio.split("void EspHal::audio_pause(bool paused)")[1].split("void EspHal::release_codec_if_idle()")[0]
+        pause_fn = hal_audio.split("void EspHal::audio_pause(bool paused)")[1].split("void EspHal::release_codec_if_idle(")[0]
         assert "audio_src_rate_ <= 0" in pause_fn and "start_audio_task()" in pause_fn
+        assert "release_speaker_power_if_idle()" in pause_fn
+        rel_spk_fn = hal_audio.split("void EspHal::release_speaker_power_if_idle()")[1].split("void EspHal::audio_pause(")[0]
+        assert "bt_mode_mu_" in rel_spk_fn and "PowerNeed::LocalPlayback" in rel_spk_fn
         stop_pub = hal_audio.split("void EspHal::audio_stop()")[1].split("void EspHal::set_audio_volume")[0]
-        assert "bt_mode_mu_" in stop_pub and "audio_src_rate_ = 0;" in stop_pub
+        assert "release_speaker_power_if_idle()" in stop_pub and "audio_src_rate_ = 0;" in stop_pub
         rec_start_fn = hal_audio.split("bool EspHal::audio_rec_start(")[1].split("size_t EspHal::audio_rec_read_pcm")[0]
         assert "audio_stop();" in rec_start_fn and "stop_audio_task_only();" not in rec_start_fn
 

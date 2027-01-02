@@ -61,6 +61,10 @@ void EspHal::audio_tx_loop() {
             } else {
                 last_sample = 0;
             }
+            if (!rec_active_.load(std::memory_order_acquire)) {
+                release_codec_if_idle(/*ignore_audio_task=*/true);
+            }
+            applied_vol = -1;
             primed = false;
             prime_waits = 0;
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -476,6 +480,15 @@ void EspHal::audio_clear_queue() {
     audio_fade_in_rem_.store(96, std::memory_order_relaxed);
 }
 
+void EspHal::release_speaker_power_if_idle() {
+    std::lock_guard<std::recursive_mutex> bmlk(bt_mode_mu_);
+    if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Speaker) {
+        PowerPolicy::GetInstance().Release(PowerNeed::LocalPlayback);
+        PowerPolicy::GetInstance().Release(PowerNeed::StandbyInhibit);
+        bt_mode_.store(BtAudioMode::Off, std::memory_order_release);
+    }
+}
+
 void EspHal::audio_pause(bool paused) {
     audio_paused_.store(paused, std::memory_order_relaxed);
     if (paused) {
@@ -485,6 +498,7 @@ void EspHal::audio_pause(bool paused) {
                 xTaskNotifyGive(th);
             }
         }
+        release_speaker_power_if_idle();
         return;
     }
     if (audio_src_rate_ <= 0) return;
@@ -503,14 +517,16 @@ void EspHal::audio_pause(bool paused) {
     }
 }
 
-void EspHal::release_codec_if_idle() {
+void EspHal::release_codec_if_idle(bool ignore_audio_task) {
     std::lock_guard<std::mutex> clk(codec_hw_mu_);
-    if (rec_active_.load(std::memory_order_acquire) || audio_task_.load(std::memory_order_acquire) != nullptr ||
-        rec_task_.load(std::memory_order_acquire) != nullptr) {
+    if (rec_active_.load(std::memory_order_acquire) || rec_task_.load(std::memory_order_acquire) != nullptr ||
+        (!ignore_audio_task && audio_task_.load(std::memory_order_acquire) != nullptr)) {
         return;
     }
     if (auto* codec = BluetoothAudio_GetCodec()) {
-        codec->ReleaseHardware();
+        if (codec->HardwareReady()) {
+            codec->ReleaseHardware();
+        }
     }
 }
 
@@ -522,12 +538,7 @@ void EspHal::audio_stop() {
         release_codec_if_idle();
     }
     // Keep BT chip mode alive (do NOT send AT+MODE=4!); only release idle power holds.
-    std::lock_guard<std::recursive_mutex> bmlk(bt_mode_mu_);
-    if (bt_mode_.load(std::memory_order_acquire) == BtAudioMode::Speaker) {
-        PowerPolicy::GetInstance().Release(PowerNeed::LocalPlayback);
-        PowerPolicy::GetInstance().Release(PowerNeed::StandbyInhibit);
-        bt_mode_.store(BtAudioMode::Off, std::memory_order_release);
-    }
+    release_speaker_power_if_idle();
 }
 
 void EspHal::set_audio_volume(uint8_t pct) {

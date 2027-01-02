@@ -254,7 +254,8 @@ private:
     mutable std::mutex battery_mu_;
 
     void restore_or_seed_rtc();
-    void release_codec_if_idle();
+    void release_codec_if_idle(bool ignore_audio_task = false);
+    void release_speaker_power_if_idle();
 
     // Bounded flat PCM playback ring buffer for smooth background I2S streaming
     mutable std::mutex audio_mu_;

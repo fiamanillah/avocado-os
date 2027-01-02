@@ -159,28 +159,11 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 const ScreenId target = sleep_is_preview_
                                             ? ScreenId::LockScreenSettings
                                             : (prev_screen_ == ScreenId::Sleep ? ScreenId::Home : prev_screen_);
-                // Always restore SD + fonts before rendering the resumed screen/book!
-                if (sleep_hw_entered_ || sleep_sd_parked_) {
-                    hal_.exit_sleep();
-                    sleep_hw_entered_ = false;
-                }
                 const bool was_sd_parked = sleep_sd_parked_;
                 std::string resume_book = std::move(sleep_resume_book_path_);
-                sleep_resume_book_path_.clear();
-                sleep_sd_parked_ = false;
-                sd_park_retry_ms_ = 0;
-                sd_park_fail_streak_ = 0;
-                sleep_is_preview_ = false;
-                sleep_is_poweroff_ = false;
-                sleep_hw_enter_pending_ = false;
-                fl_idle_dimmed_ = false;
-                last_bat_poll_ms_ = 0;
+                // Always restore SD + fonts before rendering the resumed screen/book; defer frontlight until after paint.
+                finish_wake_from_sleep(/*restore_frontlight=*/false);
                 bool opened_book = false;
-                if (was_sd_parked) {
-                    reload_icon_fonts();
-                    reload_ui_fonts();
-                    dict_attempted_ = false;
-                }
                 if (target == ScreenId::Reader && book_.is_suspended_for_sleep() &&
                     book_.resume_from_sleep() && (resume_book.empty() || book_.meta().path == resume_book)) {
                     const int want_h = std::max(320, reader_view_h() - reader_top_bar_h() - reader_footer_bar_h());
@@ -202,6 +185,7 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                 hal_.set_touch_locked(false);
                 cfg_.touch_locked = false;
                 hal_.set_display_frozen(false);
+                // Stagger frontlight LED boost after wake paint + display unfreeze to reduce rail droop.
                 hal_.set_frontlight(cfg_.frontlight);
                 // Drain any delayed button release/click from the waking press and refresh guard after SD/font restore.
                 hal_.drain_wakeup_keys();
@@ -222,7 +206,10 @@ void AvocadoApp::execute_key_action(KeyAction action) {
                     hal_.set_ble_pager_enabled(false);
                 }
                 if (!audio_player_.state().playing && hal_.bt_audio_mode() != BtAudioMode::Off) {
+                    sleep_restore_bt_tx_ = (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx);
                     hal_.set_bt_audio_mode(BtAudioMode::Off);  // AT+MODE=4 sleep
+                } else {
+                    sleep_restore_bt_tx_ = false;
                 }
                 prev_screen_ = screen_;
                 sleep_is_preview_ = false;
@@ -693,30 +680,9 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         sleep_entered_ms_ = last_tick_ms_;
         // Always turn frontlight OFF on Lock Screen without mutating saved cfg_.frontlight
         hal_.set_frontlight(FrontlightState{false, cfg_.frontlight.brightness, cfg_.frontlight.warmth});
-    } else {
-        sleep_entered_ms_ = 0;
-        if (old_screen == ScreenId::Sleep) {
-            if (sleep_hw_entered_ || sleep_sd_parked_) {
-                hal_.exit_sleep();
-                sleep_hw_entered_ = false;
-            }
-            if (sleep_sd_parked_) {
-                sleep_sd_parked_ = false;
-                reload_icon_fonts();
-                reload_ui_fonts();
-                dict_attempted_ = false;
-            }
-            sd_park_retry_ms_ = 0;
-            sd_park_fail_streak_ = 0;
-            sleep_resume_book_path_.clear();
-            sleep_is_preview_ = false;
-            sleep_hw_enter_pending_ = false;
-            fl_idle_dimmed_ = false;
-            face_down_since_ms_ = 0;
-            last_face_down_poll_ms_ = 0;
-            last_bat_poll_ms_ = 0;
-            hal_.set_frontlight(cfg_.frontlight);
-        }
+    } else if (old_screen == ScreenId::Sleep &&
+               (sleep_hw_entered_ || sleep_sd_parked_ || sleep_entered_ms_ != 0)) {
+        finish_wake_from_sleep(/*restore_frontlight=*/true);
     }
     if (detail_index >= 0) settings_detail_ = detail_index;
     static const char* kScrNames[] = {

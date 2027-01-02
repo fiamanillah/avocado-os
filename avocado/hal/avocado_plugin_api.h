@@ -30,6 +30,8 @@ enum {
     AVOCADO_BTN_NORMAL = 0,
     AVOCADO_BTN_SOLID = 1,
     AVOCADO_BTN_BOLD = 2,
+    AVOCADO_BTN_DOTTED = 3,
+    AVOCADO_BTN_TRANSP = 4,
 };
 
 typedef struct avocado_plugin_api {

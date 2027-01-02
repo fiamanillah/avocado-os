@@ -375,15 +375,40 @@ static void test_calculator_plugin_layout_and_math() {
 
 static void test_tasks_plugin_sorting_icons_and_limit() {
     MockHost host;
+    host.rtc_year = 2027;
+    host.rtc_month = 1;
+    host.rtc_day = 2;
     host.init(584, 920);
     char* argv_ptr[1] = {reinterpret_cast<char*>(&host.api)};
 
-    // Seed with 1 Done and 1 Open; All tab sorts Open tasks BEFORE Done tasks
+    // 0. First launch on empty SD seeds demo items in RAM without writing SD card until mutated
+    host.storage.clear();
+    host.save_calls = 0;
+    TEST_CHECK(plugin_tasks::tasks_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.save_calls == 0);
+    TEST_CHECK(host.has_text("Daily Tasks"));
+    TEST_CHECK(host.has_text("1 / 2 done (50%)"));
+
+    // Task rows render with subtle dotted card styling (AVOCADO_BTN_DOTTED)
+    bool has_dotted_card = false;
+    for (const auto& w : host.widgets) {
+        if (w.is_button && w.btn_style == AVOCADO_BTN_DOTTED) has_dotted_card = true;
+    }
+    TEST_CHECK(has_dotted_card);
+
+    // 1. Legacy v1.x "<done>\t<title>" lines migrate safely into Inbox with zero data loss
+    host.init(584, 920);
+    host.rtc_year = 2027; host.rtc_month = 1; host.rtc_day = 2;
     host.storage = "0\tOpen task newer\n1\tCompleted earlier\n";
     TEST_CHECK(plugin_tasks::tasks_app_main(1, argv_ptr) == 0);
-    TEST_CHECK(host.has_text("1 open"));
-    TEST_CHECK(host.has_text("1 done"));
+    TEST_CHECK(host.tick_cb == nullptr); // Zero idle wakeups
+    TEST_CHECK(host.has_text("Sat, 2 Jan 2027"));
+    TEST_CHECK(host.has_text("Inbox (2)"));
+    TEST_CHECK(host.has_text("Today (0)"));
+    TEST_CHECK(host.has_text("All (2)"));
 
+    // Switch to Inbox tab: Open task renders before Done task
+    TEST_CHECK(host.click_button_text("Inbox (2)"));
     int open_y = -1;
     int done_y = -1;
     bool has_lg_icon = false;
@@ -395,49 +420,131 @@ static void test_tasks_plugin_sorting_icons_and_limit() {
     TEST_CHECK(has_lg_icon);
     TEST_CHECK(open_y >= 0 && done_y > open_y);
 
-    // Add a new task and verify it renders before existing Done tasks
-    TEST_CHECK(host.click_button_text("+ New Task"));
+    // Move open Inbox tasks -> Today & add a new Today task via + icon button
+    TEST_CHECK(host.click_button_text("Move Open -> Today"));
+    TEST_CHECK(host.has_text("Today (1)"));
+    TEST_CHECK(host.click_button_text("\xEE\x84\xBD")); // plus icon
     TEST_CHECK(host.prompt_opened && host.prompt_cb != nullptr);
     host.prompt_cb(host.prompt_ctx, "Buy E-Ink Stylus");
-    TEST_CHECK(host.has_text("2 open"));
+    TEST_CHECK(host.has_text("Today (2)"));
+    TEST_CHECK(host.has_text("0 / 2 done (0%)"));
 
-    // Toggle open task in-place without rebuilding all list widgets
-    const size_t twcnt = host.widgets.size();
+    // Toggling an open task re-sorts it immediately into the Done group below open tasks
     TEST_CHECK(host.click_button_text("Open task newer"));
-    TEST_CHECK(host.widgets.size() == twcnt);
-    TEST_CHECK(host.has_text("1 open"));
-    TEST_CHECK(host.has_text("2 done"));
+    TEST_CHECK(host.has_text("\xEE\x86\x8E")); // trash icon clear-done appears
+    TEST_CHECK(host.has_text("1 / 2 done (50%)"));
+    int open2_y = -1, done2_y = -1;
+    for (const auto& w : host.widgets) {
+        if (w.is_button && w.text == "Buy E-Ink Stylus") open2_y = w.y;
+        if (w.is_button && w.text == "Open task newer") done2_y = w.y;
+    }
+    TEST_CHECK(open2_y >= 0 && done2_y > open2_y);
 
-    // Filtered Open tab must immediately remove a newly checked task on toggle
-    TEST_CHECK(host.click_button_text("Open (1)"));
+    // Filter pill cycles Filter: All -> Open only -> Done only
+    TEST_CHECK(host.click_button_text("Filter: All"));
+    TEST_CHECK(host.has_text("Open only"));
     TEST_CHECK(host.has_text("Buy E-Ink Stylus"));
     TEST_CHECK(host.click_button_text("Buy E-Ink Stylus"));
-    TEST_CHECK(host.has_text("0 open"));
     TEST_CHECK(!host.has_text("Buy E-Ink Stylus"));
+    TEST_CHECK(host.has_text("2 / 2 done (100%)"));
 
-    // Verify MAX_TASKS (80) loads and enforces polite status banner instead of silent no-op
-    std::string full_tsv;
-    for (int i = 0; i < 80; ++i) {
-        full_tsv += (i == 79 ? "1\t" : "0\t");
-        full_tsv += "Task item " + std::to_string(i) + "\n";
-    }
-    host.storage = full_tsv;
+    // Streak and Calendar "ok" mark survive trash-icon Clear Done
+    TEST_CHECK(host.click_button_text("Open only")); // -> Done only
+    TEST_CHECK(host.click_button_text("Done only")); // -> Filter: All
+    TEST_CHECK(host.click_button_text("\xEE\x86\x8E")); // trash icon clears Done
+    TEST_CHECK(host.has_text("2 / 2 done (100%)"));
+    TEST_CHECK(host.has_text("1d"));
+
+    // 2. Per-task "..." Options view: Low/Medium/Urgent Priority, Repeat, Schedule Date
+    TEST_CHECK(host.click_button_text("\xEE\x84\xBD"));
+    host.prompt_cb(host.prompt_ctx, "Morning review");
+    TEST_CHECK(host.click_button_text("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"));
+    TEST_CHECK(host.has_text("Task Options"));
+    TEST_CHECK(host.has_text("PRIORITY"));
+    TEST_CHECK(host.click_button_text("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2 Urgent"));
+    TEST_CHECK(host.click_button_text("Daily"));
+    TEST_CHECK(host.click_button_text("Tomorrow"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88")); // arrow-left back icon
+    TEST_CHECK(host.click_button_text("All (2)"));
+    TEST_CHECK(host.has_text("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2 Urgent"));
+    TEST_CHECK(host.has_text("Daily"));
+    TEST_CHECK(host.has_text("Tomorrow"));
+
+    // 3. Calendar view: shows "ok" on Jan 2 and dots "•" on Jan 3, does not save on browse
+    const int saves_before_cal = host.save_calls;
+    TEST_CHECK(host.click_button_text("\xEE\x8A\xB9"));
+    TEST_CHECK(host.save_calls == saves_before_cal);
+    TEST_CHECK(host.has_text("January 2027"));
+    TEST_CHECK(host.has_text("2\nok"));
+    TEST_CHECK(host.has_text("3\n\xE2\x80\xA2"));
+    TEST_CHECK(host.click_button_contains("3\n\xE2\x80\xA2"));
+    TEST_CHECK(host.has_text("Sun, 3 Jan 2027"));
+    TEST_CHECK(host.click_button_text("Open Day"));
+    TEST_CHECK(host.has_text("Morning review"));
+    TEST_CHECK(host.click_button_text("Today"));
+
+    // 4. Settings & uncompleted repeating habit advances across midnight even when opt_rollover == 0
+    TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
+    TEST_CHECK(host.has_text("Task Settings"));
+    TEST_CHECK(host.has_text("DEFAULT PRIORITY"));
+    TEST_CHECK(host.click_button_text("Monday"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
+
     host.init(584, 920);
+    host.rtc_year = 2027; host.rtc_month = 1; host.rtc_day = 2;
+    host.storage = "S\t0\t0\t1\t0\t2\t5\n" // opt_rollover = 0
+                   "T\t0\t20270101\t2\t0\tStay on yesterday\n"
+                   "T\t0\t20270101\t1\t1\tMissed daily habit\n"
+                   "H\t20270101\t0\t2\n";
+    argv_ptr[0] = reinterpret_cast<char*>(&host.api);
+    TEST_CHECK(plugin_tasks::tasks_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(!host.has_text("Stay on yesterday")); // stayed on Jan 1
+    TEST_CHECK(host.has_text("Missed daily habit")); // repeating habit advanced to Today
+
+    // Jump Today after midnight rollover
+    host.rtc_day = 3;
+    TEST_CHECK(host.click_button_text("\xEE\x81\xAE")); // step back to Jan 1 -> shows Today button
+    TEST_CHECK(host.click_button_text("Today"));
+    TEST_CHECK(host.has_text("Sun, 3 Jan 2027"));
+    TEST_CHECK(host.has_text("Missed daily habit"));
+
+    // 5. Compact landscape layout (800x500) & MAX_TASKS (120) serialization ceiling <= 14336 B
+    std::string full_tsv = "S\t0\t1\t0\t0\t1\t10\n";
+    for (int i = 0; i < 120; ++i) {
+        full_tsv += (i == 119 ? "T\t1\t20270102\t3\t0\t" : "T\t0\t20270102\t2\t0\t");
+        full_tsv += "Task item number " + std::to_string(i) + " with extra details\n";
+    }
+    host.init(800, 500);
+    host.rtc_year = 2027; host.rtc_month = 1; host.rtc_day = 2;
     host.storage = full_tsv;
     argv_ptr[0] = reinterpret_cast<char*>(&host.api);
     TEST_CHECK(plugin_tasks::tasks_app_main(1, argv_ptr) == 0);
-    TEST_CHECK(host.has_text("79 open"));
+    TEST_CHECK(host.has_text("1 / 120 done"));
     TEST_CHECK(host.has_text("Page 1 /"));
     host.prompt_opened = false;
-    TEST_CHECK(host.click_button_text("+ New Task"));
+    TEST_CHECK(host.click_button_text("\xEE\x84\xBD"));
     TEST_CHECK(!host.prompt_opened);
-    TEST_CHECK(host.has_text("Task limit (80) reached"));
+    TEST_CHECK(host.has_text("Task limit (120) reached"));
 
-    // Clearing Done frees 1 slot and allows adding again
-    TEST_CHECK(host.click_button_text("Clear Done"));
-    TEST_CHECK(!host.has_text("Task limit (80) reached"));
-    TEST_CHECK(host.click_button_text("+ New Task"));
+    TEST_CHECK(host.click_button_text("\xEE\x86\x8E")); // clear done
+    TEST_CHECK(host.storage.size() <= 14336u);
+    TEST_CHECK(!host.has_text("Task limit (120) reached"));
+    TEST_CHECK(host.click_button_text("\xEE\x84\xBD"));
     TEST_CHECK(host.prompt_opened);
+
+    // 6. Rollover decrements yesterday's incomplete history & weekly recurrence advances O(1) across years
+    host.init(584, 920);
+    host.rtc_year = 2029; host.rtc_month = 1; host.rtc_day = 15; // Monday
+    host.storage = "S\t0\t1\t0\t0\t1\t0\n"
+                   "T\t0\t20270101\t2\t0\tRolled forward task\n"
+                   "T\t1\t20270101\t2\t0\tCompleted yesterday\n"
+                   "T\t0\t20270101\t1\t3\tWeekly multi-year jump\n" // Fri 2027-01-01 -> Fri 2029-01-19
+                   "H\t20270101\t1\t2\n";
+    argv_ptr[0] = reinterpret_cast<char*>(&host.api);
+    TEST_CHECK(plugin_tasks::tasks_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("Rolled forward task"));
+    TEST_CHECK(host.storage.find("H\t20270101\t1\t1\n") != std::string::npos);
+    TEST_CHECK(host.storage.find("T\t0\t20290119\t1\t3\tWeekly multi-year jump\n") != std::string::npos);
 }
 
 static void test_prayer_plugin_calc_csv_and_tracker() {
@@ -543,7 +650,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.has_text("TIME FORMAT"));
     TEST_CHECK(host.click_button_text("Astronomical only"));
     TEST_CHECK(host.click_button_text("With safety margin"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.has_text("15:47"));
 
     // Switch Zila via 2-tap Division -> Zila picker (Sylhet)
@@ -568,7 +675,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.click_button_text("Use built-in math"));
     TEST_CHECK(host.has_text("Built-in solar calculation"));
     TEST_CHECK(host.click_button_text("Use SD card CSV"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(!host.has_text("CSV to SD card"));
     TEST_CHECK(host.has_text("15:46"));  // overridden from downloaded SD CSV
 
@@ -597,9 +704,9 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.has_text("+20m"));
     TEST_CHECK(host.click_button_text("+5", 5));  // Jumu'ah row (+60m -> +65m)
     TEST_CHECK(host.has_text("+65m"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.has_text("Settings"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.has_text("12:03 PM"));
     TEST_CHECK(host.has_text("4:07 PM"));  // Jan 2 math 3:47 PM + 20m Jamat offset
 
@@ -611,8 +718,8 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
     TEST_CHECK(host.click_button_contains("Jamat offsets"));
     TEST_CHECK(host.click_button_contains("Reset defaults"));
-    TEST_CHECK(host.click_button_text("< Back"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.has_text("4:02 PM"));  // restored default +15m offset
 
     host.rtc_year = 2020;  // unsynced RTC must not wipe today's checkmarks
@@ -633,12 +740,15 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     host.rtc_day = 1;
     host.rtc_hour = 14;
     host.rtc_min = 0;
-    host.init(684, 560);  // compact landscape mode
+    host.init(684, 500);  // compact landscape mode on Friday (all 6 rows fit within h=500!)
     TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
     TEST_CHECK(host.has_text("3:49 PM"));
+    for (const auto& w : host.widgets) {
+        TEST_CHECK(w.y + w.h <= 500);
+    }
     TEST_CHECK(host.click_button_text("Dhaka"));
     TEST_CHECK(host.has_text("Tangail"));  // all 13 Dhaka districts fit in landscape
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.click_button_text("\xEE\x85\x94"));
     TEST_CHECK(host.click_button_text("Clear today's checkmarks"));
     TEST_CHECK(host.storage.find("\t20270101\t0\t") != std::string::npos);
@@ -646,7 +756,7 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     // Async download_sd_file (rc == 0) polls via tick_cb and updates Settings on completion
     host.async_dl_polls = 2;
     host.sd_files.erase("data/dhaka.csv");
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.click_button_text("Dhaka"));
     TEST_CHECK(host.click_button_text("Sylhet", 0));
     TEST_CHECK(host.click_button_text("Sylhet", 1));
@@ -662,22 +772,22 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     TEST_CHECK(host.has_text("Saved Dhaka CSV to SD card"));
     TEST_CHECK(host.has_text("Downloaded district CSV"));
 
-    // Stepper 0m floor, in-place label updates without SD writes until leave, and mid-download Zila switch
+    // Jamat stepper saves immediately on edit (no OS Back data loss) & preserves in-place label updates
     TEST_CHECK(host.click_button_contains("Jamat offsets"));
     const size_t jwcnt = host.widgets.size();
     const int jsave_before = host.save_calls;
     TEST_CHECK(host.click_button_text("-5", 3));  // Maghrib +5m -> +0m
     TEST_CHECK(host.widgets.size() == jwcnt);
-    TEST_CHECK(host.save_calls == jsave_before);
+    TEST_CHECK(host.save_calls == jsave_before + 1);
     TEST_CHECK(host.click_button_text("-5", 3));  // clamped at +0m
     TEST_CHECK(host.has_text("+0m"));
     TEST_CHECK(host.click_button_contains("Reset defaults"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
 
     host.async_dl_polls = 2;
     host.sd_files.erase("data/dhaka.csv");
     TEST_CHECK(host.click_button_contains("timetable"));
-    TEST_CHECK(host.click_button_text("< Back"));
+    TEST_CHECK(host.click_button_text("\xEE\x81\x88"));
     TEST_CHECK(host.click_button_text("Dhaka"));
     TEST_CHECK(host.click_button_text("Sylhet", 0));
     TEST_CHECK(host.click_button_text("Sylhet", 1));
@@ -752,11 +862,31 @@ static void test_prayer_plugin_calc_csv_and_tracker() {
     plugin_prayer::pr_compute_next_event_ex(735, winter_mins, 322, early_j_offs, 1, 1, &ns, &rem, &ij, &it);
     TEST_CHECK(ns == 6 && ij == 1 && rem == 13);  // 12:15 Fri -> Jumu'ah 12:28 before Dhuhr 12:48
 
-    // Range-reduced pr_sqrt stays accurate across extreme magnitudes
-    const double sq_tiny = plugin_prayer::pr_sqrt(1e-8);
-    const double sq_big = plugin_prayer::pr_sqrt(1e12);
-    TEST_CHECK(std::abs(sq_tiny - 1e-4) < 1e-12);
-    TEST_CHECK(std::abs(sq_big - 1e6) < 1e-6);
+    // Range-reduced float pr_sqrt stays accurate across extreme magnitudes
+    const float sq_tiny = plugin_prayer::pr_sqrt(1e-8f);
+    const float sq_big = plugin_prayer::pr_sqrt(1e12f);
+    TEST_CHECK(std::abs(sq_tiny - 1e-4f) < 1e-8f);
+    TEST_CHECK(std::abs(sq_big - 1e6f) < 1.0f);
+
+    // Passive idle countdown throttles EPD redraws after 5 untouched ticks when rem > 10m
+    host.init(584, 920);
+    host.storage.clear();
+    host.sd_files.clear();
+    host.rtc_year = 2027; host.rtc_month = 1; host.rtc_day = 1;
+    host.rtc_hour = 15; host.rtc_min = 0;
+    TEST_CHECK(plugin_prayer::prayer_app_main(1, argv_ptr) == 0);
+    TEST_CHECK(host.has_text("in 47m"));
+    for (int m = 1; m <= 5; ++m) {
+        host.rtc_min = m;
+        host.tick_cb(host.tick_ctx);
+    }
+    TEST_CHECK(host.has_text("in 42m"));
+    host.rtc_min = 6; // idle_cd_ticks == 6 > 5, min 6 % 5 != 0 -> skips EPD redraw, still holds "in 42m"
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("in 42m"));
+    host.rtc_min = 10; // min 10 % 5 == 0 -> resumes redraw cleanly
+    host.tick_cb(host.tick_ctx);
+    TEST_CHECK(host.has_text("in 37m"));
 
     // Toggle fast-path must surface SD save errors and roll view date across midnight
     host.init(584, 920);

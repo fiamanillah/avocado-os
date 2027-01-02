@@ -217,6 +217,42 @@ void AvocadoApp::save_config_now() {
     }
 }
 
+void AvocadoApp::finish_wake_from_sleep(bool restore_frontlight) {
+    sleep_entered_ms_ = 0;
+    const bool was_sd_parked = sleep_sd_parked_;
+    if (sleep_hw_entered_ || sleep_sd_parked_) {
+        hal_.exit_sleep();
+        sleep_hw_entered_ = false;
+    }
+    if (was_sd_parked) {
+        sleep_sd_parked_ = false;
+        reload_icon_fonts();
+        reload_ui_fonts();
+        dict_attempted_ = false;
+    }
+    sd_park_retry_ms_ = 0;
+    sd_park_fail_streak_ = 0;
+    sleep_resume_book_path_.clear();
+    sleep_is_preview_ = false;
+    sleep_is_poweroff_ = false;
+    poweroff_pending_ = false;
+    hal_.set_preserve_sleep_on_poweroff(false);
+    sleep_hw_enter_pending_ = false;
+    fl_idle_dimmed_ = false;
+    face_down_since_ms_ = 0;
+    last_face_down_poll_ms_ = 0;
+    last_bat_poll_ms_ = 0;
+    if (sleep_restore_bt_tx_) {
+        sleep_restore_bt_tx_ = false;
+        if (!audio_player_.state().playing && hal_.bt_audio_mode() == BtAudioMode::Off) {
+            hal_.set_bt_audio_mode(BtAudioMode::HeadphonesTx);
+        }
+    }
+    if (restore_frontlight) {
+        hal_.set_frontlight(cfg_.frontlight);
+    }
+}
+
 void AvocadoApp::begin_power_off() {
     if (poweroff_pending_) return;
     recorder_.stop_all();
@@ -505,6 +541,8 @@ void AvocadoApp::tick(uint32_t now_ms) {
         const uint32_t elapsed = (now_ms >= poweroff_requested_ms_) ? (now_ms - poweroff_requested_ms_) : 0u;
         if (elapsed >= 350u && (!hal_.epd_busy() || elapsed >= 4000u)) {
             poweroff_pending_ = false;
+            release_all_sd_handles(/*suspend_book_only=*/false);
+            (void)hal_.park_sd_for_sleep();
             hal_.power_off();
         }
         return;
@@ -575,7 +613,7 @@ void AvocadoApp::tick(uint32_t now_ms) {
                                sleep_entered_ms_ > 0 && now_ms > sleep_entered_ms_);
     bool sleep_on_battery = false;
     if (sleep_active) {
-        if (last_bat_poll_ms_ == 0 || now_ms - last_bat_poll_ms_ >= 30000u) {
+        if (last_bat_poll_ms_ == 0 || now_ms - last_bat_poll_ms_ >= 90000u) {
             last_bat_poll_ms_ = now_ms;
             last_bat_charging_ = hal_.get_battery().charging;
         }
@@ -625,8 +663,12 @@ void AvocadoApp::tick(uint32_t now_ms) {
             release_all_sd_handles(/*suspend_book_only=*/true);
             if (!hal_.park_sd_for_sleep()) {
                 ++sd_park_fail_streak_;
-                const uint32_t shift = std::min<uint32_t>(sd_park_fail_streak_ - 1u, 3u);
-                sd_park_retry_ms_ = now_ms + std::min<uint32_t>(30000u, 5000u << shift);
+                if (sd_park_fail_streak_ >= 3u) {
+                    sd_park_retry_ms_ = UINT32_MAX;
+                } else {
+                    const uint32_t shift = sd_park_fail_streak_ - 1u;
+                    sd_park_retry_ms_ = now_ms + (5000u << shift);
+                }
                 detach_all_ui_for_font_swap();
                 reload_icon_fonts();
                 reload_ui_fonts();
@@ -1013,13 +1055,19 @@ void AvocadoApp::tick(uint32_t now_ms) {
                 if (preloaded_chapter_idx_ != next_ch) {
                     preloaded_chapter_paras_.clear();
                     preloaded_chapter_page0_ready_ = false;
+                    preloaded_chapter_pages_.clear();
                     renderer_.clear_preloaded_chapter();
-                    if (book_.load_chapter(next_ch, preloaded_chapter_paras_)) {
+                    if (!book_.load_chapter(next_ch, preloaded_chapter_paras_) ||
+                        preloaded_chapter_paras_.empty()) {
+                        preloaded_chapter_idx_ = next_ch;
+                        preloaded_chapter_page0_ready_ = true;
+                    } else {
                         preloaded_chapter_idx_ = next_ch;
                     }
                 } else if (!preloaded_chapter_page0_ready_) {
-                    if (renderer_.preload_chapter_first_page(preloaded_chapter_paras_, preloaded_chapter_pages_)) {
-                        preloaded_chapter_page0_ready_ = true;
+                    preloaded_chapter_page0_ready_ = true;
+                    if (!renderer_.preload_chapter_first_page(preloaded_chapter_paras_, preloaded_chapter_pages_)) {
+                        preloaded_chapter_pages_.clear();
                     }
                 } else if (!preloaded_chapter_pages_.empty() &&
                            find_page_cache_slot(next_ch, 0) < 0 &&
@@ -1065,6 +1113,9 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
     if (hal_.input_pending()) return 10u;
     if (poweroff_pending_) return 20u;
     if (screen_ == ScreenId::Sleep && sleep_hw_entered_ && !audio_player_.state().playing) {
+        if (!sleep_sd_parked_ && sd_park_retry_ms_ == UINT32_MAX) {
+            return 30000u;
+        }
         if (!sleep_sd_parked_ && sd_park_retry_ms_ > last_tick_ms_) {
             return std::clamp<uint32_t>(sd_park_retry_ms_ - last_tick_ms_, 200u, 30000u);
         }
@@ -1073,8 +1124,9 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
             if (el < 15000u) {
                 return std::clamp<uint32_t>(15000u - el, 200u, 5000u);
             }
+            return 30000u;
         }
-        return sleep_sd_parked_ ? 30000u : 200u;
+        return sleep_sd_parked_ ? 30000u : 1000u;
     }
     if (!hal_.epd_busy() && !hal_.input_pending() && reader_has_pending_cache_work()) return 15u;
     const bool cover_ready = cover_ready_flag_.load(std::memory_order_relaxed);

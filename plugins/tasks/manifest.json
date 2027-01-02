@@ -1,9 +1,9 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "1.3.1",
-  "description": "Simple task checklist",
+  "version": "2.0.0",
+  "description": "Daily tasks, calendar & streak tracker",
   "icon": "tasks",
   "entry": "app.elf",
-  "sha256": "01353f5c9af5762a68ac901da1b044d7e9aa3758306975262e9c036d17de2dff"
+  "sha256": "276e7546e2e080713c105658efd5e64858e2221fbf0ea1041e6de1f307492c58"
 }

@@ -1919,6 +1919,11 @@ static void test_sleep_sd_park_failure_resumes_book() {
     app.tick(500);
     app.tick(16000);
     TEST_CHECK(hal.sd_park_calls >= 1);
+    // Repeated SD park failures cap retry streak and return 30s deep idle rather than spinning at 200ms
+    app.tick(22000);
+    app.tick(33000);
+    TEST_CHECK(hal.sd_park_calls == 3);
+    TEST_CHECK(app.suggested_idle_ms() == 30000u);
 
     app.on_key(avocado::HardwareKey::Power, avocado::KeyPressType::Short);
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);

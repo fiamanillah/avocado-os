@@ -8,15 +8,15 @@
  * + Kuwaiti tabular Hijri date + 2 KB streaming SD CSV matcher (zero libm/malloc).
  */
 
-#define PR_PI      3.14159265358979323846
-#define PR_HALF_PI 1.57079632679489661923
-#define PR_TWO_PI  6.28318530717958647692
-#define PR_D2R     0.01745329251994329577
-#define PR_R2D     57.2957795130823208768
+#define PR_PI      3.14159265f
+#define PR_HALF_PI 1.57079633f
+#define PR_TWO_PI  6.28318531f
+#define PR_D2R     0.01745329f
+#define PR_R2D     57.2957795f
 
-static inline double pr_abs(double x) { return (x < 0.0) ? -x : x; }
+static inline float pr_abs(float x) { return (x < 0.0f) ? -x : x; }
 
-static inline double pr_clamp(double x, double lo, double hi) {
+static inline float pr_clamp(float x, float lo, float hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
@@ -28,80 +28,80 @@ static inline double pr_fix_deg(double d) {
     return r;
 }
 
-static inline double pr_sqrt(double x) {
-    if (x <= 0.0) return 0.0;
-    double scale = 1.0;
-    while (x < 0.25) { x *= 4.0; scale *= 0.5; }
-    while (x >= 4.0) { x *= 0.25; scale *= 2.0; }
-    double g = 0.5 * (x + 1.0);
-    for (int i = 0; i < 6; ++i) {
-        g = 0.5 * (g + x / g);
+static inline float pr_sqrt(float x) {
+    if (x <= 0.0f) return 0.0f;
+    float scale = 1.0f;
+    while (x < 0.25f) { x *= 4.0f; scale *= 0.5f; }
+    while (x >= 4.0f) { x *= 0.25f; scale *= 2.0f; }
+    float g = 0.5f * (x + 1.0f);
+    for (int i = 0; i < 5; ++i) {
+        g = 0.5f * (g + x / g);
     }
     return g * scale;
 }
 
-static inline double pr_sin_rad(double r) {
-    double k = (double)(int)(r / PR_TWO_PI + (r >= 0.0 ? 0.5 : -0.5));
-    double x = r - k * PR_TWO_PI;
+static inline float pr_sin_rad(float r) {
+    float k = (float)(int)(r / PR_TWO_PI + (r >= 0.0f ? 0.5f : -0.5f));
+    float x = r - k * PR_TWO_PI;
     int neg = 0;
-    if (x < 0.0) {
+    if (x < 0.0f) {
         x = -x;
         neg = 1;
     }
     if (x > PR_HALF_PI) x = PR_PI - x;
-    double x2 = x * x;
-    double s = x * (1.0 - (x2 / 6.0) * (1.0 - (x2 / 20.0) *
-               (1.0 - (x2 / 42.0) * (1.0 - (x2 / 72.0) * (1.0 - x2 / 110.0)))));
+    float x2 = x * x;
+    float s = x * (1.0f - (x2 / 6.0f) * (1.0f - (x2 / 20.0f) *
+              (1.0f - (x2 / 42.0f) * (1.0f - (x2 / 72.0f) * (1.0f - x2 / 110.0f)))));
     return neg ? -s : s;
 }
 
-static inline double pr_cos_rad(double r) { return pr_sin_rad(r + PR_HALF_PI); }
-static inline double pr_sin_deg(double d) { return pr_sin_rad(d * PR_D2R); }
-static inline double pr_cos_deg(double d) { return pr_cos_rad(d * PR_D2R); }
+static inline float pr_cos_rad(float r) { return pr_sin_rad(r + PR_HALF_PI); }
+static inline float pr_sin_deg(float d) { return pr_sin_rad(d * PR_D2R); }
+static inline float pr_cos_deg(float d) { return pr_cos_rad(d * PR_D2R); }
 
-static inline double pr_tan_rad(double r) {
-    double c = pr_cos_rad(r);
-    if (pr_abs(c) < 1e-12) return (c >= 0.0) ? 1e12 : -1e12;
+static inline float pr_tan_rad(float r) {
+    float c = pr_cos_rad(r);
+    if (pr_abs(c) < 1e-6f) return (c >= 0.0f) ? 1e6f : -1e6f;
     return pr_sin_rad(r) / c;
 }
 
-static inline double pr_atan_small(double u) {
-    double u2 = u * u;
-    double term = u;
-    double sum = u;
-    for (int k = 1; k <= 9; ++k) {
+static inline float pr_atan_small(float u) {
+    float u2 = u * u;
+    float term = u;
+    float sum = u;
+    for (int k = 1; k <= 7; ++k) {
         term = -term * u2;
-        sum += term / (double)(2 * k + 1);
+        sum += term / (float)(2 * k + 1);
     }
     return sum;
 }
 
-static inline double pr_atan_unit_pos(double x) {
-    if (x > 1.0) return PR_HALF_PI - pr_atan_unit_pos(1.0 / x);
-    if (x > 0.41421356237309505) {
-        return (PR_PI * 0.25) + pr_atan_small((x - 1.0) / (x + 1.0));
+static inline float pr_atan_unit_pos(float x) {
+    if (x > 1.0f) return PR_HALF_PI - pr_atan_unit_pos(1.0f / x);
+    if (x > 0.41421356f) {
+        return (PR_PI * 0.25f) + pr_atan_small((x - 1.0f) / (x + 1.0f));
     }
     return pr_atan_small(x);
 }
 
-static inline double pr_atan(double x) {
-    return (x < 0.0) ? -pr_atan_unit_pos(-x) : pr_atan_unit_pos(x);
+static inline float pr_atan(float x) {
+    return (x < 0.0f) ? -pr_atan_unit_pos(-x) : pr_atan_unit_pos(x);
 }
 
-static inline double pr_atan2(double y, double x) {
-    if (x > 0.0) return pr_atan(y / x);
-    if (x < 0.0) return pr_atan(y / x) + ((y >= 0.0) ? PR_PI : -PR_PI);
-    if (y > 0.0) return PR_HALF_PI;
-    if (y < 0.0) return -PR_HALF_PI;
-    return 0.0;
+static inline float pr_atan2(float y, float x) {
+    if (x > 0.0f) return pr_atan(y / x);
+    if (x < 0.0f) return pr_atan(y / x) + ((y >= 0.0f) ? PR_PI : -PR_PI);
+    if (y > 0.0f) return PR_HALF_PI;
+    if (y < 0.0f) return -PR_HALF_PI;
+    return 0.0f;
 }
 
-static inline double pr_asin(double x) {
-    x = pr_clamp(x, -1.0, 1.0);
-    return pr_atan2(x, pr_sqrt(1.0 - x * x));
+static inline float pr_asin(float x) {
+    x = pr_clamp(x, -1.0f, 1.0f);
+    return pr_atan2(x, pr_sqrt(1.0f - x * x));
 }
 
-static inline double pr_acos(double x) { return PR_HALF_PI - pr_asin(x); }
+static inline float pr_acos(float x) { return PR_HALF_PI - pr_asin(x); }
 
 static inline double pr_gregorian_jd(int y, int m, int d) {
     if (m <= 2) {
@@ -115,8 +115,8 @@ static inline double pr_gregorian_jd(int y, int m, int d) {
     return (double)(yterm + mterm + d + b) - 1524.5;
 }
 
-static inline int pr_round_min(double hr) {
-    int m = (int)(hr * 60.0 + (hr >= 0.0 ? 0.5 : -0.5));
+static inline int pr_round_min(float hr) {
+    int m = (int)(hr * 60.0f + (hr >= 0.0f ? 0.5f : -0.5f));
     while (m < 0) m += 1440;
     while (m >= 1440) m -= 1440;
     return m;
@@ -125,46 +125,46 @@ static inline int pr_round_min(double hr) {
 /*
  * Computes [0]=Fajr, [1]=Sunrise, [2]=Dhuhr, [3]=Asr(Hanafi), [4]=Maghrib, [5]=Isha
  * in minutes since local midnight for UTC+tz_hours (Bangladesh = 6.0).
+ * Day epoch offset keeps double range; solar trig uses single-precision HW float (rv32imafc).
  */
 static inline void compute_hanafi_times(int year, int month, int day,
                                  int32_t lat_e4, int32_t lon_e4,
                                  double tz_hours, int ifb_margins,
                                  int out_mins[6]) {
-    double lat = (double)lat_e4 / 10000.0;
-    double lon = (double)lon_e4 / 10000.0;
+    float lat = (float)lat_e4 / 10000.0f;
+    float lon = (float)lon_e4 / 10000.0f;
     double jd = pr_gregorian_jd(year, month, day) + 0.5 - tz_hours / 24.0;
     double n = jd - 2451545.0;
 
-    double g = pr_fix_deg(357.529 + 0.98560028 * n);
-    double q = pr_fix_deg(280.459 + 0.98564736 * n);
-    double L = pr_fix_deg(q + 1.915 * pr_sin_deg(g) + 0.020 * pr_sin_deg(2.0 * g));
-    double e = 23.439 - 0.00000036 * n;
+    float g = (float)pr_fix_deg(357.529 + 0.98560028 * n);
+    float q = (float)pr_fix_deg(280.459 + 0.98564736 * n);
+    float L = (float)pr_fix_deg((double)q + 1.915 * (double)pr_sin_deg(g) + 0.020 * (double)pr_sin_deg(2.0f * g));
+    float e = 23.439f - 0.00000036f * (float)n;
 
-    double ra_deg = pr_atan2(pr_cos_deg(e) * pr_sin_deg(L), pr_cos_deg(L)) * PR_R2D;
-    ra_deg = pr_fix_deg(ra_deg);
-    double ra_hr = ra_deg / 15.0;
-    double eqt = (q / 15.0) - ra_hr;
-    while (eqt > 12.0) eqt -= 24.0;
-    while (eqt < -12.0) eqt += 24.0;
+    float ra_deg = (float)pr_fix_deg((double)(pr_atan2(pr_cos_deg(e) * pr_sin_deg(L), pr_cos_deg(L)) * PR_R2D));
+    float ra_hr = ra_deg / 15.0f;
+    float eqt = (q / 15.0f) - ra_hr;
+    while (eqt > 12.0f) eqt -= 24.0f;
+    while (eqt < -12.0f) eqt += 24.0f;
 
-    double decl = pr_asin(pr_sin_deg(e) * pr_sin_deg(L));
-    double dhuhr = 12.0 + tz_hours - (lon / 15.0) - eqt;
+    float decl = pr_asin(pr_sin_deg(e) * pr_sin_deg(L));
+    float dhuhr = 12.0f + (float)tz_hours - (lon / 15.0f) - eqt;
 
-    double slat = pr_sin_deg(lat);
-    double clat = pr_cos_deg(lat);
-    double sdecl = pr_sin_rad(decl);
-    double cdecl = pr_cos_rad(decl);
-    double denom = clat * cdecl;
-    if (pr_abs(denom) < 1e-12) denom = 1e-12;
+    float slat = pr_sin_deg(lat);
+    float clat = pr_cos_deg(lat);
+    float sdecl = pr_sin_rad(decl);
+    float cdecl = pr_cos_rad(decl);
+    float denom = clat * cdecl;
+    if (pr_abs(denom) < 1e-6f) denom = 1e-6f;
 
-    /* sin(18 deg) = 0.3090169943749474, sin(0.833 deg) = 0.01453808050249695; Karachi uses 18 deg for both Fajr and Isha. */
-    double t_fajr = pr_acos(pr_clamp((-0.3090169943749474 - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
-    double t_sun  = pr_acos(pr_clamp((-0.01453808050249695 - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
-    double t_isha = t_fajr;
+    /* sin(18 deg) = 0.309017f, sin(0.833 deg) = 0.0145381f; Karachi uses 18 deg for Fajr and Isha. */
+    float t_fajr = pr_acos(pr_clamp((-0.3090170f - slat * sdecl) / denom, -1.0f, 1.0f)) * PR_R2D / 15.0f;
+    float t_sun  = pr_acos(pr_clamp((-0.0145381f - slat * sdecl) / denom, -1.0f, 1.0f)) * PR_R2D / 15.0f;
+    float t_isha = t_fajr;
 
-    double v_asr = 2.0 + pr_tan_rad(pr_abs(lat * PR_D2R - decl));
-    double sin_asr = 1.0 / pr_sqrt(1.0 + v_asr * v_asr);
-    double t_asr = pr_acos(pr_clamp((sin_asr - slat * sdecl) / denom, -1.0, 1.0)) * PR_R2D / 15.0;
+    float v_asr = 2.0f + pr_tan_rad(pr_abs(lat * PR_D2R - decl));
+    float sin_asr = 1.0f / pr_sqrt(1.0f + v_asr * v_asr);
+    float t_asr = pr_acos(pr_clamp((sin_asr - slat * sdecl) / denom, -1.0f, 1.0f)) * PR_R2D / 15.0f;
 
     out_mins[0] = pr_round_min(dhuhr - t_fajr);
     out_mins[1] = pr_round_min(dhuhr - t_sun);

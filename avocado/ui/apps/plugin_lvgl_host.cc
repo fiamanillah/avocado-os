@@ -109,11 +109,39 @@ bool is_valid_downloaded_csv(const std::string& body) {
     return commas >= 7;
 }
 
+// 4x4 subtle E-Ink stipple dot tile (transparent background with soft gray micro-dots over #EFEFEF base)
+constexpr uint8_t kDottedTilePixels[4 * 4 * 4] = {
+    0xB0, 0xB0, 0xB0, 0xFF,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0xB0, 0xB0, 0xB0, 0xFF,  0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x00, 0x00,
+};
+
+const lv_image_dsc_t kDottedTileImg = {
+    {
+        LV_IMAGE_HEADER_MAGIC,
+        LV_COLOR_FORMAT_ARGB8888,
+        0,
+        4,
+        4,
+        16,
+        0,
+    },
+    sizeof(kDottedTilePixels),
+    kDottedTilePixels,
+    nullptr,
+    nullptr,
+};
+
 void apply_button_style(lv_obj_t* b, int style_kind) {
     const bool solid = (style_kind == AVOCADO_BTN_SOLID);
-    lv_obj_set_style_border_width(b, style_kind == AVOCADO_BTN_BOLD ? 3 : 2, 0);
-    lv_obj_set_style_bg_color(b, solid ? lv_color_black() : lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    const bool dotted = (style_kind == AVOCADO_BTN_DOTTED);
+    const bool transp = (style_kind == AVOCADO_BTN_TRANSP);
+    lv_obj_set_style_border_width(b, transp ? 0 : (style_kind == AVOCADO_BTN_BOLD ? 3 : 2), 0);
+    lv_obj_set_style_bg_color(b, solid ? lv_color_black() : (dotted ? lv_color_hex(0xEFEFEF) : lv_color_white()), 0);
+    lv_obj_set_style_bg_opa(b, transp ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_image_src(b, dotted ? &kDottedTileImg : nullptr, 0);
+    lv_obj_set_style_bg_image_tiled(b, dotted, 0);
     if (lv_obj_get_child_count(b) > 0) {
         if (lv_obj_t* lbl = lv_obj_get_child(b, 0)) {
             lv_obj_set_style_text_color(lbl, solid ? lv_color_white() : lv_color_black(), 0);
@@ -146,6 +174,8 @@ void* p_button(void* parent, int x, int y, int w, int h, const char* text,
     lv_obj_t* lbl = lv_label_create(b);
     lv_label_set_text(lbl, text ? text : "");
     lv_obj_set_style_text_font(lbl, plugin_font(AVOCADO_FONT_MD), 0);
+    lv_obj_set_style_text_align(b, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(lbl);
     apply_button_style(b, style_kind);
 
@@ -157,6 +187,8 @@ void* p_button(void* parent, int x, int y, int w, int h, const char* text,
             void* uctx = lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)));
             if (fn) fn(uctx);
         }, LV_EVENT_CLICKED, reinterpret_cast<void*>(on_click));
+    } else {
+        lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
     }
     return b;
 }
@@ -175,6 +207,24 @@ void p_set_text(void* widget, const char* text) {
     }
 }
 
+void align_button_label_bounds(lv_obj_t* btn, lv_obj_t* lbl, lv_align_t ba, lv_text_align_t ta) {
+    lv_obj_align(lbl, ba, (ba == LV_ALIGN_LEFT_MID) ? 12 : (ba == LV_ALIGN_RIGHT_MID ? -12 : 0), 0);
+    lv_obj_set_style_text_align(lbl, ta, 0);
+    const int32_t rw = lv_obj_get_width(btn);
+    const int32_t sw = lv_obj_get_style_width(btn, LV_PART_MAIN);
+    const int32_t bw = (rw > 0) ? rw : sw;
+    const int32_t rh = lv_obj_get_height(btn);
+    const int32_t sh = lv_obj_get_style_height(btn, LV_PART_MAIN);
+    const int32_t bh = (rh > 0) ? rh : sh;
+    if (bw > 24 && bw <= 2048) {
+        const int32_t pad = (ba == LV_ALIGN_CENTER) ? 12 : 24;
+        if (bw > pad) {
+            lv_obj_set_width(lbl, bw - pad);
+            lv_label_set_long_mode(lbl, (bh >= 68 && ba == LV_ALIGN_LEFT_MID) ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+        }
+    }
+}
+
 void p_set_align(void* widget, int align) {
     if (!widget) return;
     auto* o = static_cast<lv_obj_t*>(widget);
@@ -189,20 +239,8 @@ void p_set_align(void* widget, int align) {
     }
     lv_obj_set_style_text_align(o, ta, 0);
     if (lv_obj_check_type(o, &lv_button_class) && lv_obj_get_child_count(o) > 0) {
-        lv_obj_t* lbl = lv_obj_get_child(o, 0);
-        if (lbl) {
-            lv_obj_align(lbl, ba, (ba == LV_ALIGN_LEFT_MID) ? 12 : (ba == LV_ALIGN_RIGHT_MID ? -12 : 0), 0);
-            lv_obj_set_style_text_align(lbl, ta, 0);
-            const int32_t rw = lv_obj_get_width(o);
-            const int32_t sw = lv_obj_get_style_width(o, LV_PART_MAIN);
-            const int32_t bw = (rw > 0) ? rw : sw;
-            const int32_t rh = lv_obj_get_height(o);
-            const int32_t sh = lv_obj_get_style_height(o, LV_PART_MAIN);
-            const int32_t bh = (rh > 0) ? rh : sh;
-            if (bw > 48 && bw <= 2048 && ba == LV_ALIGN_LEFT_MID) {
-                lv_obj_set_width(lbl, bw - 24);
-                lv_label_set_long_mode(lbl, (bh >= 68) ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
-            }
+        if (lv_obj_t* lbl = lv_obj_get_child(o, 0)) {
+            align_button_label_bounds(o, lbl, ba, ta);
         }
     }
 }
@@ -216,13 +254,11 @@ void p_set_font_size(void* widget, int size) {
         lv_obj_t* lbl = lv_obj_get_child(o, 0);
         if (lbl) {
             lv_obj_set_style_text_font(lbl, f, 0);
-            if (lv_obj_get_style_text_align(lbl, LV_PART_MAIN) == LV_TEXT_ALIGN_LEFT) {
-                lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 12, 0);
-            } else if (lv_obj_get_style_text_align(lbl, LV_PART_MAIN) == LV_TEXT_ALIGN_RIGHT) {
-                lv_obj_align(lbl, LV_ALIGN_RIGHT_MID, -12, 0);
-            } else {
-                lv_obj_center(lbl);
-            }
+            const lv_text_align_t ta = lv_obj_get_style_text_align(lbl, LV_PART_MAIN);
+            const lv_align_t ba = (ta == LV_TEXT_ALIGN_LEFT)
+                                      ? LV_ALIGN_LEFT_MID
+                                      : (ta == LV_TEXT_ALIGN_RIGHT ? LV_ALIGN_RIGHT_MID : LV_ALIGN_CENTER);
+            align_button_label_bounds(o, lbl, ba, ta);
         }
     }
 }
@@ -654,7 +690,7 @@ void PluginLvglHost::dispatch_tick() {
         std::lock_guard<std::mutex> lk(s_sess.mu);
         if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb || !s_sess.hal) return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_sess.last_tick_at).count();
-        if (elapsed < s_sess.tick_interval_ms) return;
+        if (elapsed < s_sess.tick_interval_ms && s_sess.dl_result == -4) return;
         s_sess.last_tick_at = now;
         cb = s_sess.tick_cb;
         ctx = s_sess.tick_ctx;
@@ -694,10 +730,11 @@ void PluginLvglHost::dispatch_minute_tick() {
 }
 
 uint32_t PluginLvglHost::next_tick_wait_ms() const {
-    if (s_sess.dl_busy.load(std::memory_order_acquire)) return 250u;
+    const bool dl_busy = s_sess.dl_busy.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(s_sess.mu);
-    if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb) return 60000u;
     if (s_sess.dl_result != -4) return 250u;
+    if (dl_busy) return 1000u;
+    if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb) return 60000u;
     return (s_sess.tick_interval_ms < 60000) ? static_cast<uint32_t>(std::max(250, s_sess.tick_interval_ms))
                                              : 60000u;
 }
