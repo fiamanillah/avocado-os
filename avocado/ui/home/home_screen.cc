@@ -250,11 +250,94 @@ void AvocadoApp::update_home_prayer_banner() {
     }
 }
 
+void AvocadoApp::reset_home_hero_widgets() {
+    home_recent_lbl_ = nullptr;
+    home_hero_cov_btn_ = nullptr;
+    home_dots_row_ = nullptr;
+    home_hero_meta_ = nullptr;
+    home_hero_prog_lbl_ = nullptr;
+    home_hero_prog_bar_ = nullptr;
+    home_hero_cont_lbl_ = nullptr;
+}
+
+void AvocadoApp::refresh_home_hero_in_place() {
+    if (screen_ != ScreenId::Home || home_recents_.empty()) return;
+    home_recent_count_ = static_cast<int>(home_recents_.size());
+    home_recent_idx_ = std::clamp(home_recent_idx_, 0, home_recent_count_ - 1);
+    const HomeRecentItem& active = home_recents_[static_cast<size_t>(home_recent_idx_)];
+    home_selected_book_path_ = active.path;
+    home_selected_title_ = active.title;
+    home_selected_author_ = active.author;
+
+    if (home_recent_lbl_) {
+        char idx_b[16];
+        std::snprintf(idx_b, sizeof(idx_b), "%d / %d", home_recent_idx_ + 1, home_recent_count_);
+        lv_label_set_text(home_recent_lbl_, idx_b);
+    }
+    if (home_hero_cov_btn_) {
+        pending_covers_.clear();
+        ++library_render_gen_;
+        lv_obj_clean(home_hero_cov_btn_);
+        const lv_image_dsc_t* hero_cov =
+            active.path.empty() ? nullptr : cover_cache_.get_cached_only(active.path, 302, 458);
+        if (hero_cov) {
+            lv_obj_t* img = lv_image_create(home_hero_cov_btn_);
+            lv_image_set_src(img, hero_cov);
+            lv_obj_center(img);
+        } else {
+            lv_obj_t* spine = lv_obj_create(home_hero_cov_btn_);
+            lv_obj_set_size(spine, 20, 458);
+            lv_obj_align(spine, LV_ALIGN_LEFT_MID, 0, 0);
+            lv_obj_set_style_bg_color(spine, ui::ink(), 0);
+            lv_obj_set_style_bg_opa(spine, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(spine, 0, 0);
+            lv_obj_set_style_radius(spine, 0, 0);
+
+            lv_obj_t* ct = make_ui_text(home_hero_cov_btn_, active.title.c_str(), f_lg(), ui::ink(),
+                                        240, 3, LV_TEXT_ALIGN_CENTER);
+            lv_obj_align(ct, LV_ALIGN_CENTER, 10, 0);
+            if (!active.path.empty() && !cover_cache_.is_known_missing(active.path)) {
+                pending_covers_.push_back({active.path, 302, 458, home_hero_cov_btn_, library_render_gen_});
+            }
+        }
+    }
+    if (home_dots_row_) {
+        const uint32_t cnt = lv_obj_get_child_count(home_dots_row_);
+        for (uint32_t di = 0; di < cnt; ++di) {
+            lv_obj_t* d = lv_obj_get_child(home_dots_row_, di);
+            if (!d) continue;
+            const bool act = (static_cast<int>(di) == home_recent_idx_);
+            lv_obj_set_size(d, act ? 28 : 9, 9);
+            lv_obj_set_style_bg_color(d, act ? ui::ink() : ui::paper(), 0);
+        }
+    }
+    if (home_hero_meta_) {
+        lv_obj_clean(home_hero_meta_);
+        lv_obj_t* ttl = make_ui_text(home_hero_meta_, active.title.c_str(), f_lg(), ui::ink(),
+                                     560, 2, LV_TEXT_ALIGN_LEFT);
+        lv_obj_set_style_max_height(ttl, 82, 0);
+        make_ui_text(home_hero_meta_, active.author.c_str(), f_sm(), ui::muted(), 560, 1, LV_TEXT_ALIGN_LEFT);
+    }
+    if (home_hero_prog_lbl_) {
+        char pstr[36];
+        if (active.progress >= 98) std::snprintf(pstr, sizeof(pstr), "Finished · 100%%");
+        else if (active.progress > 0) std::snprintf(pstr, sizeof(pstr), "%u%% complete", active.progress);
+        else std::snprintf(pstr, sizeof(pstr), "Unread");
+        lv_label_set_text(home_hero_prog_lbl_, pstr);
+    }
+    if (home_hero_prog_bar_) {
+        lv_bar_set_value(home_hero_prog_bar_, active.progress, LV_ANIM_OFF);
+    }
+    if (home_hero_cont_lbl_) {
+        lv_label_set_text(home_hero_cont_lbl_, active.progress > 0 ? "Continue Reading" : "Start Reading");
+    }
+}
+
 void AvocadoApp::home_cycle_recent(int delta) {
     int count = std::max(1, home_recent_count_);
     if (count <= 1) return;
     home_recent_idx_ = ((home_recent_idx_ + delta) % count + count) % count;
-    show_screen(ScreenId::Home, -1, false);
+    refresh_home_hero_in_place();
 }
 
 void AvocadoApp::render_boot() {
@@ -281,6 +364,7 @@ void AvocadoApp::render_home() {
                            home_recents_sync_rev_ == srev &&
                            home_recents_cur_path_ == cfg_.current_book_path;
     if (!cache_hit) {
+        std::lock_guard<std::mutex> clk(companion_mu_);
         home_recents_.clear();
         if (!cfg_.current_book_path.empty()) {
             HomeRecentItem cur;
@@ -419,7 +503,7 @@ void AvocadoApp::render_home() {
         mk_sw(icons::ICON_CHEVRON_LEFT, -1);
         char idx_b[16];
         std::snprintf(idx_b, sizeof(idx_b), "%d / %d", home_recent_idx_ + 1, home_recent_count_);
-        ui::label(sw, idx_b, f_xs(), ui::muted());
+        home_recent_lbl_ = ui::label(sw, idx_b, f_xs(), ui::muted());
         mk_sw(icons::ICON_CHEVRON_RIGHT, +1);
     }
 
@@ -451,6 +535,7 @@ void AvocadoApp::render_home() {
     lv_obj_set_style_radius(cov_back, 10, 0);
 
     lv_obj_t* cover = lv_button_create(cov_wrap);
+    home_hero_cov_btn_ = cover;
     lv_obj_set_size(cover, 306, 462);
     lv_obj_align(cover, LV_ALIGN_TOP_LEFT, 0, 0);
     lv_obj_add_style(cover, &st_btn_, 0);
@@ -659,7 +744,11 @@ void AvocadoApp::render_home() {
     std::snprintf(avg_s, sizeof(avg_s), "7-day avg: %um/d", static_cast<unsigned>(stats.avg_week_minutes));
     ui::label(blk_ft, avg_s, f_xs(), ui::muted());
     char lib_s[40];
-    const size_t n_books = library_index_.entries().size();
+    size_t n_books = 0;
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        n_books = library_index_.entries().size();
+    }
     std::snprintf(lib_s, sizeof(lib_s), "%zu %s in library", n_books, n_books == 1 ? "book" : "books");
     ui::label(blk_ft, lib_s, f_xs(), ui::muted());
 
@@ -670,6 +759,7 @@ void AvocadoApp::render_home() {
     // 4. Recent Dots Indicator (centered below split row when >1 book)
     if (home_recent_count_ > 1) {
         lv_obj_t* dots = lv_obj_create(root_);
+        home_dots_row_ = dots;
         lv_obj_set_size(dots, LV_SIZE_CONTENT, 16);
         lv_obj_align(dots, LV_ALIGN_TOP_MID, 0, ui::kShellStatusH + 544);
         lv_obj_add_style(dots, &st_flat_, 0);
@@ -695,7 +785,7 @@ void AvocadoApp::render_home() {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 a->home_recent_idx_ = static_cast<int>(reinterpret_cast<uintptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->show_screen(ScreenId::Home, -1, false);
+                a->refresh_home_hero_in_place();
             }, LV_EVENT_CLICKED, this);
         }
     }
@@ -711,6 +801,7 @@ void AvocadoApp::render_home() {
     lv_obj_set_style_pad_ver(card, 20, 0);
 
     lv_obj_t* meta = lv_obj_create(card);
+    home_hero_meta_ = meta;
     lv_obj_set_size(meta, 560, 118);
     lv_obj_align(meta, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_add_style(meta, &st_flat_, 0);
@@ -737,9 +828,11 @@ void AvocadoApp::render_home() {
     if (active.progress >= 98) std::snprintf(pstr, sizeof(pstr), "Finished · 100%%");
     else if (active.progress > 0) std::snprintf(pstr, sizeof(pstr), "%u%% complete", active.progress);
     else std::snprintf(pstr, sizeof(pstr), "Unread");
-    lv_obj_align(ui::label(prow, pstr, f_xs(), ui::ink()), LV_ALIGN_TOP_RIGHT, 0, 0);
+    home_hero_prog_lbl_ = ui::label(prow, pstr, f_xs(), ui::ink());
+    lv_obj_align(home_hero_prog_lbl_, LV_ALIGN_TOP_RIGHT, 0, 0);
 
     lv_obj_t* bar = mk_bar_hc(prow, 560, 12, active.progress, 6);
+    home_hero_prog_bar_ = bar;
     lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     lv_obj_t* cont = lv_button_create(card);
@@ -752,7 +845,7 @@ void AvocadoApp::render_home() {
     lv_obj_set_flex_align(cont, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(cont, 12, 0);
     if (font_icon_md_) ui::icon(cont, icons::ICON_BOOK_OPEN, font_icon_md_, ui::paper());
-    ui::label(cont, active.progress > 0 ? "Continue Reading" : "Start Reading", f_md(), ui::paper());
+    home_hero_cont_lbl_ = ui::label(cont, active.progress > 0 ? "Continue Reading" : "Start Reading", f_md(), ui::paper());
     lv_obj_add_event_cb(cont, [](lv_event_t* e) {
         auto* app = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
         const std::string& p = app->home_selected_book_path_.empty() ? app->cfg_.current_book_path

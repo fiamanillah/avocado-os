@@ -129,7 +129,7 @@ enum class AccelGesture : uint8_t {
 };
 
 struct OtaInfo {
-    std::string running_version = "0.8.66";
+    std::string running_version = "0.8.67";
     std::string running_partition = "ota_0";
     uint32_t max_ota_bytes = 5u * 1024u * 1024u;  // 5 MB slot (16m.csv)
     bool ota_supported = true;
@@ -255,7 +255,6 @@ struct Hal {
     virtual void set_rtc_sync_alarm(bool enabled, uint8_t hour, uint8_t minute) {
         (void)enabled; (void)hour; (void)minute;
     }
-    virtual bool consume_rtc_alarm_fired() { return false; }
     virtual BatteryState get_battery() const = 0;
     virtual void invalidate_battery_cache() {}
     virtual void trigger_haptic(uint16_t ms) = 0;
@@ -275,6 +274,7 @@ struct Hal {
     virtual void power_off() = 0;
     virtual void set_cpu_power_mode(CpuPowerMode mode) { (void)mode; }
     virtual CpuPowerMode cpu_power_mode() const { return CpuPowerMode::PowerSaving; }
+    virtual void set_cpu_work_boost(bool active) { (void)active; }
     virtual void set_charge_limit_ma(uint16_t ma) { (void)ma; }
     virtual uint16_t charge_limit_ma() const { return 1000; }
 
@@ -359,6 +359,14 @@ struct Hal {
     virtual void log(const char* tag, const std::string& msg) = 0;
 
     virtual ~Hal() = default;
+};
+
+struct ScopedCpuWorkBoost {
+    Hal& hal;
+    explicit ScopedCpuWorkBoost(Hal& h) : hal(h) { hal.set_cpu_work_boost(true); }
+    ~ScopedCpuWorkBoost() { hal.set_cpu_work_boost(false); }
+    ScopedCpuWorkBoost(const ScopedCpuWorkBoost&) = delete;
+    ScopedCpuWorkBoost& operator=(const ScopedCpuWorkBoost&) = delete;
 };
 
 const char* hardware_key_name(HardwareKey key);

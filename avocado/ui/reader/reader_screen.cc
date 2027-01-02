@@ -18,8 +18,14 @@ std::string AvocadoApp::reader_current_chapter_title() const {
     const auto& toc = book_.toc();
     std::string best;
     for (const auto& t : toc) {
-        if (t.chapter_idx <= cur_chapter_) best = t.title;
-        else break;
+        if (t.chapter_idx < cur_chapter_) {
+            best = t.title;
+        } else if (t.chapter_idx == cur_chapter_) {
+            best = t.title;
+            break;
+        } else {
+            break;
+        }
     }
     if (!best.empty()) return best;
     return "Chapter " + std::to_string(cur_chapter_ + 1);
@@ -55,26 +61,7 @@ void AvocadoApp::reader_repaginate_keep_pos(bool force_rebuild) {
     configure_page_renderer();
     renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
     if (anchor_para >= 0) {
-        while (!renderer_.pagination_complete()) {
-            bool passed = false;
-            if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
-                for (const auto& ln : cur_pages_.back().lines) {
-                    if (ln.para_idx > anchor_para) {
-                        passed = true;
-                        break;
-                    }
-                    if (ln.para_idx == anchor_para) {
-                        if (anchor_pw < 0 || ln.words.empty() ||
-                            ln.word_para_idx(ln.words.size() - 1) >= anchor_pw) {
-                            passed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (passed) break;
-            if (!renderer_.paginate_step(cur_pages_, 16)) break;
-        }
+        paginate_until_para(anchor_para, anchor_pw);
         cur_page_ = PageRenderer::find_page_for_para(cur_pages_, anchor_para);
         if (anchor_pw >= 0) {
             for (int p = cur_page_; p < static_cast<int>(cur_pages_.size()); ++p) {
@@ -95,7 +82,7 @@ void AvocadoApp::reader_repaginate_keep_pos(bool force_rebuild) {
 found_repag_page:
     cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
     if (renderer_.pagination_complete()) {
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
     }
     update_current_progress_in_memory();
     progress_dirty_ = true;
@@ -122,6 +109,7 @@ void AvocadoApp::schedule_reader_page_refresh(uint32_t delay_ms) {
 }
 
 void AvocadoApp::flush_pending_reader_repaginate() {
+    ScopedCpuWorkBoost cpu_boost(hal_);
     if (reader_repaginate_pending_) {
         reader_repaginate_pending_ = false;
         reader_refresh_only_pending_ = false;
@@ -163,6 +151,7 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
                                                const FrontlightState& fl, bool wifi_on, bool wifi_connected,
                                                bool bt_on) {
     FormattedStatusSlot out;
+    char buf[32];
     switch (s) {
         case StatusSlot::Title:
             out.txt = title;
@@ -180,32 +169,43 @@ FormattedStatusSlot format_status_slot_content(StatusSlot s, const std::string& 
             break;
         case StatusSlot::Page:
             out.ic = icons::ICON_FILE_TEXT;
-            out.txt = std::to_string(cur_page + 1) + "/" + std::to_string(std::max<size_t>(1, total_pages));
+            std::snprintf(buf, sizeof(buf), "%d/%zu", cur_page + 1, std::max<size_t>(1, total_pages));
+            out.txt = buf;
             break;
         case StatusSlot::Percent:
-            out.txt = std::to_string(progress_pct) + "%";
+            std::snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(progress_pct));
+            out.txt = buf;
             break;
         case StatusSlot::TimeLeft:
             out.ic = icons::ICON_HOURGLASS;
-            out.txt = std::to_string(mins_left) + " min";
+            std::snprintf(buf, sizeof(buf), "%d min", mins_left);
+            out.txt = buf;
             break;
         case StatusSlot::TimeAndPct:
             out.ic = icons::ICON_HOURGLASS;
-            out.txt = std::to_string(mins_left) + "m · " + std::to_string(progress_pct) + "%";
+            std::snprintf(buf, sizeof(buf), "%dm · %u%%", mins_left, static_cast<unsigned>(progress_pct));
+            out.txt = buf;
             break;
         case StatusSlot::Battery:
             out.ic = bat.charging ? icons::ICON_BATTERY_CHARGING : icons::ICON_BATTERY;
-            out.txt = std::to_string(bat.percent) + "%";
+            std::snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(bat.percent));
+            out.txt = buf;
             break;
         case StatusSlot::WifiAndBat:
             out.ic = !wifi_on ? icons::ICON_WIFI_OFF
                               : (wifi_connected ? icons::ICON_WIFI : icons::ICON_WIFI_LOW);
             out.ic2 = bat.charging ? icons::ICON_BATTERY_CHARGING : icons::ICON_BATTERY;
-            out.txt = std::to_string(bat.percent) + "%";
+            std::snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(bat.percent));
+            out.txt = buf;
             break;
         case StatusSlot::Frontlight:
             out.ic = icons::ICON_SUN;
-            out.txt = fl.enabled ? (std::to_string(fl.brightness) + "%") : "Off";
+            if (fl.enabled) {
+                std::snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(fl.brightness));
+                out.txt = buf;
+            } else {
+                out.txt = "Off";
+            }
             break;
         case StatusSlot::Wifi:
             out.ic = !wifi_on ? icons::ICON_WIFI_OFF
@@ -455,14 +455,8 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
     if (renderer_.height() != canvas_h) return false;
 
     const auto& cur_page_obj = cur_pages_[static_cast<size_t>(cur_page_)];
-    std::unordered_set<int> hl_lines;
-    std::vector<std::pair<int, int>> hl_word_ranges;
-    collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
-                            hl_word_ranges, hl_lines);
-
     const lv_image_dsc_t* dsc = nullptr;
-    const bool has_hl = !hl_lines.empty() || !hl_word_ranges.empty();
-    if (!has_hl && sel_start_idx_ < 0 && sel_end_idx_ < 0) {
+    if (sel_start_idx_ < 0 && sel_end_idx_ < 0) {
         const size_t want_sz = static_cast<size_t>(renderer_.width()) * static_cast<size_t>(renderer_.height());
         const int si = find_page_cache_slot(cur_chapter_, cur_page_);
         if (si >= 0 && page_cache_[si].pixels.size() == want_sz) {
@@ -480,24 +474,19 @@ bool AvocadoApp::update_reader_in_place(bool allow_modal) {
                 if (last_rendered_chapter_ >= 0 && last_rendered_page_ >= 0 &&
                     (last_rendered_chapter_ != cur_chapter_ || last_rendered_page_ != cur_page_) &&
                     old_pix.size() == want_sz) {
-                    const RenderedPage* prev_pg =
-                        (last_rendered_chapter_ == cur_chapter_ &&
-                         last_rendered_page_ < static_cast<int>(cur_pages_.size()))
-                            ? &cur_pages_[static_cast<size_t>(last_rendered_page_)]
-                            : nullptr;
-                    const std::vector<Paragraph>* prev_p =
-                        (last_rendered_chapter_ == cur_chapter_) ? &cur_paragraphs_ : nullptr;
-                    if (!page_has_highlights(last_rendered_chapter_, last_rendered_page_, prev_pg, prev_p)) {
-                        slot.chapter = last_rendered_chapter_;
-                        slot.page = last_rendered_page_;
-                        slot.pixels = std::move(old_pix);
-                        slot.words = std::move(old_words);
-                    }
+                    slot.chapter = last_rendered_chapter_;
+                    slot.page = last_rendered_page_;
+                    slot.pixels = std::move(old_pix);
+                    slot.words = std::move(old_words);
                 }
             }
         }
     }
     if (!dsc) {
+        std::unordered_set<int> hl_lines;
+        std::vector<std::pair<int, int>> hl_word_ranges;
+        collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
+                                hl_word_ranges, hl_lines);
         dsc = renderer_.render_page(cur_page_obj, cur_word_boxes_,
                                     hl_lines.empty() ? nullptr : &hl_lines,
                                     sel_start_idx_, sel_end_idx_,
@@ -592,15 +581,8 @@ void AvocadoApp::render_reader() {
     }
 
     const auto& cur_page_obj = cur_pages_[static_cast<size_t>(cur_page_)];
-    // Collect layout-anchored highlights for current chapter/page
-    std::unordered_set<int> hl_lines;
-    std::vector<std::pair<int, int>> hl_word_ranges;
-    collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
-                            hl_word_ranges, hl_lines);
-
     const lv_image_dsc_t* dsc = nullptr;
-    const bool has_hl = !hl_lines.empty() || !hl_word_ranges.empty();
-    if (!has_hl && sel_start_idx_ < 0 && sel_end_idx_ < 0) {
+    if (sel_start_idx_ < 0 && sel_end_idx_ < 0) {
         const size_t want_sz = static_cast<size_t>(renderer_.width()) * static_cast<size_t>(renderer_.height());
         const int si = find_page_cache_slot(cur_chapter_, cur_page_);
         if (si >= 0 && page_cache_[si].pixels.size() == want_sz) {
@@ -615,6 +597,11 @@ void AvocadoApp::render_reader() {
         }
     }
     if (!dsc && renderer_.has_fonts()) {
+        // Collect layout-anchored highlights on cache miss for current chapter/page
+        std::unordered_set<int> hl_lines;
+        std::vector<std::pair<int, int>> hl_word_ranges;
+        collect_page_highlights(cur_chapter_, cur_page_, &cur_page_obj, &cur_paragraphs_,
+                                hl_word_ranges, hl_lines);
         dsc = renderer_.render_page(cur_page_obj, cur_word_boxes_,
                                     hl_lines.empty() ? nullptr : &hl_lines,
                                     sel_start_idx_, sel_end_idx_,
@@ -733,8 +720,9 @@ void AvocadoApp::render_reader() {
         lv_indev_t* indev = lv_indev_active();
         if (!indev) return;
         lv_dir_t dir = lv_indev_get_gesture_dir(indev);
-        if (dir == LV_DIR_LEFT) app->reader_turn_page(+1);
-        else if (dir == LV_DIR_RIGHT) app->reader_turn_page(-1);
+        const int next_delta = app->cfg_.next_on_left ? -1 : +1;
+        if (dir == LV_DIR_LEFT) app->reader_turn_page(next_delta);
+        else if (dir == LV_DIR_RIGHT) app->reader_turn_page(-next_delta);
     }, LV_EVENT_GESTURE, this);
 
     // Bookmark corner ribbon (created once and toggled in place on page turns)

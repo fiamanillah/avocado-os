@@ -34,11 +34,12 @@ struct PluginSessionState {
     std::function<void(Hal::PluginTextPrompt)> prompt_handler;
     void (*tick_cb)(void* ctx) = nullptr;
     void* tick_ctx = nullptr;
-    int tick_interval_ms = 60000;
+    std::atomic<bool> has_tick_cb{false};
+    std::atomic<int> tick_interval_ms{60000};
     std::chrono::steady_clock::time_point last_tick_at{};
     std::thread dl_worker;
     std::atomic<bool> dl_busy{false};
-    int dl_result = -4;  // -4=idle, 0=busy, >0=saved bytes, -1=err, -2=wifi off
+    std::atomic<int> dl_result{-4};  // -4=idle, 0=busy, >0=saved bytes, -1=err, -2=wifi off
     FILE* read_fp = nullptr;
     std::string read_path;
     int read_off = 0;
@@ -362,7 +363,8 @@ void p_set_tick_cb(void* host, void (*on_tick)(void* ctx), void* ctx, int interv
     if (!s_sess.loaded.load(std::memory_order_acquire)) return;
     s_sess.tick_cb = on_tick;
     s_sess.tick_ctx = ctx;
-    s_sess.tick_interval_ms = (interval_ms >= 250) ? interval_ms : 250;
+    s_sess.has_tick_cb.store(on_tick != nullptr, std::memory_order_release);
+    s_sess.tick_interval_ms.store((interval_ms >= 250) ? interval_ms : 250, std::memory_order_relaxed);
     s_sess.last_tick_at = std::chrono::steady_clock::now();
 }
 
@@ -417,8 +419,8 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
     if (!url && !rel_sd_path) {
         std::lock_guard<std::mutex> lk(s_sess.mu);
         if (s_sess.dl_busy.load(std::memory_order_acquire)) return 0;
-        const int res = s_sess.dl_result;
-        if (res != -4) s_sess.dl_result = -4;
+        const int res = s_sess.dl_result.load(std::memory_order_acquire);
+        if (res != -4) s_sess.dl_result.store(-4, std::memory_order_release);
         return res;
     }
     if (!url || !*url) return -1;
@@ -449,7 +451,7 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
             // Join any finished previous worker outside lock below.
         } else if (h->wifi_enabled()) {
             s_sess.dl_busy.store(true, std::memory_order_release);
-            s_sess.dl_result = 0;
+            s_sess.dl_result.store(0, std::memory_order_release);
         }
     }
     if (old_worker.joinable()) old_worker.join();
@@ -490,7 +492,7 @@ int p_download_sd_file(void* host, const char* url, const char* rel_sd_path) {
             }
             std::lock_guard<std::mutex> lk(s_sess.mu);
             if (s_sess.session_gen.load(std::memory_order_acquire) == gen) {
-                s_sess.dl_result = rc;
+                s_sess.dl_result.store(rc, std::memory_order_release);
             }
             s_sess.dl_busy.store(false, std::memory_order_release);
 #ifdef AVOCADO_TARGET_ESP32S31
@@ -540,8 +542,9 @@ void cleanup_locked(bool clear_prompt) {
     s_sess.session_gen.fetch_add(1, std::memory_order_acq_rel);
     s_sess.tick_cb = nullptr;
     s_sess.tick_ctx = nullptr;
-    s_sess.tick_interval_ms = 60000;
-    s_sess.dl_result = -4;
+    s_sess.has_tick_cb.store(false, std::memory_order_release);
+    s_sess.tick_interval_ms.store(60000, std::memory_order_relaxed);
+    s_sess.dl_result.store(-4, std::memory_order_release);
     close_read_stream_locked();
     s_sess.hal = nullptr;
     std::string().swap(s_sess.plugin_dir);
@@ -690,7 +693,8 @@ void PluginLvglHost::dispatch_tick() {
         std::lock_guard<std::mutex> lk(s_sess.mu);
         if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb || !s_sess.hal) return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_sess.last_tick_at).count();
-        if (elapsed < s_sess.tick_interval_ms && s_sess.dl_result == -4) return;
+        if (elapsed < s_sess.tick_interval_ms.load(std::memory_order_relaxed) &&
+            s_sess.dl_result.load(std::memory_order_acquire) == -4) return;
         s_sess.last_tick_at = now;
         cb = s_sess.tick_cb;
         ctx = s_sess.tick_ctx;
@@ -714,7 +718,7 @@ void PluginLvglHost::dispatch_minute_tick() {
     {
         std::lock_guard<std::mutex> lk(s_sess.mu);
         if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb || !s_sess.hal) return;
-        if (s_sess.tick_interval_ms < 30000) return;
+        if (s_sess.tick_interval_ms.load(std::memory_order_relaxed) < 30000) return;
         s_sess.last_tick_at = now;
         cb = s_sess.tick_cb;
         ctx = s_sess.tick_ctx;
@@ -730,13 +734,12 @@ void PluginLvglHost::dispatch_minute_tick() {
 }
 
 uint32_t PluginLvglHost::next_tick_wait_ms() const {
-    const bool dl_busy = s_sess.dl_busy.load(std::memory_order_acquire);
-    std::lock_guard<std::mutex> lk(s_sess.mu);
-    if (s_sess.dl_result != -4) return 250u;
-    if (dl_busy) return 1000u;
-    if (!s_sess.loaded.load(std::memory_order_acquire) || !s_sess.tick_cb) return 60000u;
-    return (s_sess.tick_interval_ms < 60000) ? static_cast<uint32_t>(std::max(250, s_sess.tick_interval_ms))
-                                             : 60000u;
+    if (s_sess.dl_result.load(std::memory_order_acquire) != -4) return 250u;
+    if (s_sess.dl_busy.load(std::memory_order_acquire)) return 1000u;
+    if (!s_sess.loaded.load(std::memory_order_acquire) ||
+        !s_sess.has_tick_cb.load(std::memory_order_acquire)) return 60000u;
+    const int iv = s_sess.tick_interval_ms.load(std::memory_order_relaxed);
+    return (iv < 60000) ? static_cast<uint32_t>(std::max(250, iv)) : 60000u;
 }
 
 bool PluginLvglHost::is_download_active() const {

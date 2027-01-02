@@ -120,9 +120,10 @@ def patch_main_cmake(stage_dir: Path) -> None:
     ]:
         txt = txt.replace(dead_line, '')
 
-    # Drop unused private components (ELF loader, Opus codecs).
+    # Drop unused private components (Opus codecs) and dead CloudZao HTTP downloader.
     # Keep esp-ml307 in PRIV_REQUIRES purely for board.h's NetworkInterface/http.h headers;
-    # nt26_board.cc & dual_network_board.cc are stripped so LTO dead-strips all cellular code.
+    # wifi_board.cc stubs GetNetwork() -> nullptr so LTO dead-strips all libesp-ml307.a code.
+    txt = txt.replace('        "infra/network/http/http_download_file.cc"\n', "")
     for dead_dep in [" 78__esp-opus-encoder", " 78__esp-opus"]:
         txt = txt.replace(dead_dep, "")
 
@@ -179,6 +180,25 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = txt.replace(
             "lcd_ll_set_group_clock_coeff(\n            lcd.hal.dev,",
             "lcd_ll_set_group_clock_coeff(\n            0,",
+            1,
+        )
+        txt = txt.replace(
+            "static IRAM_ATTR bool fill_bounce_buffer(uint8_t* buffer) {",
+            '__attribute__((optimize("O3"))) static IRAM_ATTR bool fill_bounce_buffer(uint8_t* buffer) {',
+            1,
+        )
+        txt = txt.replace(
+            "        esp_cache_msync(buffer, lcd.bb_size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);",
+            "        const uint32_t msync_flags = ESP_CACHE_MSYNC_FLAG_DIR_C2M |\n"
+            "            ((((uintptr_t)buffer | (uintptr_t)lcd.bb_size) & 63u) ? ESP_CACHE_MSYNC_FLAG_UNALIGNED : 0u);\n"
+            "        esp_cache_msync(buffer, lcd.bb_size, msync_flags);",
+            1,
+        )
+        txt = txt.replace(
+            "                lcd.bounce_buffer[i], lcd.bb_size,\n                ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED",
+            "                lcd.bounce_buffer[i], lcd.bb_size,\n"
+            "                ESP_CACHE_MSYNC_FLAG_DIR_C2M |\n"
+            "                ((((uintptr_t)lcd.bounce_buffer[i] | (uintptr_t)lcd.bb_size) & 63u) ? ESP_CACHE_MSYNC_FLAG_UNALIGNED : 0u)",
             1,
         )
         lcd.write_text(txt, encoding="utf-8")
@@ -240,7 +260,7 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     def replace_req(src: str, old: str, new: str, label: str) -> str:
         if old in src:
             return src.replace(old, new, 1)
-        if new in src:
+        if new != "" and new in src:
             return src
         raise RuntimeError(f"apply_overlay: missing {label} anchor")
 
@@ -304,7 +324,87 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "}",
             "render_lcd.c pace_phase",
         )
+        # Pre-allocate clear scratch buffers on RenderContext_t instead of 58 malloc/free calls per full clear.
+        rlcd_txt = replace_req(
+            rlcd_txt,
+            "    // Compute a line mask based on the drawn area\n"
+            "    uint8_t* dirtyness = malloc(ctx->display_width / 2);\n"
+            "    assert(dirtyness != NULL);\n\n"
+            "    memset(dirtyness, 0, ctx->display_width / 2);\n\n"
+            "    for (int i = 0; i < ctx->display_width; i++) {\n"
+            "        if ((i >= ctx->area.x) && (i < ctx->area.x + ctx->area.width)) {\n"
+            "            dirtyness[i / 2] |= i % 2 ? 0xF0 : 0x0F;\n"
+            "        }\n"
+            "    }\n"
+            "    epd_populate_line_mask(ctx->line_mask, dirtyness, ctx->display_width / 4);\n\n"
+            "    // mask the line pattern with the populated mask\n"
+            "    memset(ctx->static_line_buffer, fill_byte, ctx->display_width / 4);\n"
+            "    epd_apply_line_mask(ctx->static_line_buffer, ctx->line_mask, ctx->display_width / 4);\n\n"
+            "    free(dirtyness);",
+            "    const bool can_reuse = (ctx->clear_dirtyness != NULL && ctx->last_clear_x == ctx->area.x &&\n"
+            "                            ctx->last_clear_w == ctx->area.width);\n"
+            "    if (can_reuse && ctx->last_clear_color == color) {\n"
+            "        return;\n"
+            "    }\n"
+            "    if (!can_reuse) {\n"
+            "        uint8_t* dirtyness = ctx->clear_dirtyness ? ctx->clear_dirtyness : malloc(ctx->display_width / 2);\n"
+            "        assert(dirtyness != NULL);\n"
+            "        memset(dirtyness, 0, ctx->display_width / 2);\n"
+            "        for (int i = 0; i < ctx->display_width; i++) {\n"
+            "            if ((i >= ctx->area.x) && (i < ctx->area.x + ctx->area.width)) {\n"
+            "                dirtyness[i / 2] |= i % 2 ? 0xF0 : 0x0F;\n"
+            "            }\n"
+            "        }\n"
+            "        epd_populate_line_mask(ctx->line_mask, dirtyness, ctx->display_width / 4);\n"
+            "        if (dirtyness != ctx->clear_dirtyness) free(dirtyness);\n"
+            "        ctx->last_clear_x = ctx->area.x;\n"
+            "        ctx->last_clear_w = ctx->area.width;\n"
+            "    }\n"
+            "    memset(ctx->static_line_buffer, fill_byte, ctx->display_width / 4);\n"
+            "    epd_apply_line_mask(ctx->static_line_buffer, ctx->line_mask, ctx->display_width / 4);\n"
+            "    ctx->last_clear_color = color;",
+            "render_lcd.c reuse clear_dirtyness",
+        )
+        rlcd_txt = replace_req(
+            rlcd_txt,
+            "    ctx->static_line_buffer = malloc(ctx->display_width / 4);\n"
+            "    assert(ctx->static_line_buffer != NULL);",
+            "    const bool temp_line_buf = (ctx->static_line_buffer == NULL);\n"
+            "    if (temp_line_buf) {\n"
+            "        ctx->static_line_buffer = malloc(ctx->display_width / 4);\n"
+            "        assert(ctx->static_line_buffer != NULL);\n"
+            "    }",
+            "render_lcd.c reuse static_line_buffer alloc",
+        )
+        rlcd_txt = replace_req(
+            rlcd_txt,
+            "    free(ctx->static_line_buffer);\n"
+            "    ctx->static_line_buffer = NULL;",
+            "    if (temp_line_buf) {\n"
+            "        free(ctx->static_line_buffer);\n"
+            "        ctx->static_line_buffer = NULL;\n"
+            "        ctx->last_clear_w = -1;\n"
+            "        ctx->last_clear_color = -1;\n"
+            "    }",
+            "render_lcd.c reuse static_line_buffer free",
+        )
         rlcd.write_text(rlcd_txt, encoding="utf-8")
+
+    rctx_h = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "render_context.h"
+    if rctx_h.exists():
+        rctx_txt = rctx_h.read_text(encoding="utf-8")
+        rctx_txt = replace_req(
+            rctx_txt,
+            "    /// line buffer when using epd_push_pixels\n    uint8_t* static_line_buffer;",
+            "    /// line buffer when using epd_push_pixels\n"
+            "    uint8_t* static_line_buffer;\n"
+            "    uint8_t* clear_dirtyness;\n"
+            "    int last_clear_x;\n"
+            "    int last_clear_w;\n"
+            "    int last_clear_color;",
+            "render_context.h clear_dirtyness",
+        )
+        rctx_h.write_text(rctx_txt, encoding="utf-8")
 
     # Forward directional & toggle hints through EpdRequestPageTurn / EpdRequestScreenChange for 85 Hz 1-pass wave.
     epd_hdr = stage_dir / "main" / "ui" / "common" / "drawing" / "adapter" / "epd_refresh.h"
@@ -320,8 +420,15 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             epd_hdr_txt,
             "void EpdRequestScreenChange(bool full_gc = false);",
             "void EpdRequestScreenChange(bool full_gc = false, int direction = 0, bool wave = false, bool clean_clear = false);\n"
-            "void EpdRequestCleanClearNextCommit();",
+            "void EpdRequestCleanClearNextCommit();\n"
+            "bool EpdWaitUiRenderSlot(int64_t deadline_us);",
             "epd_refresh.h EpdRequestScreenChange dir+wave",
+        )
+        epd_hdr_txt = replace_req(
+            epd_hdr_txt,
+            "uint8_t* EpdRenderBuffer();",
+            "uint8_t* EpdRenderBuffer();\nvoid EpdMarkRenderDirtyRows(int y_min, int y_max);",
+            "epd_refresh.h EpdMarkRenderDirtyRows",
         )
         epd_hdr.write_text(epd_hdr_txt, encoding="utf-8")
 
@@ -354,6 +461,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "epd_refresh EpdRefreshGrayRefresh spatial_wave",
         )
         txt = txt.replace('#include "ui/common/drawing/rendering/epd_page_transition.h"\n', '')
+        if "#include <utility>" not in txt:
+            txt = txt.replace("#include <algorithm>\n", "#include <algorithm>\n#include <utility>\n", 1)
         txt = txt.replace(
             "static uint8_t *render_fb, *pending_fb, *effect_fb;\n"
             "static uint8_t* effect_source_fb;\n"
@@ -637,21 +746,292 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "                }",
             "Worker test remove Transition",
         )
-        # Remove dead 3 ms coalescing sleep on screen changes
+        # Remove 60 ms / 3 ms coalescing sleep on screen changes (was broken by empty-string replace_req check)
+        for ms_win in ("60000", "3000"):
+            old_coal = (
+                "            // 合并切页构建与状态更新，仅等待合并窗口的剩余时间。\n"
+                "            if (pending_screen_change) {\n"
+                f"                const int64_t remaining_us = {ms_win} - (esp_timer_get_time() - pending_at);\n"
+                "                if (remaining_us > 0) {\n"
+                "                    wait_ticks = static_cast<TickType_t>(\n"
+                "                        (remaining_us * configTICK_RATE_HZ + 999999) / 1000000);\n"
+                "                    xSemaphoreGive(mailbox);\n"
+                "                    continue;\n"
+                "                }\n"
+                "            }\n"
+            )
+            if old_coal in txt:
+                txt = txt.replace(old_coal, "            // Screen transitions submit immediately without artificial 60 ms hold.\n", 1)
+                break
+        else:
+            raise RuntimeError("apply_overlay: missing epd_refresh coalescing sleep anchor")
+        # 64-byte PSRAM alignment for AXI-GDMA + zero-copy pointer swap with hl->front_fb at Worker dequeue
         txt = replace_req(
             txt,
-            "            // 合并切页构建与状态更新，仅等待合并窗口的剩余时间。\n"
-            "            if (pending_screen_change) {\n"
-            "                const int64_t remaining_us = 3000 - (esp_timer_get_time() - pending_at);\n"
-            "                if (remaining_us > 0) {\n"
-            "                    wait_ticks = static_cast<TickType_t>(\n"
-            "                        (remaining_us * configTICK_RATE_HZ + 999999) / 1000000);\n"
-            "                    xSemaphoreGive(mailbox);\n"
-            "                    continue;\n"
-            "                }\n"
-            "            }\n",
-            "",
-            "remove screen-change coalescing sleep",
+            "    render_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    pending_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));",
+            "    render_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(64, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    pending_fb = static_cast<uint8_t*>(heap_caps_aligned_alloc(64, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));",
+            "epd_refresh 64B align",
+        )
+        txt = replace_req(
+            txt,
+            "static void KeepWhiteBorder(uint8_t* fb) {\n"
+            "    constexpr int border = DISPLAY_WHITE_BORDER_PIXELS;",
+            "static void KeepWhiteBorder(uint8_t* fb) {\n"
+            "    constexpr int border = DISPLAY_WHITE_BORDER_PIXELS;\n"
+            "    if constexpr (border <= 0) return;",
+            "epd_refresh KeepWhiteBorder constexpr",
+        )
+        txt = replace_req(
+            txt,
+            "            memcpy(hl->front_fb, pending_fb, fb_bytes);",
+            "            std::swap(hl->front_fb, pending_fb);\n"
+            "            std::swap(s_pending_dirty_y0, s_front_dirty_y0);\n"
+            "            std::swap(s_pending_dirty_y1, s_front_dirty_y1);",
+            "epd_refresh front_fb zero-copy swap",
+        )
+        txt = replace_req(
+            txt,
+            "uint8_t* EpdRenderBuffer() {\n    return render_fb;\n}",
+            "uint8_t* EpdRenderBuffer() {\n    return render_fb;\n}\n\n"
+            "void EpdMarkRenderDirtyRows(int y_min, int y_max) {\n"
+            "    const int h = epd_height();\n"
+            "    if (h <= 0) return;\n"
+            "    const int lo = std::max(0, y_min);\n"
+            "    const int hi = std::min(h - 1, y_max);\n"
+            "    if (lo > hi) return;\n"
+            "    portENTER_CRITICAL(&s_dirty_mux);\n"
+            "    if (lo < s_ui_dirty_y0) s_ui_dirty_y0 = lo;\n"
+            "    if (hi > s_ui_dirty_y1) s_ui_dirty_y1 = hi;\n"
+            "    portEXIT_CRITICAL(&s_dirty_mux);\n"
+            "}",
+            "epd_refresh EpdMarkRenderDirtyRows",
+        )
+        txt = replace_req(
+            txt,
+            "    memcpy(pending_fb, render_fb, fb_bytes);",
+            "    int uy0, uy1;\n"
+            "    portENTER_CRITICAL(&s_dirty_mux);\n"
+            "    uy0 = s_ui_dirty_y0;\n"
+            "    uy1 = s_ui_dirty_y1;\n"
+            "    s_ui_dirty_y0 = 0x7fffffff;\n"
+            "    s_ui_dirty_y1 = -1;\n"
+            "    portEXIT_CRITICAL(&s_dirty_mux);\n"
+            "    if (uy0 <= uy1) {\n"
+            "        if (uy0 < s_pending_dirty_y0) s_pending_dirty_y0 = uy0;\n"
+            "        if (uy1 > s_pending_dirty_y1) s_pending_dirty_y1 = uy1;\n"
+            "        if (uy0 < s_front_dirty_y0) s_front_dirty_y0 = uy0;\n"
+            "        if (uy1 > s_front_dirty_y1) s_front_dirty_y1 = uy1;\n"
+            "    }\n"
+            "    if (s_pending_dirty_y0 <= s_pending_dirty_y1) {\n"
+            "        const size_t row_bytes = static_cast<size_t>(epd_width() / 2);\n"
+            "        const size_t off = static_cast<size_t>(s_pending_dirty_y0) * row_bytes;\n"
+            "        const size_t len = static_cast<size_t>(s_pending_dirty_y1 - s_pending_dirty_y0 + 1) * row_bytes;\n"
+            "        memcpy(pending_fb + off, render_fb + off, std::min(len, fb_bytes - off));\n"
+            "        s_pending_dirty_y0 = 0x7fffffff;\n"
+            "        s_pending_dirty_y1 = -1;\n"
+            "    }",
+            "epd_refresh dirty row memcpy",
+        )
+        txt = replace_req(
+            txt,
+            "bool EpdSetVcomMv(int vcom_mv) {\n"
+            "    if (!worker || vcom_mv > -EPD_VCOM_MIN_MV || vcom_mv < -EPD_VCOM_MAX_MV || vcom_mv % 10) {",
+            "bool EpdSetVcomMv(int vcom_mv) {\n"
+            "    if (!worker || vcom_mv > -1200 || vcom_mv < -2400 || vcom_mv % 10) {",
+            "epd_refresh VCOM clamp [-2400,-1200]",
+        )
+        # Replace vTaskDelay(1) / vTaskDelay(10ms) poll loops with FreeRTOS task notifications
+        txt = replace_req(
+            txt,
+            "class EpdRefreshPanelRenderGuard {\n"
+            "public:\n"
+            "    EpdRefreshPanelRenderGuard() {\n"
+            "        panel_requested.store(true, std::memory_order_release);\n"
+            "        unsigned expected = 0;\n"
+            "        while (!render_owner.compare_exchange_weak(expected, 2, std::memory_order_acq_rel)) {\n"
+            "            expected = 0;\n"
+            "            vTaskDelay(1);\n"
+            "        }\n"
+            "        panel_requested.store(false, std::memory_order_release);\n"
+            "    }\n\n"
+            "    ~EpdRefreshPanelRenderGuard() {\n"
+            "        render_owner.store(0, std::memory_order_release);\n"
+            "    }\n"
+            "};",
+            "static portMUX_TYPE s_wait_mux = portMUX_INITIALIZER_UNLOCKED;\n"
+            "static TaskHandle_t s_done_waiters[4] = {};\n"
+            "static std::atomic<TaskHandle_t> s_panel_waiter{nullptr};\n"
+            "static std::atomic<TaskHandle_t> s_ui_waiter{nullptr};\n"
+            "static portMUX_TYPE s_dirty_mux = portMUX_INITIALIZER_UNLOCKED;\n"
+            "static int s_ui_dirty_y0 = 0x7fffffff, s_ui_dirty_y1 = -1;\n"
+            "static int s_pending_dirty_y0 = 0x7fffffff, s_pending_dirty_y1 = -1;\n"
+            "static int s_front_dirty_y0 = 0x7fffffff, s_front_dirty_y1 = -1;\n\n"
+            "class EpdRefreshPanelRenderGuard {\n"
+            "public:\n"
+            "    EpdRefreshPanelRenderGuard() {\n"
+            "        panel_requested.store(true, std::memory_order_release);\n"
+            "        const TaskHandle_t self = xTaskGetCurrentTaskHandle();\n"
+            "        for (;;) {\n"
+            "            unsigned expected = 0;\n"
+            "            if (render_owner.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {\n"
+            "                break;\n"
+            "            }\n"
+            "            s_panel_waiter.store(self, std::memory_order_release);\n"
+            "            expected = 0;\n"
+            "            if (render_owner.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {\n"
+            "                TaskHandle_t cur = self;\n"
+            "                s_panel_waiter.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);\n"
+            "                break;\n"
+            "            }\n"
+            "            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));\n"
+            "        }\n"
+            "        panel_requested.store(false, std::memory_order_release);\n"
+            "    }\n\n"
+            "    ~EpdRefreshPanelRenderGuard() {\n"
+            "        render_owner.store(0, std::memory_order_release);\n"
+            "        if (TaskHandle_t w = s_ui_waiter.exchange(nullptr, std::memory_order_acq_rel)) {\n"
+            "            xTaskNotifyGive(w);\n"
+            "        }\n"
+            "    }\n"
+            "};",
+            "epd_refresh EpdRefreshPanelRenderGuard notify",
+        )
+        txt = replace_req(
+            txt,
+            "void EpdEndUiRender() {\n"
+            "    assert(ui_render_task.load(std::memory_order_acquire) == xTaskGetCurrentTaskHandle());\n"
+            "    assert(ui_render_depth > 0);\n"
+            "    if (--ui_render_depth != 0) {\n"
+            "        return;\n"
+            "    }\n"
+            "    ui_render_task.store(nullptr, std::memory_order_release);\n"
+            "    render_owner.store(0, std::memory_order_release);\n"
+            "}",
+            "void EpdEndUiRender() {\n"
+            "    assert(ui_render_task.load(std::memory_order_acquire) == xTaskGetCurrentTaskHandle());\n"
+            "    assert(ui_render_depth > 0);\n"
+            "    if (--ui_render_depth != 0) {\n"
+            "        return;\n"
+            "    }\n"
+            "    ui_render_task.store(nullptr, std::memory_order_release);\n"
+            "    render_owner.store(0, std::memory_order_release);\n"
+            "    if (TaskHandle_t w = s_panel_waiter.exchange(nullptr, std::memory_order_acq_rel)) {\n"
+            "        xTaskNotifyGive(w);\n"
+            "    }\n"
+            "}\n\n"
+            "bool EpdWaitUiRenderSlot(int64_t deadline_us) {\n"
+            "    const TaskHandle_t self = xTaskGetCurrentTaskHandle();\n"
+            "    for (;;) {\n"
+            "        if (EpdTryBeginUiRender()) {\n"
+            "            TaskHandle_t cur = self;\n"
+            "            s_ui_waiter.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);\n"
+            "            return true;\n"
+            "        }\n"
+            "        const int64_t now = esp_timer_get_time();\n"
+            "        if (now >= deadline_us) {\n"
+            "            TaskHandle_t cur = self;\n"
+            "            s_ui_waiter.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);\n"
+            "            return false;\n"
+            "        }\n"
+            "        s_ui_waiter.store(self, std::memory_order_release);\n"
+            "        if (EpdTryBeginUiRender()) {\n"
+            "            TaskHandle_t cur = self;\n"
+            "            s_ui_waiter.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);\n"
+            "            return true;\n"
+            "        }\n"
+            "        const int64_t rem_ms = std::min<int64_t>((deadline_us - now + 999) / 1000, 20);\n"
+            "        ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(rem_ms)));\n"
+            "    }\n"
+            "}",
+            "epd_refresh EpdEndUiRender + EpdWaitUiRenderSlot",
+        )
+        txt = replace_req(
+            txt,
+            "            completed.store(consumed, std::memory_order_release);\n"
+            "            xSemaphoreGive(mailbox);",
+            "            completed.store(consumed, std::memory_order_release);\n"
+            "            xSemaphoreGive(mailbox);\n"
+            "            TaskHandle_t wake[4]{};\n"
+            "            portENTER_CRITICAL(&s_wait_mux);\n"
+            "            for (size_t i = 0; i < 4; ++i) {\n"
+            "                wake[i] = s_done_waiters[i];\n"
+            "                s_done_waiters[i] = nullptr;\n"
+            "            }\n"
+            "            portEXIT_CRITICAL(&s_wait_mux);\n"
+            "            for (TaskHandle_t t : wake) {\n"
+            "                if (t != nullptr) xTaskNotifyGive(t);\n"
+            "            }",
+            "epd_refresh Worker wake done_waiters",
+        )
+        txt = replace_req(
+            txt,
+            "bool EpdWait(uint32_t sequence, uint32_t timeout_ms) {\n"
+            "    if (!sequence) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    const int64_t until = esp_timer_get_time() + timeout_ms * 1000LL;\n"
+            "    while (static_cast<int32_t>(completed.load(std::memory_order_acquire) - sequence) < 0) {\n"
+            "        if (ui_render_task.load(std::memory_order_acquire) == xTaskGetCurrentTaskHandle()) {\n"
+            "            ESP_LOGE(TAG, \"panel wait inside UI render\");\n"
+            "            return false;\n"
+            "        }\n"
+            "        if (esp_timer_get_time() > until) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        vTaskDelay(pdMS_TO_TICKS(10));\n"
+            "    }\n"
+            "    return last_error.load() == 0;\n"
+            "}",
+            "bool EpdWait(uint32_t sequence, uint32_t timeout_ms) {\n"
+            "    if (!sequence) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    const int64_t until = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000LL;\n"
+            "    const TaskHandle_t self = xTaskGetCurrentTaskHandle();\n"
+            "    struct WaitCleanup {\n"
+            "        TaskHandle_t t;\n"
+            "        ~WaitCleanup() {\n"
+            "            portENTER_CRITICAL(&s_wait_mux);\n"
+            "            for (auto& w : s_done_waiters) {\n"
+            "                if (w == t) w = nullptr;\n"
+            "            }\n"
+            "            portEXIT_CRITICAL(&s_wait_mux);\n"
+            "        }\n"
+            "    } cleanup{self};\n"
+            "    while (static_cast<int32_t>(completed.load(std::memory_order_acquire) - sequence) < 0) {\n"
+            "        if (ui_render_task.load(std::memory_order_acquire) == self) {\n"
+            "            ESP_LOGE(TAG, \"panel wait inside UI render\");\n"
+            "            return false;\n"
+            "        }\n"
+            "        const int64_t now = esp_timer_get_time();\n"
+            "        if (now > until) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        bool registered = false;\n"
+            "        portENTER_CRITICAL(&s_wait_mux);\n"
+            "        for (auto& w : s_done_waiters) {\n"
+            "            if (w == nullptr || w == self) {\n"
+            "                w = self;\n"
+            "                registered = true;\n"
+            "                break;\n"
+            "            }\n"
+            "        }\n"
+            "        portEXIT_CRITICAL(&s_wait_mux);\n"
+            "        if (static_cast<int32_t>(completed.load(std::memory_order_acquire) - sequence) >= 0) {\n"
+            "            break;\n"
+            "        }\n"
+            "        if (registered) {\n"
+            "            const int64_t rem_ms = std::max<int64_t>(1, (until - now + 999) / 1000);\n"
+            "            ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(rem_ms)));\n"
+            "        } else {\n"
+            "            vTaskDelay(1);\n"
+            "        }\n"
+            "    }\n"
+            "    return last_error.load() == 0;\n"
+            "}",
+            "epd_refresh EpdWait notify",
         )
         txt = replace_req(
             txt,
@@ -892,6 +1272,34 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "        }\n"
             "    }"
         )
+        txt = replace_req(
+            txt,
+            "        if (gray.spatial_wave && !cleanup && pattern < 0 && (mode == MODE_DU || mode == MODE_GL16)) {\n"
+            "            EpdPackDifference(hl->difference_fb, hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            const int spatial_mode = mode | MODE_SPATIAL_WIPE_GL | ((orient & 3) << 13) | MODE_PACKING_1PPB_DIFFERENCE;",
+            "        if (gray.spatial_wave && !cleanup && pattern < 0 && (mode == MODE_DU || mode == MODE_GL16)) {\n"
+            "            if (!gray.reuse_change_analysis) {\n"
+            "                EpdPackDifference(hl->difference_fb, hl->back_fb, hl->front_fb, fb_bytes);\n"
+            "            }\n"
+            "            epd_hl_invalidate_diff();\n"
+            "            const int spatial_mode = mode | MODE_SPATIAL_WIPE_GL | ((orient & 3) << 13) | MODE_PACKING_1PPB_DIFFERENCE;",
+            "Draw skip duplicate EpdPackDifference",
+        )
+        txt = replace_req(
+            txt,
+            "            const auto analysis = EpdAnalyzeChanges(hl->back_fb, hl->front_fb, fb_bytes);",
+            "            KeepWhiteBorder(hl->front_fb);\n"
+            "            EpdChangeAnalysis analysis{};\n"
+            "            epd_hl_prepare_diff(hl, &analysis.changed, &analysis.binary, &analysis.writes_gray);",
+            "Worker fused epd_hl_prepare_diff",
+        )
+        txt = replace_req(
+            txt,
+            "            if (deferred) {\n",
+            "            if (deferred) {\n"
+            "                epd_hl_invalidate_diff();\n",
+            "Worker invalidate diff on defer",
+        )
         if old_rec in txt:
             txt = txt.replace(old_rec, new_rec, 1)
         epd_ref.write_text(txt, encoding="utf-8")
@@ -988,7 +1396,691 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             'ESP_LOGI("EpdStack", "epd_prep x%d stack=%uB in INTERNAL DRAM",',
             1,
         )
+        # Pre-allocate clear scratch buffers in epd_renderer_init() once instead of 58 malloc/free calls per clear.
+        txt = replace_req(
+            txt,
+            "    render_context.conversion_lut_size = lut_size;\n"
+            "    render_context.static_line_buffer = NULL;",
+            "    render_context.conversion_lut_size = lut_size;\n"
+            "    render_context.static_line_buffer = (uint8_t*)heap_caps_malloc(\n"
+            "        render_context.display_width / 4, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);\n"
+            "    render_context.clear_dirtyness = (uint8_t*)heap_caps_malloc(\n"
+            "        render_context.display_width / 2, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);\n"
+            "    render_context.last_clear_x = -1;\n"
+            "    render_context.last_clear_w = -1;\n"
+            "    render_context.last_clear_color = -1;\n"
+            "    assert(render_context.static_line_buffer != NULL && render_context.clear_dirtyness != NULL);",
+            "render.c prealloc clear scratch",
+        )
+        txt = replace_req(
+            txt,
+            "    render_context.error = EPD_DRAW_SUCCESS;",
+            "    render_context.last_clear_w = -1;\n"
+            "    render_context.last_clear_color = -1;\n"
+            "    render_context.error = EPD_DRAW_SUCCESS;",
+            "render.c invalidate clear cache on draw",
+        )
+        txt = replace_req(
+            txt,
+            "#ifdef RENDER_METHOD_LCD\n"
+            "uint32_t epd_interlace_4bpp_line_VE(",
+            "#ifdef RENDER_METHOD_LCD\n"
+            "uint32_t epd_interlace_4bpp_line_analyze_VE(\n"
+            "    const uint8_t* to, const uint8_t* from, uint8_t* interlaced, uint8_t* col_dirtyness, int fb_width,\n"
+            "    uint32_t* out_changed, bool* io_binary, bool* io_writes_gray, bool* out_needs_eq);\n"
+            "uint32_t epd_interlace_4bpp_line_VE(",
+            "render.c declare epd_interlace_4bpp_line_analyze_VE",
+        )
+        txt = replace_req(
+            txt,
+            "EpdRect epd_difference_image_cropped(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    EpdRect crop_to,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtyness\n"
+            ") {\n"
+            "    EpdRect result = epd_difference_image_base(\n"
+            "        to, from, crop_to, epd_width(), epd_height(), interlaced, dirty_lines, col_dirtyness\n"
+            "    );\n"
+            "    return result;\n"
+            "}",
+            "EpdRect epd_difference_image_cropped(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    EpdRect crop_to,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtyness\n"
+            ") {\n"
+            "    EpdRect result = epd_difference_image_base(\n"
+            "        to, from, crop_to, epd_width(), epd_height(), interlaced, dirty_lines, col_dirtyness\n"
+            "    );\n"
+            "    return result;\n"
+            "}\n\n"
+            "EpdRect epd_difference_image_analyze(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtyness,\n"
+            "    int* out_changed,\n"
+            "    bool* out_binary,\n"
+            "    bool* out_writes_gray,\n"
+            "    bool* out_eq_lines\n"
+            ") {\n"
+            "    const int fb_width = epd_width();\n"
+            "    const int fb_height = epd_height();\n"
+            "#ifdef RENDER_METHOD_LCD\n"
+            "    memset(col_dirtyness, 0, fb_width / 2);\n"
+            "    memset(dirty_lines, 0, sizeof(bool) * fb_height);\n"
+            "    uint32_t total_changed = 0;\n"
+            "    bool binary = true;\n"
+            "    bool writes_gray = false;\n"
+            "    for (int y = 0; y < fb_height; y++) {\n"
+            "        uint32_t offset = (uint32_t)y * (uint32_t)(fb_width / 2);\n"
+            "        uint32_t line_changed = 0;\n"
+            "        bool line_eq = true;\n"
+            "        int dirty = epd_interlace_4bpp_line_analyze_VE(\n"
+            "            to + offset, from + offset, interlaced + offset * 2, col_dirtyness, fb_width,\n"
+            "            &line_changed, &binary, &writes_gray, out_eq_lines ? &line_eq : NULL);\n"
+            "        total_changed += line_changed;\n"
+            "        dirty_lines[y] = dirty != 0;\n"
+            "        if (out_eq_lines) out_eq_lines[y] = line_eq;\n"
+            "    }\n"
+            "    if (out_changed) *out_changed = (int)total_changed;\n"
+            "    if (out_binary) *out_binary = binary;\n"
+            "    if (out_writes_gray) *out_writes_gray = writes_gray;\n"
+            "    int min_x, min_y, max_x, max_y;\n"
+            "    for (min_x = 0; min_x < fb_width; min_x++) {\n"
+            "        uint8_t mask = (min_x & 1) ? 0xF0 : 0x0F;\n"
+            "        if ((col_dirtyness[min_x / 2] & mask) != 0) break;\n"
+            "    }\n"
+            "    for (max_x = fb_width - 1; max_x >= 0; max_x--) {\n"
+            "        uint8_t mask = (max_x & 1) ? 0xF0 : 0x0F;\n"
+            "        if ((col_dirtyness[max_x / 2] & mask) != 0) break;\n"
+            "    }\n"
+            "    for (min_y = 0; min_y < fb_height; min_y++) {\n"
+            "        if (dirty_lines[min_y]) break;\n"
+            "    }\n"
+            "    for (max_y = fb_height - 1; max_y >= 0; max_y--) {\n"
+            "        if (dirty_lines[max_y]) break;\n"
+            "    }\n"
+            "    EpdRect crop_rect = {\n"
+            "        .x = min_x,\n"
+            "        .y = min_y,\n"
+            "        .width = max(max_x - min_x + 1, 0),\n"
+            "        .height = max(max_y - min_y + 1, 0),\n"
+            "    };\n"
+            "    return crop_rect;\n"
+            "#else\n"
+            "    EpdRect r = epd_difference_image_base(to, from, epd_full_screen(), fb_width, fb_height, interlaced, dirty_lines, col_dirtyness);\n"
+            "    if (out_changed) *out_changed = (r.width > 0 && r.height > 0) ? r.width * r.height : 0;\n"
+            "    if (out_binary) *out_binary = false;\n"
+            "    if (out_writes_gray) *out_writes_gray = true;\n"
+            "    return r;\n"
+            "#endif\n"
+            "}",
+            "render.c epd_difference_image_analyze",
+        )
+        txt = replace_req(
+            txt,
+            "    heap_caps_free(render_context.line_mask);",
+            "    heap_caps_free(render_context.line_mask);\n"
+            "    heap_caps_free(render_context.static_line_buffer);\n"
+            "    heap_caps_free(render_context.clear_dirtyness);\n"
+            "    render_context.static_line_buffer = NULL;\n"
+            "    render_context.clear_dirtyness = NULL;",
+            "render.c free clear scratch",
+        )
         epd_render.write_text(txt, encoding="utf-8")
+
+    # Optimize epdiy_riscv_ve_stub.c (delta==0 fast-path + fused analyze) & highlevel.c (precomputed diff + cropped copy/draw)
+    ve_stub = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "epdiy_riscv_ve_stub.c"
+    if ve_stub.exists():
+        vtxt = ve_stub.read_text(encoding="utf-8")
+        vtxt = replace_req(
+            vtxt,
+            "    for (int word = 0; word < words; ++word) {\n"
+            "        const uint32_t t = target[word];\n"
+            "        const uint32_t f = previous[word];\n"
+            "        const uint32_t delta = t ^ f;\n"
+            "        columns[word] |= delta;\n"
+            "        dirty |= delta;\n"
+            "        output[word * 2] = (epd_expand_nibbles(t & 0xffffu) << 4) | epd_expand_nibbles(f & 0xffffu);\n"
+            "        output[word * 2 + 1] = (epd_expand_nibbles(t >> 16) << 4) | epd_expand_nibbles(f >> 16);\n"
+            "    }",
+            "    for (int word = 0; word < words; ++word) {\n"
+            "        const uint32_t t = target[word];\n"
+            "        const uint32_t f = previous[word];\n"
+            "        if (t == f) {\n"
+            "            if (t == 0xffffffffu) {\n"
+            "                output[word * 2] = 0xffffffffu;\n"
+            "                output[word * 2 + 1] = 0xffffffffu;\n"
+            "            } else if (t == 0u) {\n"
+            "                output[word * 2] = 0u;\n"
+            "                output[word * 2 + 1] = 0u;\n"
+            "            } else {\n"
+            "                const uint32_t e0 = epd_expand_nibbles(t & 0xffffu);\n"
+            "                const uint32_t e1 = epd_expand_nibbles(t >> 16);\n"
+            "                output[word * 2] = e0 | (e0 << 4);\n"
+            "                output[word * 2 + 1] = e1 | (e1 << 4);\n"
+            "            }\n"
+            "            continue;\n"
+            "        }\n"
+            "        const uint32_t delta = t ^ f;\n"
+            "        columns[word] |= delta;\n"
+            "        dirty |= delta;\n"
+            "        output[word * 2] = (epd_expand_nibbles(t & 0xffffu) << 4) | epd_expand_nibbles(f & 0xffffu);\n"
+            "        output[word * 2 + 1] = (epd_expand_nibbles(t >> 16) << 4) | epd_expand_nibbles(f >> 16);\n"
+            "    }",
+            "epdiy_riscv_ve_stub delta==0 fast-path",
+        )
+        vtxt = replace_req(
+            vtxt,
+            "    return (dirty & 15u) | tail_dirty;\n"
+            "}\n",
+            "    return (dirty & 15u) | tail_dirty;\n"
+            "}\n\n"
+            "static inline uint32_t ve_nonzero_nibbles(uint32_t v) {\n"
+            "    return (v | (v >> 1) | (v >> 2) | (v >> 3)) & 0x11111111u;\n"
+            "}\n"
+            "static inline uint32_t ve_gray_nibbles(uint32_t v) {\n"
+            "    return ((v ^ (v >> 1)) | (v ^ (v >> 2)) | (v ^ (v >> 3))) & 0x11111111u;\n"
+            "}\n\n"
+            "__attribute__((optimize(\"O3\"))) uint32_t epd_interlace_4bpp_line_analyze_VE(\n"
+            "    const uint8_t* to, const uint8_t* from, uint8_t* interlaced, uint8_t* col_dirtyness, int fb_width,\n"
+            "    uint32_t* out_changed, bool* io_binary, bool* io_writes_gray, bool* out_needs_eq) {\n"
+            "    if (!to || !from || !interlaced || !col_dirtyness || fb_width <= 0) {\n"
+            "        if (out_needs_eq) *out_needs_eq = true;\n"
+            "        return 0;\n"
+            "    }\n"
+            "    if (((uintptr_t)to | (uintptr_t)from | (uintptr_t)interlaced | (uintptr_t)col_dirtyness) & 3) {\n"
+            "        if (out_needs_eq) *out_needs_eq = true;\n"
+            "        const uint32_t d = epd_interlace_scalar(to, from, interlaced, col_dirtyness, fb_width);\n"
+            "        const int bytes = fb_width >> 1;\n"
+            "        for (int i = 0; i < bytes; ++i) {\n"
+            "            const unsigned av = from[i], bv = to[i], delta = av ^ bv;\n"
+            "            const uint32_t nz = ve_nonzero_nibbles(delta);\n"
+            "            *out_changed += (unsigned)(bool)(delta & 15u) + (unsigned)(bool)(delta & 240u);\n"
+            "            if (*io_binary || !*io_writes_gray) {\n"
+            "                const uint32_t tg = ve_gray_nibbles(bv);\n"
+            "                *io_binary = *io_binary && (tg | ve_gray_nibbles(av)) == 0;\n"
+            "                *io_writes_gray |= (tg & nz) != 0;\n"
+            "            }\n"
+            "        }\n"
+            "        return d;\n"
+            "    }\n"
+            "    typedef uint32_t EpdAliasWord __attribute__((may_alias));\n"
+            "    const EpdAliasWord* target = (const EpdAliasWord*)to;\n"
+            "    const EpdAliasWord* previous = (const EpdAliasWord*)from;\n"
+            "    EpdAliasWord* output = (EpdAliasWord*)interlaced;\n"
+            "    EpdAliasWord* columns = (EpdAliasWord*)col_dirtyness;\n"
+            "    uint32_t dirty = 0, ch_cnt = 0;\n"
+            "    bool bin = *io_binary;\n"
+            "    bool wg = *io_writes_gray;\n"
+            "    bool needs_eq = false;\n"
+            "    const int words = fb_width / 8;\n"
+            "    for (int word = 0; word < words; ++word) {\n"
+            "        const uint32_t t = target[word];\n"
+            "        const uint32_t f = previous[word];\n"
+            "        if (t == f) {\n"
+            "            if (t == 0xffffffffu) {\n"
+            "                output[word * 2] = 0xffffffffu;\n"
+            "                output[word * 2 + 1] = 0xffffffffu;\n"
+            "            } else if (t == 0u) {\n"
+            "                output[word * 2] = 0u;\n"
+            "                output[word * 2 + 1] = 0u;\n"
+            "                needs_eq = true;\n"
+            "            } else {\n"
+            "                const uint32_t e0 = epd_expand_nibbles(t & 0xffffu);\n"
+            "                const uint32_t e1 = epd_expand_nibbles(t >> 16);\n"
+            "                output[word * 2] = e0 | (e0 << 4);\n"
+            "                output[word * 2 + 1] = e1 | (e1 << 4);\n"
+            "                if (bin && ve_gray_nibbles(t) != 0) bin = false;\n"
+            "                needs_eq = true;\n"
+            "            }\n"
+            "            continue;\n"
+            "        }\n"
+            "        needs_eq = true;\n"
+            "        const uint32_t delta = t ^ f;\n"
+            "        columns[word] |= delta;\n"
+            "        dirty |= delta;\n"
+            "        const uint32_t nz = ve_nonzero_nibbles(delta);\n"
+            "        ch_cnt += (nz * 0x11111111u) >> 28;\n"
+            "        if (bin || !wg) {\n"
+            "            const uint32_t tg = ve_gray_nibbles(t);\n"
+            "            bin = bin && (tg | ve_gray_nibbles(f)) == 0;\n"
+            "            wg |= (tg & nz) != 0;\n"
+            "        }\n"
+            "        output[word * 2] = (epd_expand_nibbles(t & 0xffffu) << 4) | epd_expand_nibbles(f & 0xffffu);\n"
+            "        output[word * 2 + 1] = (epd_expand_nibbles(t >> 16) << 4) | epd_expand_nibbles(f >> 16);\n"
+            "    }\n"
+            "    dirty |= dirty >> 16;\n"
+            "    dirty |= dirty >> 8;\n"
+            "    dirty |= dirty >> 4;\n"
+            "    const int tail_bytes = (fb_width - words * 8) >> 1;\n"
+            "    if (tail_bytes > 0) needs_eq = true;\n"
+            "    for (int i = 0; i < tail_bytes; ++i) {\n"
+            "        const unsigned av = (previous ? from[words * 4 + i] : 0), bv = to[words * 4 + i], delta = av ^ bv;\n"
+            "        const uint32_t nz = ve_nonzero_nibbles(delta);\n"
+            "        ch_cnt += (unsigned)(bool)(delta & 15u) + (unsigned)(bool)(delta & 240u);\n"
+            "        if (bin || !wg) {\n"
+            "            const uint32_t tg = ve_gray_nibbles(bv);\n"
+            "            bin = bin && (tg | ve_gray_nibbles(av)) == 0;\n"
+            "            wg |= (tg & nz) != 0;\n"
+            "        }\n"
+            "    }\n"
+            "    const uint32_t tail_dirty = epd_interlace_scalar(\n"
+            "        to + words * 4, from + words * 4, interlaced + words * 8, col_dirtyness + words * 4, fb_width - words * 8);\n"
+            "    *out_changed = ch_cnt;\n"
+            "    *io_binary = bin;\n"
+            "    *io_writes_gray = wg;\n"
+            "    if (out_needs_eq) *out_needs_eq = needs_eq;\n"
+            "    return (dirty & 15u) | tail_dirty;\n"
+            "}\n",
+            "epdiy_riscv_ve_stub analyze helper",
+        )
+        vtxt = replace_req(
+            vtxt,
+            "    #if defined(CONFIG_IDF_TARGET_ESP32S31)\n"
+            "    #define LUT4(in)                                                              \\\n"
+            "    ((uint8_t)(lut[0x300 + ((in) & 0xFFu)] | lut[0x200 + (((in) >> 8) & 0xFFu)] | \\\n"
+            "               lut[0x100 + (((in) >> 16) & 0xFFu)] | lut[(in) >> 24]))\n"
+            "    #else\n"
+            "    #define LUT4(in)                                                                 \\\n"
+            "    ((uint8_t)(lut[((in) >> 24) << 2] << 6 | lut[(((in) >> 16) & 0xFFu) << 2] << 4 | \\\n"
+            "               lut[(((in) >> 8) & 0xFFu) << 2] << 2 | lut[((in) & 0xFFu) << 2]))\n"
+            "    #endif\n\n"
+            "    for (; j + 4 <= n; j += 4) {\n"
+            "        const uint32_t in0 = ld[j];\n"
+            "        const uint32_t in1 = ld[j + 1];\n"
+            "        const uint32_t in2 = ld[j + 2];\n"
+            "        const uint32_t in3 = ld[j + 3];\n"
+            "        epd_input[j] = LUT4(in0);\n"
+            "        epd_input[j + 1] = LUT4(in1);\n"
+            "        epd_input[j + 2] = LUT4(in2);\n"
+            "        epd_input[j + 3] = LUT4(in3);\n"
+            "    }",
+            "    #if defined(CONFIG_IDF_TARGET_ESP32S31)\n"
+            "    #define LUT4(in)                                                              \\\n"
+            "    ((uint8_t)(lut[0x300 + ((in) & 0xFFu)] | lut[0x200 + (((in) >> 8) & 0xFFu)] | \\\n"
+            "               lut[0x100 + (((in) >> 16) & 0xFFu)] | lut[(in) >> 24]))\n"
+            "    if (((uintptr_t)epd_input & 3u) == 0) {\n"
+            "        const uint32_t ff_word = (uint32_t)(uint8_t)(lut[0x3FF] | lut[0x2FF] | lut[0x1FF] | lut[0x0FF]) * 0x01010101u;\n"
+            "        const uint32_t z0_word = (uint32_t)(uint8_t)(lut[0x300] | lut[0x200] | lut[0x100] | lut[0x000]) * 0x01010101u;\n"
+            "        uint32_t* out32 = (uint32_t*)epd_input;\n"
+            "        for (; j + 4 <= n; j += 4, out32++) {\n"
+            "            const uint32_t in0 = ld[j], in1 = ld[j + 1], in2 = ld[j + 2], in3 = ld[j + 3];\n"
+            "            if ((in0 & in1 & in2 & in3) == 0xFFFFFFFFu) {\n"
+            "                *out32 = ff_word;\n"
+            "            } else if ((in0 | in1 | in2 | in3) == 0u) {\n"
+            "                *out32 = z0_word;\n"
+            "            } else {\n"
+            "                *out32 = (uint32_t)LUT4(in0) | ((uint32_t)LUT4(in1) << 8)\n"
+            "                       | ((uint32_t)LUT4(in2) << 16) | ((uint32_t)LUT4(in3) << 24);\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    #else\n"
+            "    #define LUT4(in)                                                                 \\\n"
+            "    ((uint8_t)(lut[((in) >> 24) << 2] << 6 | lut[(((in) >> 16) & 0xFFu) << 2] << 4 | \\\n"
+            "               lut[(((in) >> 8) & 0xFFu) << 2] << 2 | lut[((in) & 0xFFu) << 2]))\n"
+            "    for (; j + 4 <= n; j += 4) {\n"
+            "        const uint32_t in0 = ld[j];\n"
+            "        const uint32_t in1 = ld[j + 1];\n"
+            "        const uint32_t in2 = ld[j + 2];\n"
+            "        const uint32_t in3 = ld[j + 3];\n"
+            "        epd_input[j] = LUT4(in0);\n"
+            "        epd_input[j + 1] = LUT4(in1);\n"
+            "        epd_input[j + 2] = LUT4(in2);\n"
+            "        epd_input[j + 3] = LUT4(in3);\n"
+            "    }\n"
+            "    #endif",
+            "epdiy_riscv_ve_stub word-packed LUT4",
+        )
+        ve_stub.write_text(vtxt, encoding="utf-8")
+
+    epdiy_h = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "epdiy.h"
+    if epdiy_h.exists():
+        eh_txt = epdiy_h.read_text(encoding="utf-8")
+        eh_txt = replace_req(
+            eh_txt,
+            "EpdRect epd_difference_image(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtiness\n"
+            ");",
+            "EpdRect epd_difference_image(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtiness\n"
+            ");\n\n"
+            "EpdRect epd_difference_image_analyze(\n"
+            "    const uint8_t* to,\n"
+            "    const uint8_t* from,\n"
+            "    uint8_t* interlaced,\n"
+            "    bool* dirty_lines,\n"
+            "    uint8_t* col_dirtiness,\n"
+            "    int* out_changed,\n"
+            "    bool* out_binary,\n"
+            "    bool* out_writes_gray,\n"
+            "    bool* out_eq_lines\n"
+            ");",
+            "epdiy.h epd_difference_image_analyze",
+        )
+        epdiy_h.write_text(eh_txt, encoding="utf-8")
+
+    hl_h = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "epd_highlevel.h"
+    if hl_h.exists():
+        hh_txt = hl_h.read_text(encoding="utf-8")
+        hh_txt = replace_req(
+            hh_txt,
+            "void epd_hl_set_all_white(EpdiyHighlevelState* state);",
+            "void epd_hl_set_all_white(EpdiyHighlevelState* state);\n"
+            "EpdRect epd_hl_prepare_diff(EpdiyHighlevelState* state, int* out_changed, bool* out_binary, bool* out_writes_gray);\n"
+            "void epd_hl_invalidate_diff(void);",
+            "epd_highlevel.h prepare_diff",
+        )
+        hl_h.write_text(hh_txt, encoding="utf-8")
+
+    hl_c = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "highlevel.c"
+    if hl_c.exists():
+        hctxt = hl_c.read_text(encoding="utf-8")
+        hctxt = replace_req(
+            hctxt,
+            "static bool already_initialized = 0;",
+            "static bool already_initialized = 0;\n"
+            "static bool s_diff_cache_valid = false;\n"
+            "static EpdiyHighlevelState* s_diff_cache_state = NULL;\n"
+            "static const uint8_t* s_diff_cache_front = NULL;\n"
+            "static const uint8_t* s_diff_cache_back = NULL;\n"
+            "static EpdRect s_diff_cache_rect = {0};\n"
+            "static bool s_eq_lines[1216];\n"
+            "static bool s_eq_cache_valid = false;\n\n"
+            "void epd_hl_invalidate_diff(void) {\n"
+            "    s_diff_cache_valid = false;\n"
+            "    s_eq_cache_valid = false;\n"
+            "}\n\n"
+            "EpdRect epd_hl_prepare_diff(EpdiyHighlevelState* state, int* out_changed, bool* out_binary, bool* out_writes_gray) {\n"
+            "    assert(state != NULL);\n"
+            "    bool* eq_ptr = (epd_height() <= 1216) ? s_eq_lines : NULL;\n"
+            "    EpdRect r = epd_difference_image_analyze(\n"
+            "        state->front_fb, state->back_fb, state->difference_fb,\n"
+            "        state->dirty_lines, state->dirty_columns,\n"
+            "        out_changed, out_binary, out_writes_gray, eq_ptr);\n"
+            "    s_diff_cache_state = state;\n"
+            "    s_diff_cache_front = state->front_fb;\n"
+            "    s_diff_cache_back = state->back_fb;\n"
+            "    s_diff_cache_rect = r;\n"
+            "    s_diff_cache_valid = true;\n"
+            "    s_eq_cache_valid = (eq_ptr != NULL);\n"
+            "    return r;\n"
+            "}",
+            "highlevel.c cache decl",
+        )
+        hctxt = replace_req(
+            hctxt,
+            "    epd_difference_image_cropped(\n"
+            "        state->front_fb,\n"
+            "        state->back_fb,\n"
+            "        area,\n"
+            "        state->difference_fb,\n"
+            "        state->dirty_lines,\n"
+            "        state->dirty_columns\n"
+            "    );",
+            "    if (s_diff_cache_valid && s_diff_cache_state == state &&\n"
+            "        s_diff_cache_front == state->front_fb && s_diff_cache_back == state->back_fb) {\n"
+            "        s_diff_cache_valid = false;\n"
+            "        s_eq_cache_valid = false;\n"
+            "    } else {\n"
+            "        s_diff_cache_valid = false;\n"
+            "        s_eq_cache_valid = false;\n"
+            "        epd_difference_image_cropped(\n"
+            "            state->front_fb,\n"
+            "            state->back_fb,\n"
+            "            area,\n"
+            "            state->difference_fb,\n"
+            "            state->dirty_lines,\n"
+            "            state->dirty_columns\n"
+            "        );\n"
+            "    }",
+            "highlevel.c full reuse diff",
+        )
+        hctxt = replace_req(
+            hctxt,
+            "    // FIXME: use crop information here, if available\n"
+            "    EpdRect diff_area = epd_difference_image_cropped(\n"
+            "        state->front_fb,\n"
+            "        state->back_fb,\n"
+            "        area,\n"
+            "        state->difference_fb,\n"
+            "        state->dirty_lines,\n"
+            "        state->dirty_columns\n"
+            "    );",
+            "    EpdRect diff_area;\n"
+            "    bool* eq_lines = NULL;\n"
+            "    if (s_diff_cache_valid && s_diff_cache_state == state &&\n"
+            "        s_diff_cache_front == state->front_fb && s_diff_cache_back == state->back_fb &&\n"
+            "        area.x == 0 && area.y == 0 && area.width == epd_width() && area.height == epd_height()) {\n"
+            "        diff_area = s_diff_cache_rect;\n"
+            "        if (s_eq_cache_valid) eq_lines = s_eq_lines;\n"
+            "        s_diff_cache_valid = false;\n"
+            "        s_eq_cache_valid = false;\n"
+            "    } else {\n"
+            "        s_diff_cache_valid = false;\n"
+            "        s_eq_cache_valid = false;\n"
+            "        diff_area = epd_difference_image_cropped(\n"
+            "            state->front_fb,\n"
+            "            state->back_fb,\n"
+            "            area,\n"
+            "            state->difference_fb,\n"
+            "            state->dirty_lines,\n"
+            "            state->dirty_columns\n"
+            "        );\n"
+            "    }",
+            "highlevel.c update_area reuse diff",
+        )
+        hctxt = replace_req(
+            hctxt,
+            "    diff_area.x = 0;\n"
+            "    diff_area.y = 0;\n"
+            "    diff_area.width = epd_width();\n"
+            "    diff_area.height = epd_height();\n\n"
+            "    enum EpdDrawError err = EPD_DRAW_SUCCESS;\n"
+            "    err = epd_draw_base(\n"
+            "        epd_full_screen(),\n"
+            "        state->difference_fb,\n"
+            "        diff_area,\n"
+            "        // 统一黑色时覆盖整页；LUT 仍屏蔽灰白同色驱动，纯黑目标仅推黑。\n"
+            "        MODE_PACKING_1PPB_DIFFERENCE | MODE_SKIP_UNCHANGED | mode,\n"
+            "        temperature,\n"
+            "        equalize_black ? NULL : state->dirty_lines,\n"
+            "        equalize_black ? NULL : state->dirty_columns,\n"
+            "        state->waveform\n"
+            "    );\n\n"
+            "    uint32_t t2 = esp_timer_get_time() / 1000;\n\n"
+            "    diff_area.x = 0;\n"
+            "    diff_area.y = 0;\n"
+            "    diff_area.width = epd_width();\n"
+            "    diff_area.height = epd_height();",
+            "    diff_area.x = 0;\n"
+            "    diff_area.width = epd_width();\n"
+            "    if (equalize_black) {\n"
+            "        diff_area.y = 0;\n"
+            "        diff_area.height = epd_height();\n"
+            "    }\n\n"
+            "    enum EpdDrawError err = EPD_DRAW_SUCCESS;\n"
+            "    err = epd_draw_base(\n"
+            "        epd_full_screen(),\n"
+            "        state->difference_fb,\n"
+            "        diff_area,\n"
+            "        // 统一黑色时覆盖整页；LUT 仍屏蔽灰白同色驱动，纯黑目标仅推黑。\n"
+            "        MODE_PACKING_1PPB_DIFFERENCE | MODE_SKIP_UNCHANGED | mode,\n"
+            "        temperature,\n"
+            "        equalize_black ? eq_lines : state->dirty_lines,\n"
+            "        equalize_black ? NULL : state->dirty_columns,\n"
+            "        state->waveform\n"
+            "    );\n\n"
+            "    uint32_t t2 = esp_timer_get_time() / 1000;",
+            "highlevel.c keep vertical crop",
+        )
+        hctxt = replace_req(
+            hctxt,
+            "    memset(state->back_fb, 0xFF, fb_size);\n"
+            "    return epd_hl_update_screen_full(state, mode, temperature);",
+            "    s_diff_cache_valid = false;\n"
+            "    s_eq_cache_valid = false;\n"
+            "    memset(state->back_fb, 0xFF, fb_size);\n"
+            "    return epd_hl_update_screen_full(state, mode, temperature);",
+            "highlevel.c from_white invalidate diff cache",
+        )
+        hl_c.write_text(hctxt, encoding="utf-8")
+
+    # Optimize epd_prepare.h: division-free kEpdL8GrayLut + SWAR 32-bit word packing in EpdPackDifference
+    epd_prep_h = stage_dir / "main" / "ui" / "common" / "drawing" / "rendering" / "epd_prepare.h"
+    if epd_prep_h.exists():
+        ptxt = epd_prep_h.read_text(encoding="utf-8")
+        ptxt = replace_req(
+            ptxt,
+            "[[maybe_unused]] static __attribute__((noinline, optimize(\"O3\"))) void EpdPackDifference(uint8_t* out,\n"
+            "                                                                                         const uint8_t* old,\n"
+            "                                                                                         const uint8_t* target,\n"
+            "                                                                                         size_t bytes) {\n"
+            "    for (size_t i = 0; i < bytes; ++i) {\n"
+            "        const unsigned a = old[i], b = target[i];\n"
+            "        out[2 * i] = ((b & 15) << 4) | (a & 15);\n"
+            "        out[2 * i + 1] = (b & 240) | (a >> 4);\n"
+            "    }\n"
+            "}",
+            "[[maybe_unused]] static __attribute__((noinline, optimize(\"O3\"))) void EpdPackDifference(uint8_t* out,\n"
+            "                                                                                         const uint8_t* old,\n"
+            "                                                                                         const uint8_t* target,\n"
+            "                                                                                         size_t bytes) {\n"
+            "    size_t i = 0;\n"
+            "    if (((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(old) |\n"
+            "          reinterpret_cast<uintptr_t>(target)) & 3u) == 0u) {\n"
+            "        typedef uint32_t AliasWord __attribute__((may_alias));\n"
+            "        auto* dst = reinterpret_cast<AliasWord*>(out);\n"
+            "        const auto* src_a = reinterpret_cast<const AliasWord*>(old);\n"
+            "        const auto* src_b = reinterpret_cast<const AliasWord*>(target);\n"
+            "        const size_t words = bytes / 4u;\n"
+            "        for (size_t k = 0; k < words; ++k) {\n"
+            "            const uint32_t a = src_a[k];\n"
+            "            const uint32_t b = src_b[k];\n"
+            "            const uint32_t lo = (a & 0x0F0F0F0Fu) | ((b & 0x0F0F0F0Fu) << 4);\n"
+            "            const uint32_t hi = ((a & 0xF0F0F0F0u) >> 4) | (b & 0xF0F0F0F0u);\n"
+            "            dst[2u * k] = (lo & 0x000000FFu) | ((hi & 0x000000FFu) << 8) |\n"
+            "                          ((lo & 0x0000FF00u) << 8) | ((hi & 0x0000FF00u) << 16);\n"
+            "            dst[2u * k + 1u] = ((lo >> 16) & 0x000000FFu) | ((hi >> 8) & 0x0000FF00u) |\n"
+            "                               ((lo >> 8) & 0x00FF0000u) | (hi & 0xFF000000u);\n"
+            "        }\n"
+            "        i = words * 4u;\n"
+            "    }\n"
+            "    for (; i < bytes; ++i) {\n"
+            "        const unsigned a = old[i], b = target[i];\n"
+            "        out[2 * i] = ((b & 15) << 4) | (a & 15);\n"
+            "        out[2 * i + 1] = (b & 240) | (a >> 4);\n"
+            "    }\n"
+            "}",
+            "epd_prepare.h EpdPackDifference SWAR",
+        )
+        ptxt = replace_req(
+            ptxt,
+            "inline constexpr auto kEpdOutputL8 = [] {\n"
+            "    std::array<uint8_t, 256> table{};\n"
+            "    for (size_t i = 0; i < table.size(); ++i) {\n"
+            "        table[i] = static_cast<uint8_t>(std::pow(i / 255.0, BOARD_DISPLAY_GRAY_GAMMA) * 255.0 + 0.5);\n"
+            "    }\n"
+            "    return table;\n"
+            "}();\n\n"
+            "static inline __attribute__((always_inline)) unsigned EpdL8Gray(uint8_t pixel, unsigned opacity = 255,\n"
+            "                                                               unsigned background = 0) {\n"
+            "    unsigned value = kEpdOutputL8[pixel];\n"
+            "    // 透明壁纸的底图已是校正后的 4 位面板灰度，只对新像素应用输出曲线。\n"
+            "    if (opacity != 255) {\n"
+            "        value = (value * opacity + background * 17 * (255 - opacity) + 127) / 255;\n"
+            "    }\n"
+            "    return (value * 15 + 127) / 255;\n"
+            "}",
+            "inline constexpr auto kEpdOutputL8 = [] {\n"
+            "    std::array<uint8_t, 256> table{};\n"
+            "    for (size_t i = 0; i < table.size(); ++i) {\n"
+            "        table[i] = static_cast<uint8_t>(std::pow(i / 255.0, BOARD_DISPLAY_GRAY_GAMMA) * 255.0 + 0.5);\n"
+            "    }\n"
+            "    return table;\n"
+            "}();\n\n"
+            "inline constexpr auto kEpdL8GrayLut = [] {\n"
+            "    std::array<uint8_t, 256> table{};\n"
+            "    for (size_t i = 0; i < table.size(); ++i) {\n"
+            "        table[i] = static_cast<uint8_t>((static_cast<unsigned>(kEpdOutputL8[i]) * 15u + 127u) / 255u);\n"
+            "    }\n"
+            "    return table;\n"
+            "}();\n\n"
+            "static inline __attribute__((always_inline)) unsigned EpdL8Gray(uint8_t pixel, unsigned opacity = 255,\n"
+            "                                                               unsigned background = 0) {\n"
+            "    if (opacity == 255) {\n"
+            "        return kEpdL8GrayLut[pixel];\n"
+            "    }\n"
+            "    const unsigned raw = kEpdOutputL8[pixel];\n"
+            "    const unsigned t = raw * opacity + background * 17u * (255u - opacity) + 127u;\n"
+            "    const unsigned value = (t + 1u + (t >> 8)) >> 8;\n"
+            "    return ((value * 15u + 127u) * 257u + 257u) >> 16;\n"
+            "}",
+            "epd_prepare.h EpdL8Gray LUT",
+        )
+        ptxt = replace_req(
+            ptxt,
+            "            if (portrait) {\n"
+            "                for (int y = ty; y <= ey;) {",
+            "            if (portrait) {\n"
+            "                const int bw = ey - ty + 1;\n"
+            "                const int bh = ex - tx + 1;\n"
+            "                const int px0 = base_px + (ty - y1) * dy_px;\n"
+            "                const int py0 = base_py + (tx - x1) * dx_py;\n"
+            "                const bool fast_aligned = (bw == 16 && bh == 16 && (px0 & 1) == (dy_px < 0) &&\n"
+            "                                           unsigned(px0) < unsigned(panel_w) &&\n"
+            "                                           unsigned(px0 + 15 * dy_px) < unsigned(panel_w) &&\n"
+            "                                           unsigned(py0) < unsigned(panel_h) &&\n"
+            "                                           unsigned(py0 + 15 * dx_py) < unsigned(panel_h));\n"
+            "                if (fast_aligned) {\n"
+            "                    alignas(4) uint8_t tile[16][8];\n"
+            "                    const int off_base = (dy_px > 0 ? px0 : px0 - 15) >> 1;\n"
+            "                    for (int iy = 0; iy < 16; iy += 2) {\n"
+            "                        const uint8_t* r0 = pixels + size_t(ty + iy - origin_y) * stride + (tx - origin_x);\n"
+            "                        const uint8_t* r1 = r0 + stride;\n"
+            "                        const int col = dy_px > 0 ? (iy >> 1) : (7 - (iy >> 1));\n"
+            "                        for (int ix = 0; ix < 16; ++ix) {\n"
+            "                            const int tr = dx_py > 0 ? ix : (15 - ix);\n"
+            "                            const unsigned a = EpdL8Gray(r0[ix]);\n"
+            "                            const unsigned b = EpdL8Gray(r1[ix]);\n"
+            "                            tile[tr][col] = static_cast<uint8_t>(dy_px > 0 ? (a | (b << 4)) : (b | (a << 4)));\n"
+            "                        }\n"
+            "                    }\n"
+            "                    const int py_start = dx_py > 0 ? py0 : py0 - 15;\n"
+            "                    const int row_stride = panel_w >> 1;\n"
+            "                    uint8_t* dst_row = fb + size_t(py_start) * row_stride + off_base;\n"
+            "                    for (int r = 0; r < 16; ++r, dst_row += row_stride) {\n"
+            "                        if (((uintptr_t)dst_row & 3u) == 0) {\n"
+            "                            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(tile[r]);\n"
+            "                            uint32_t* d32 = reinterpret_cast<uint32_t*>(dst_row);\n"
+            "                            d32[0] = s32[0];\n"
+            "                            d32[1] = s32[1];\n"
+            "                        } else {\n"
+            "                            memcpy(dst_row, tile[r], 8);\n"
+            "                        }\n"
+            "                    }\n"
+            "                    continue;\n"
+            "                }\n"
+            "                for (int y = ty; y <= ey;) {",
+            "epd_prepare.h EpdBlitL8 16x16 portrait tile",
+        )
+        epd_prep_h.write_text(ptxt, encoding="utf-8")
 
     # Keep lookup_pixels_2ppB_1k in IRAM (never execute LUT hot-loop from SPI flash)
     epd_lut = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "lut.c"
@@ -1035,8 +2127,32 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = replace_req(
             txt,
             "static constexpr unsigned kBtDmaDescNum = 4;",
-            "static constexpr unsigned kBtDmaDescNum = 8;",
+            "static constexpr unsigned kBtDmaDescNum = 8;\nstatic bool s_pa_asserted = false;",
             "bt_audio_codec DMA descriptors 8",
+        )
+        txt = replace_req(
+            txt,
+            "    output_enabled_.store(false);\n"
+            "    input_enabled_.store(false);",
+            "    output_enabled_.store(false);\n"
+            "    input_enabled_.store(false);\n"
+            "    s_pa_asserted = false;",
+            "bt_audio_codec ReleaseChannelsLocked reset pa",
+        )
+        txt = replace_req(
+            txt,
+            "    BluetoothAudio_SetPa(true);",
+            "    if (!s_pa_asserted) {\n"
+            "        BluetoothAudio_SetPa(true);\n"
+            "        s_pa_asserted = true;\n"
+            "    }",
+            "bt_audio_codec cache PA assert",
+        )
+        txt = replace_req(
+            txt,
+            "        const size_t chunk = std::min(bytes - total_written, size_t{240 * 2 * sizeof(int32_t)});",
+            "        const size_t chunk = std::min(bytes - total_written, size_t{960 * 2 * sizeof(int32_t)});",
+            "bt_audio_codec 960 sample chunk",
         )
         txt = replace_req(
             txt,
@@ -1112,7 +2228,13 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "}"
         )
         if old_busy in d_txt:
-            disp_cc.write_text(d_txt.replace(old_busy, new_busy, 1), encoding="utf-8")
+            d_txt = d_txt.replace(old_busy, new_busy, 1)
+        d_txt = d_txt.replace(
+            "        vTaskDelay(pdMS_TO_TICKS(5));",
+            "        vTaskDelay(pdMS_TO_TICKS(10) > 0 ? pdMS_TO_TICKS(10) : 1);",
+            1,
+        )
+        disp_cc.write_text(d_txt, encoding="utf-8")
 
     # LVGL touch callbacks (EPUB open + HarfBuzz + FreeType) execute on lv_epdiy_tick -> priority 7, 32 KB stack.
     # Widen L8 draw buffer from 64 -> 128 rows (2x upstream; keeps PSRAM contention low during EPD DMA).
@@ -1149,18 +2271,119 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "        if (d != nullptr) {\n"
             "            d->Tick();\n"
             "        }\n"
-            "        if (touch_input_has_pending_edges()) {\n"
-            "            taskYIELD();\n"
-            "            continue;\n"
-            "        }\n"
             "        const uint32_t app_wait = AvocadoSuggestedIdleMs();\n"
             "        const uint32_t lv_wait = s_lv_next_wait_ms.load(std::memory_order_relaxed);\n"
-            "        const uint32_t wait_ms = std::max<uint32_t>(10, std::min(app_wait > 0 ? app_wait : 10, lv_wait));\n"
+            "        uint32_t wait_ms = std::max<uint32_t>(10, std::min(app_wait > 0 ? app_wait : 10, lv_wait));\n"
+            "        if (touch_input_has_pending_edges()) {\n"
+            "            wait_ms = 10;\n"
+            "        }\n"
             "        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));\n"
             "    }\n"
             "}"
         )
         txt = replace_req(txt, old_tick_task, new_tick_task, "lv_adapter_epdiy DisplayTickTask")
+        # Remove unnecessary touch_input_has_pending_edges() busy-yield spin if old patch ran or match cleaned block directly
+        txt = txt.replace(
+            "        if (touch_input_has_pending_edges()) {\n"
+            "            taskYIELD();\n"
+            "            continue;\n"
+            "        }\n",
+            "",
+            1,
+        )
+        txt = replace_req(
+            txt,
+            "    explicit LvAdapterEpdiyUiRenderGuard(bool wait) {\n"
+            "        const int64_t deadline = esp_timer_get_time() + 10000000;\n"
+            "        while (!EpdTryBeginUiRender()) {\n"
+            "            if (!wait) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (esp_timer_get_time() >= deadline) {\n"
+            "                ESP_LOGE(TAG, \"display rendering admission timeout\");\n"
+            "                return;\n"
+            "            }\n"
+            "            vTaskDelay(1);\n"
+            "        }\n"
+            "        acquired_ = true;\n"
+            "    }",
+            "    explicit LvAdapterEpdiyUiRenderGuard(bool wait) {\n"
+            "        if (!wait) {\n"
+            "            acquired_ = EpdTryBeginUiRender();\n"
+            "            return;\n"
+            "        }\n"
+            "        acquired_ = EpdWaitUiRenderSlot(esp_timer_get_time() + 10000000);\n"
+            "        if (!acquired_) {\n"
+            "            ESP_LOGE(TAG, \"display rendering admission timeout\");\n"
+            "        }\n"
+            "    }",
+            "lv_adapter_epdiy UiRenderGuard notify",
+        )
+        txt = replace_req(
+            txt,
+            "    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_I1);",
+            "    lv_display_set_color_format(s_disp, EpdVisibleContentNeedsGray(s_disp) ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_I1);",
+            "lv_adapter_epdiy direct L8 init",
+        )
+        txt = replace_req(
+            txt,
+            "    for (int ly = 0; ly < draw_h; ++ly) {\n"
+            "        const int px = ly + top;\n"
+            "        if (px < 0 || px >= fb_w) {\n"
+            "            continue;\n"
+            "        }\n"
+            "        const uint8_t* row = img.pixels.data() + static_cast<size_t>(ly * img.height / draw_h) * img.width;\n"
+            "        for (int lx = 0; lx < draw_w; ++lx) {\n"
+            "            const int py = EPD_LOGICAL_W - 1 - (lx + left);\n"
+            "            if (py < 0 || py >= fb_h) {\n"
+            "                continue;\n"
+            "            }\n"
+            "            FbPutNative(fb, px, py, row[lx * img.width / draw_w], fb_w);\n"
+            "        }\n"
+            "        if ((ly & 63) == 0) {\n"
+            "            taskYIELD();\n"
+            "        }\n"
+            "    }",
+            "    const int fb_stride = fb_w / 2;\n"
+            "    const int lx_lo = std::max(0, EPD_LOGICAL_W - fb_h - left);\n"
+            "    const int lx_hi = std::min(draw_w, EPD_LOGICAL_W - left);\n"
+            "    if (lx_lo < lx_hi) {\n"
+            "        std::vector<int> map_x(static_cast<size_t>(lx_hi - lx_lo));\n"
+            "        for (int lx = lx_lo; lx < lx_hi; ++lx) {\n"
+            "            map_x[static_cast<size_t>(lx - lx_lo)] = lx * img.width / draw_w;\n"
+            "        }\n"
+            "        for (int ly = 0; ly < draw_h;) {\n"
+            "            const int px = ly + top;\n"
+            "            if (px < 0 || px >= fb_w) {\n"
+            "                ++ly;\n"
+            "                continue;\n"
+            "            }\n"
+            "            const uint8_t* row0 = img.pixels.data() + static_cast<size_t>(ly * img.height / draw_h) * img.width;\n"
+            "            if ((px & 1) == 0 && (ly + 1) < draw_h && (px + 1) < fb_w) {\n"
+            "                const uint8_t* row1 = img.pixels.data() + static_cast<size_t>((ly + 1) * img.height / draw_h) * img.width;\n"
+            "                const int col_byte = px >> 1;\n"
+            "                for (int lx = lx_lo; lx < lx_hi; ++lx) {\n"
+            "                    const int sx = map_x[static_cast<size_t>(lx - lx_lo)];\n"
+            "                    const int py = EPD_LOGICAL_W - 1 - (lx + left);\n"
+            "                    fb[py * fb_stride + col_byte] =\n"
+            "                        static_cast<uint8_t>((kEpdL8GrayLut[row1[sx]] << 4) | kEpdL8GrayLut[row0[sx]]);\n"
+            "                }\n"
+            "                ly += 2;\n"
+            "            } else {\n"
+            "                for (int lx = lx_lo; lx < lx_hi; ++lx) {\n"
+            "                    const int sx = map_x[static_cast<size_t>(lx - lx_lo)];\n"
+            "                    const int py = EPD_LOGICAL_W - 1 - (lx + left);\n"
+            "                    FbPutNative(fb, px, py, row0[sx], fb_w);\n"
+            "                }\n"
+            "                ++ly;\n"
+            "            }\n"
+            "            if ((ly & 63) <= 1) {\n"
+            "                taskYIELD();\n"
+            "            }\n"
+            "        }\n"
+            "    }",
+            "lv_adapter_epdiy BlitL8ToEpdFullScreen zero-div paired",
+        )
         txt = replace_req(
             txt,
             'FirmwareCreateTask(DisplayTickTask, "lv_epdiy_tick", 16 * 1024, nullptr, 2, nullptr, 1, 0)',
@@ -1188,23 +2411,223 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "            if (format == lv_display_get_color_format(display)) {\n"
             "                return;\n"
             "            }\n"
-            "            auto* root = lv_display_get_screen_active(display);\n"
-            "            if (!root) {\n"
-            "                return;\n"
-            "            }\n"
-            "            lv_obj_update_layout(root);\n"
-            "            lv_obj_update_layout(lv_display_get_layer_top(display));\n"
-            "            lv_obj_update_layout(lv_display_get_layer_sys(display));"
+            '            auto* root = lv_display_get_screen_active(display);\n'
+            '            if (!root) {\n'
+            '                return;\n'
+            '            }\n'
+            '            auto* top = lv_display_get_layer_top(display);\n'
+            '            auto* sys = lv_display_get_layer_sys(display);\n'
+            '            lv_obj_update_layout(root);\n'
+            '            if (top && lv_obj_get_child_count(top) > 0 && !lv_obj_has_flag(top, LV_OBJ_FLAG_HIDDEN)) {\n'
+            '                lv_obj_update_layout(top);\n'
+            '            }\n'
+            '            if (sys && lv_obj_get_child_count(sys) > 0 && !lv_obj_has_flag(sys, LV_OBJ_FLAG_HIDDEN)) {\n'
+            '                lv_obj_update_layout(sys);\n'
+            '            }'
         )
         txt = replace_req(txt, old_refr_start, new_refr_start, "lv_adapter_epdiy REFR_START fastpath")
+        txt = replace_req(
+            txt,
+            '            } else {\n'
+            '                lv_obj_invalidate(root);\n'
+            '                lv_obj_invalidate(lv_display_get_layer_top(display));\n'
+            '                lv_obj_invalidate(lv_display_get_layer_sys(display));\n'
+            '            }',
+            '            } else {\n'
+            '                lv_obj_invalidate(root);\n'
+            '                auto* top_l = lv_display_get_layer_top(display);\n'
+            '                auto* sys_l = lv_display_get_layer_sys(display);\n'
+            '                if (top_l && lv_obj_get_child_count(top_l) > 0 && !lv_obj_has_flag(top_l, LV_OBJ_FLAG_HIDDEN)) {\n'
+            '                    lv_obj_invalidate(top_l);\n'
+            '                }\n'
+            '                if (sys_l && lv_obj_get_child_count(sys_l) > 0 && !lv_obj_has_flag(sys_l, LV_OBJ_FLAG_HIDDEN)) {\n'
+            '                    lv_obj_invalidate(sys_l);\n'
+            '                }\n'
+            '            }',
+            "lv_adapter_epdiy skip empty layer invalidation",
+        )
         # Increase LVGL pointer scroll_limit from 10 px -> 28 px (2.4 mm @ 297 PPI) so slight finger jitter on taps never swallows clicks
         txt = replace_req(
             txt,
             "    lv_indev_set_display(indev, s_disp);\n    LvAdapterEpdiy_TouchBind();",
-            "    lv_indev_set_display(indev, s_disp);\n    lv_indev_set_scroll_limit(indev, 28);\n    LvAdapterEpdiy_TouchBind();",
+            "    lv_indev_set_display(indev, s_disp);\n    lv_indev_set_mode(indev, LV_INDEV_MODE_EVENT);\n    lv_indev_set_scroll_limit(indev, 28);\n    lv_indev_set_gesture_min_distance(indev, 32);\n    LvAdapterEpdiy_TouchBind();",
             "lv_adapter_epdiy scroll_limit 28",
         )
-        txt = txt.replace("constexpr uint32_t kDrawRows = 64;", "constexpr uint32_t kDrawRows = 128;", 1)
+        txt = replace_req(
+            txt,
+            "static bool BlitL8ToEpdFullScreen(const RasterImage& img) {",
+            '__attribute__((optimize("O2"))) static bool BlitL8ToEpdFullScreen(const RasterImage& img) {',
+            "lv_adapter_epdiy BlitL8ToEpdFullScreen O2",
+        )
+        txt = replace_req(
+            txt,
+            "    if (fb == nullptr || img.empty()) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());",
+            "    if (fb == nullptr || img.empty()) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());\n"
+            "    EpdMarkRenderDirtyRows(0, epd_height() - 1);",
+            "lv_adapter_epdiy BlitL8 dirty mark",
+        )
+        txt = replace_req(
+            txt,
+            "    if (lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1) {\n"
+            "        blit_i1_area_to_epdiy(px_map, area, fb, disp_w, disp_h);\n"
+            "    } else {\n"
+            "        blit_l8_area_to_epdiy(px_map, area, fb, disp_w, disp_h);\n"
+            "    }",
+            "    int dpx0, dpy0, dpx1, dpy1;\n"
+            "    DisplayUiLogicalToPanel(std::max<int>(area->x1, 0), std::max<int>(area->y1, 0), &dpx0, &dpy0);\n"
+            "    DisplayUiLogicalToPanel(std::min<int>(area->x2, disp_w - 1), std::min<int>(area->y2, disp_h - 1), &dpx1, &dpy1);\n"
+            "    EpdMarkRenderDirtyRows(std::min(dpy0, dpy1), std::max(dpy0, dpy1));\n"
+            "    if (lv_display_get_color_format(disp) == LV_COLOR_FORMAT_I1) {\n"
+            "        blit_i1_area_to_epdiy(px_map, area, fb, disp_w, disp_h);\n"
+            "    } else {\n"
+            "        blit_l8_area_to_epdiy(px_map, area, fb, disp_w, disp_h);\n"
+            "    }",
+            "lv_adapter_epdiy flush_cb mark dirty rows",
+        )
+        txt = replace_req(
+            txt,
+            "        if (uint8_t* fb = EpdRenderBuffer()) {\n"
+            "            memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());\n"
+            "        }",
+            "        if (uint8_t* fb = EpdRenderBuffer()) {\n"
+            "            memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());\n"
+            "            EpdMarkRenderDirtyRows(0, epd_height() - 1);\n"
+            "        }",
+            "lv_adapter_epdiy refresh clear mark dirty",
+        )
+        txt = replace_req(
+            txt,
+            "    if (uint8_t* fb = EpdRenderBuffer()) {\n"
+            "        memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());\n"
+            "    }",
+            "    if (uint8_t* fb = EpdRenderBuffer()) {\n"
+            "        memset(fb, 0xFF, static_cast<size_t>(epd_width() / 2) * epd_height());\n"
+            "        EpdMarkRenderDirtyRows(0, epd_height() - 1);\n"
+            "    }",
+            "lv_adapter_epdiy wake clear mark dirty",
+        )
+        old_draw_buf = (
+            '    constexpr uint32_t kDrawRows = 64;\n'
+            '    const uint32_t max_stride =\n'
+            '        lv_draw_buf_width_to_stride(std::max(DISPLAY_WIDTH, DISPLAY_HEIGHT), LV_COLOR_FORMAT_L8);\n'
+            '    const size_t binary_bytes =\n'
+            '        LV_COLOR_INDEXED_PALETTE_SIZE(LV_COLOR_FORMAT_I1) * sizeof(lv_color32_t) +\n'
+            '        std::max(size_t(lv_draw_buf_width_to_stride(DISPLAY_WIDTH, LV_COLOR_FORMAT_I1)) * DISPLAY_HEIGHT,\n'
+            '                 size_t(lv_draw_buf_width_to_stride(DISPLAY_HEIGHT, LV_COLOR_FORMAT_I1)) * DISPLAY_WIDTH);\n'
+            '    // Retain a full I1 frame for fast ordinary pages; gray reuses this allocation.\n'
+            '    const size_t buf_size = std::max<size_t>(binary_bytes, size_t(max_stride) * size_t(kDrawRows));\n'
+            '    uint8_t* buf1 = (uint8_t*)heap_caps_malloc(buf_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);\n'
+            '    if (buf1 == nullptr) {\n'
+            '        buf1 = (uint8_t*)heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);\n'
+            '    }'
+        )
+        new_draw_buf = (
+            '    constexpr uint32_t kDrawRows = 128;\n'
+            '    constexpr uint32_t kSramRows = 32;\n'
+            '    const uint32_t max_stride =\n'
+            '        lv_draw_buf_width_to_stride(std::max(DISPLAY_WIDTH, DISPLAY_HEIGHT), LV_COLOR_FORMAT_L8);\n'
+            '    const size_t binary_bytes =\n'
+            '        LV_COLOR_INDEXED_PALETTE_SIZE(LV_COLOR_FORMAT_I1) * sizeof(lv_color32_t) +\n'
+            '        std::max(size_t(lv_draw_buf_width_to_stride(DISPLAY_WIDTH, LV_COLOR_FORMAT_I1)) * DISPLAY_HEIGHT,\n'
+            '                 size_t(lv_draw_buf_width_to_stride(DISPLAY_HEIGHT, LV_COLOR_FORMAT_I1)) * DISPLAY_WIDTH);\n'
+            '    const size_t sram_bytes = std::min<size_t>(binary_bytes, size_t(max_stride) * size_t(kSramRows));\n'
+            '    const size_t spiram_bytes = std::max<size_t>(binary_bytes, size_t(max_stride) * size_t(kDrawRows));\n'
+            '    size_t buf_size = spiram_bytes;\n'
+            '    uint8_t* buf1 = nullptr;\n'
+            '    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= sram_bytes + 64u * 1024u) {\n'
+            '        buf1 = (uint8_t*)heap_caps_malloc(sram_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);\n'
+            '        if (buf1 != nullptr) {\n'
+            '            buf_size = sram_bytes;\n'
+            '        }\n'
+            '    }\n'
+            '    if (buf1 == nullptr) {\n'
+            '        buf1 = (uint8_t*)heap_caps_malloc(spiram_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);\n'
+            '        if (buf1 != nullptr) {\n'
+            '            buf_size = spiram_bytes;\n'
+            '        }\n'
+            '    }\n'
+            '    if (buf1 == nullptr) {\n'
+            '        buf1 = (uint8_t*)heap_caps_malloc(sram_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);\n'
+            '        if (buf1 != nullptr) {\n'
+            '            buf_size = sram_bytes;\n'
+            '        }\n'
+            '    }'
+        )
+        txt = replace_req(txt, old_draw_buf, new_draw_buf, "lv_adapter_epdiy SRAM draw buffer + headroom")
+        txt = replace_req(
+            txt,
+            'static mmap_assets_handle_t s_resources = nullptr;',
+            'static mmap_assets_handle_t s_resources = nullptr;\n'
+            'struct EpdResIndexEntry {\n'
+            '    const char* name;\n'
+            '    const uint8_t* mem;\n'
+            '    size_t size;\n'
+            '};\n'
+            'static std::vector<EpdResIndexEntry> s_resource_index;',
+            "lv_adapter_epdiy resource index decl",
+        )
+        txt = replace_req(
+            txt,
+            '    esp_err_t err = mmap_assets_new(&mmap_cfg, &s_resources);\n'
+            '    if (err != ESP_OK) {\n'
+            '        ESP_LOGE(TAG, "mmap_assets_new failed: %s", esp_err_to_name(err));\n'
+            '        return false;\n'
+            '    }',
+            '    esp_err_t err = mmap_assets_new(&mmap_cfg, &s_resources);\n'
+            '    if (err != ESP_OK) {\n'
+            '        ESP_LOGE(TAG, "mmap_assets_new failed: %s", esp_err_to_name(err));\n'
+            '        return false;\n'
+            '    }\n'
+            '    s_resource_index.clear();\n'
+            '    const int res_n = mmap_assets_get_stored_files(s_resources);\n'
+            '    s_resource_index.reserve(res_n);\n'
+            '    for (int ri = 0; ri < res_n; ++ri) {\n'
+            '        const char* rname = mmap_assets_get_name(s_resources, ri);\n'
+            '        const uint8_t* rmem = mmap_assets_get_mem(s_resources, ri);\n'
+            '        const int rsz = mmap_assets_get_size(s_resources, ri);\n'
+            '        if (rname && rmem && rsz > 0) {\n'
+            '            s_resource_index.push_back({rname, rmem, static_cast<size_t>(rsz)});\n'
+            '        }\n'
+            '    }\n'
+            '    std::sort(s_resource_index.begin(), s_resource_index.end(),\n'
+            '              [](const EpdResIndexEntry& a, const EpdResIndexEntry& b) { return std::strcmp(a.name, b.name) < 0; });',
+            "lv_adapter_epdiy sorted resource index",
+        )
+        txt = replace_req(
+            txt,
+            '    const int n = mmap_assets_get_stored_files(s_resources);\n'
+            '    for (int i = 0; i < n; ++i) {\n'
+            '        const char* nm = mmap_assets_get_name(s_resources, i);\n'
+            '        if (nm == nullptr || std::strcmp(nm, name) != 0) {\n'
+            '            continue;\n'
+            '        }\n'
+            '        const uint8_t* p = mmap_assets_get_mem(s_resources, i);\n'
+            '        const int sz = mmap_assets_get_size(s_resources, i);\n'
+            '        if (p == nullptr || sz <= 0) {\n'
+            '            return false;\n'
+            '        }\n'
+            '        *mem = p;\n'
+            '        *size = static_cast<size_t>(sz);\n'
+            '        return true;\n'
+            '    }\n'
+            '    return false;',
+            '    auto it = std::lower_bound(\n'
+            '        s_resource_index.begin(), s_resource_index.end(), name,\n'
+            '        [](const EpdResIndexEntry& e, const char* key) { return std::strcmp(e.name, key) < 0; });\n'
+            '    if (it != s_resource_index.end() && std::strcmp(it->name, name) == 0) {\n'
+            '        *mem = it->mem;\n'
+            '        *size = it->size;\n'
+            '        return true;\n'
+            '    }\n'
+            '    return false;',
+            "lv_adapter_epdiy TryGetResource binary search",
+        )
         old_tick_block = (
             "            VkKey_DrainTouch();\n"
             "            PagerKey_Drain();\n"
@@ -1393,17 +2816,17 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             txt = txt.replace(old_err, new_err, 1)
         txt = txt.replace(
             "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 20);",
-            "const TickType_t wait = pdMS_TO_TICKS(s_finger_down ? TOUCH_FEED_MS : 2000);",
+            "const TickType_t wait = s_finger_down ? pdMS_TO_TICKS(TOUCH_FEED_MS) : portMAX_DELAY;",
             1,
         )
         txt = txt.replace(
             "            vTaskDelay(pdMS_TO_TICKS(TOUCH_FEED_MS));\n            continue;\n        }\n        // IRQ is a latency hint.",
-            "            xSemaphoreTake(s_irq_sem, pdMS_TO_TICKS(2000));\n            continue;\n        }\n        // IRQ is a latency hint.",
+            "            xSemaphoreTake(s_irq_sem, portMAX_DELAY);\n            continue;\n        }\n        // IRQ is a latency hint.",
             1,
         )
         txt = txt.replace(
             "    if (edge_resume && s_irq_sem != NULL && gpio_get_level(TOUCH_INT_PIN) == 0) {\n        xSemaphoreGive(s_irq_sem);\n    }",
-            "    if (edge_resume && s_irq_sem != NULL) {\n        xSemaphoreGive(s_irq_sem);\n    }",
+            "    if (edge_resume && s_irq_sem != NULL && (s_finger_down || gpio_get_level(TOUCH_INT_PIN) == 0)) {\n        xSemaphoreGive(s_irq_sem);\n    }",
             1,
         )
         txt = txt.replace(
@@ -1462,8 +2885,9 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "            ESP_LOGW(TAG, \"FT6336U hibernate failed: %s\", esp_err_to_name(err));\n"
                 "        }\n"
                 "    } else {\n"
-                "        // Reset FT6336U (~310 ms) asynchronously so EPD wakeup refresh starts immediately in parallel.\n"
-                "        if (FirmwareCreateTask(touch_wake_task, \"tp_wake\", 3072, (void*)(uintptr_t)gen, 3, NULL, tskNO_AFFINITY, 0) != pdPASS) {\n"
+                "        // Reset FT6336U (~310 ms) asynchronously in PSRAM stack so EPD wakeup refresh starts immediately in parallel.\n"
+                "        if (FirmwareCreateTask(touch_wake_task, \"tp_wake\", 3072, (void*)(uintptr_t)gen, 3, NULL, tskNO_AFFINITY,\n"
+                "                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {\n"
                 "            epd_board_adapter_tp_reset();\n"
                 "            ft_write(FT_REG_INT_MODE, 0x00);\n"
                 "            touch_input_discard_pending();\n"
@@ -1480,6 +2904,94 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "    s_overflow_log_us = s_error_log_us = 0;",
             "    s_overflow_log_us = s_error_log_us = 0;\n    s_consec_read_errors = 0;\n    s_up_tap_latched = false;\n    s_hibernated = false;",
             1,
+        )
+        txt = txt.replace("#define TOUCH_FEED_MS 10", "#define TOUCH_FEED_MS 20", 1)
+        txt = replace_req(
+            txt,
+            "static void feed_one_sample(void) {\n"
+            "    uint8_t buf[6] = {0};\n"
+            "    esp_err_t read_result = ft_read(FT_REG_TD_STATUS, buf, sizeof(buf));\n"
+            "    if (read_result == ESP_ERR_INVALID_STATE) {\n"
+            "        return;  // Paused intentionally, not a touch-chip read failure.\n"
+            "    }\n"
+            "    if (read_result != ESP_OK) {",
+            "static bool feed_one_sample(void) {\n"
+            "    uint8_t buf[5] = {0};\n"
+            "    esp_err_t read_result = ft_read(FT_REG_TD_STATUS, buf, sizeof(buf));\n"
+            "    if (read_result == ESP_ERR_INVALID_STATE) {\n"
+            "        return false;  // Paused intentionally, not a touch-chip read failure.\n"
+            "    }\n"
+            "    if (read_result != ESP_OK) {",
+            "touch_input feed_one_sample signature",
+        )
+        txt = txt.replace(
+            "        if (s_consec_read_errors >= 3) {\n"
+            "            release_touch_sample(true);\n"
+            "        }\n"
+            "        return;\n"
+            "    }",
+            "        if (s_consec_read_errors >= 3) {\n"
+            "            release_touch_sample(true);\n"
+            "        }\n"
+            "        return false;\n"
+            "    }",
+            1,
+        )
+        txt = txt.replace(
+            "        release_touch_sample(n > 2);\n"
+            "        return;\n"
+            "    }",
+            "        release_touch_sample(n > 2);\n"
+            "        return true;\n"
+            "    }",
+            1,
+        )
+        txt = txt.replace(
+            "                if (s_sample_cb != NULL) {\n"
+            "                    s_sample_cb(TouchInputSampleReleased, 0, 0, 0, 0);\n"
+            "                }\n"
+            "                return;\n"
+            "            }",
+            "                if (s_sample_cb != NULL) {\n"
+            "                    s_sample_cb(TouchInputSampleReleased, 0, 0, 0, 0);\n"
+            "                }\n"
+            "                return true;\n"
+            "            }",
+            1,
+        )
+        txt = txt.replace(
+            "        release_touch_sample(ev != FT_EVENT_UP);\n"
+            "        return;\n"
+            "    }",
+            "        release_touch_sample(ev != FT_EVENT_UP);\n"
+            "        return true;\n"
+            "    }",
+            1,
+        )
+        txt = replace_req(
+            txt,
+            "    // sample_cb 可能已 set_ui_suppress（盖板键）\n"
+            "    publish_ui(true, lx, ly, raw_x, raw_y, context);\n"
+            "}",
+            "    // sample_cb 可能已 set_ui_suppress（盖板键）\n"
+            "    publish_ui(true, lx, ly, raw_x, raw_y, context);\n"
+            "    return true;\n"
+            "}",
+            "touch_input feed_one_sample return true",
+        )
+        txt = replace_req(
+            txt,
+            "        feed_one_sample();\n"
+            "        // 未读到触点但 INT 仍低时补采；按住阶段沿用周期，避免连续重复占用总线。\n"
+            "        if (!s_finger_down && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
+            "            feed_one_sample();\n"
+            "        }",
+            "        const bool sample_ok = feed_one_sample();\n"
+            "        // 未读到触点但 INT 仍低时补采；I2C 失败时不连续重试以免加重拥堵。\n"
+            "        if (sample_ok && !s_finger_down && gpio_get_level(TOUCH_INT_PIN) == 0) {\n"
+            "            (void)feed_one_sample();\n"
+            "        }",
+            "touch_input gate retry on I2C failure",
         )
         ft_c.write_text(txt, encoding="utf-8")
     ft_h = stage_dir / "main" / "boards" / "common" / "input" / "touch" / "ft6336u" / "touch_input.h"
@@ -1509,6 +3021,64 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "bool AvocadoKeyCanFireOnPressDown(int input_key);\n"
             "}\n",
             "expander_button_input extern C decls",
+        )
+        txt = replace_req(
+            txt,
+            "static std::atomic<bool> g_ready{false};",
+            "static std::atomic<bool> g_ready{false};\nstatic std::atomic<bool> s_sleep_masked{false};",
+            "expander_button_input s_sleep_masked decl",
+        )
+        txt = replace_req(
+            txt,
+            "extern \"C\" esp_err_t ExpanderButtonInput_MaskForSleep(void) {\n"
+            "    std::lock_guard<std::mutex> lock(g_sample_mu);",
+            "extern \"C\" esp_err_t ExpanderButtonInput_MaskForSleep(void) {\n"
+            "    std::lock_guard<std::mutex> lock(g_sample_mu);\n"
+            "    if (s_sleep_masked.load(std::memory_order_acquire)) {\n"
+            "        return ESP_OK;\n"
+            "    }",
+            "expander_button_input MaskForSleep guard",
+        )
+        txt = replace_req(
+            txt,
+            "    const esp_err_t err = epd_board_adapter_ioexp_mask_for_sleep();\n"
+            "    if (err != ESP_OK) {\n"
+            "        return err;\n"
+            "    }\n"
+            "    ESP_LOGI(TAG, \"ioexp ports masked for sleep\");\n"
+            "    return ESP_OK;",
+            "    const esp_err_t err = epd_board_adapter_ioexp_mask_for_sleep();\n"
+            "    if (err != ESP_OK) {\n"
+            "        return err;\n"
+            "    }\n"
+            "    s_sleep_masked.store(true, std::memory_order_release);\n"
+            "    ESP_LOGI(TAG, \"ioexp ports masked for sleep\");\n"
+            "    return ESP_OK;",
+            "expander_button_input MaskForSleep set flag",
+        )
+        txt = replace_req(
+            txt,
+            "extern \"C\" esp_err_t ExpanderButtonInput_ResumeAfterSleep(void) {\n"
+            "    std::lock_guard<std::mutex> lock(g_sample_mu);\n"
+            "    g_ready = false;",
+            "extern \"C\" esp_err_t ExpanderButtonInput_ResumeAfterSleep(void) {\n"
+            "    std::lock_guard<std::mutex> lock(g_sample_mu);\n"
+            "    if (!s_sleep_masked.load(std::memory_order_acquire)) {\n"
+            "        return ESP_OK;\n"
+            "    }\n"
+            "    g_ready = false;",
+            "expander_button_input ResumeAfterSleep guard",
+        )
+        txt = replace_req(
+            txt,
+            "    reset_key_samples();\n"
+            "    g_ready = true;\n"
+            "    return ESP_OK;",
+            "    reset_key_samples();\n"
+            "    s_sleep_masked.store(false, std::memory_order_release);\n"
+            "    g_ready = true;\n"
+            "    return ESP_OK;",
+            "expander_button_input ResumeAfterSleep clear flag",
         )
         txt = txt.replace(
             "static constexpr uint32_t kWaitMs = 50;",
@@ -1742,7 +3312,76 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "        uint16_t remaining_mah = 0;\n        uint16_t cycle_count = 0;\n        uint16_t soh_pct = 0;\n    };",
                 1,
             )
-            bg_h.write_text(txt, encoding="utf-8")
+            txt = replace_req(
+            txt,
+            "    void PublishLevel(int level);\n",
+            "    void PublishLevel(int level);\n    public:\n    bool GetFreshVoltageCurrent(int32_t& out_mv, int32_t& out_ma, int64_t max_age_us) const;\n    private:\n",
+            "battery_gauge.h GetFreshVoltageCurrent",
+        )
+        txt = replace_req(
+            txt,
+            "    std::atomic<uint32_t> battery_snapshot_{0};  // 有效位、电量、充放电状态的原子快照",
+            "    std::atomic<uint32_t> battery_snapshot_{0};  // 有效位、电量、充放电状态的原子快照\n"
+            "    std::atomic<uint32_t> fresh_v_i_{0};\n"
+            "    std::atomic<int64_t> fresh_at_us_{0};",
+            "battery_gauge.h fresh atomics",
+        )
+        bg_h.write_text(txt, encoding="utf-8")
+    if bg_cc.exists():
+        txt = bg_cc.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "void BatteryGauge::PublishLevel(int level) {\n"
+            "    const bool charging = sample_.ma > 5 && level < 100;\n"
+            "    const bool discharging = sample_.ma < -5;\n"
+            "    battery_snapshot_.store(\n"
+            "        0x100u | static_cast<uint32_t>(level) | (charging ? 0x200u : 0) | (discharging ? 0x400u : 0),\n"
+            "        std::memory_order_release);\n"
+            "}",
+            "void BatteryGauge::PublishLevel(int level) {\n"
+            "    const bool charging = sample_.ma > 5 && level < 100;\n"
+            "    const bool discharging = sample_.ma < -5;\n"
+            "    if (sample_.mv >= 2500 && sample_.mv <= 5000) {\n"
+            "        fresh_v_i_.store(static_cast<uint32_t>(sample_.mv) |\n"
+            "                               (static_cast<uint32_t>(static_cast<uint16_t>(sample_.ma)) << 16),\n"
+            "                           std::memory_order_relaxed);\n"
+            "        fresh_at_us_.store(esp_timer_get_time(), std::memory_order_release);\n"
+            "    }\n"
+            "    battery_snapshot_.store(\n"
+            "        0x100u | static_cast<uint32_t>(level) | (charging ? 0x200u : 0) | (discharging ? 0x400u : 0),\n"
+            "        std::memory_order_release);\n"
+            "}\n\n"
+            "bool BatteryGauge::GetFreshVoltageCurrent(int32_t& out_mv, int32_t& out_ma, int64_t max_age_us) const {\n"
+            "    const int64_t at = fresh_at_us_.load(std::memory_order_acquire);\n"
+            "    if (at <= 0) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    const int64_t now = esp_timer_get_time();\n"
+            "    if (now < at || (now - at) > max_age_us) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    const uint32_t packed = fresh_v_i_.load(std::memory_order_relaxed);\n"
+            "    const uint16_t mv = static_cast<uint16_t>(packed & 0xffffu);\n"
+            "    if (mv < 2500 || mv > 5000) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    const int16_t ma = static_cast<int16_t>(static_cast<uint16_t>(packed >> 16));\n"
+            "    out_mv = static_cast<int32_t>(mv);\n"
+            "    out_ma = ma > 0 ? static_cast<int32_t>(ma) : 0;\n"
+            "    return true;\n"
+            "}",
+            "battery_gauge.cc PublishLevel + GetFreshVoltageCurrent",
+        )
+        txt = replace_req(
+            txt,
+            "void BatteryGauge::ResetDisplay() {\n"
+            "    battery_snapshot_.store(0, std::memory_order_release);",
+            "void BatteryGauge::ResetDisplay() {\n"
+            "    fresh_at_us_.store(0, std::memory_order_release);\n"
+            "    battery_snapshot_.store(0, std::memory_order_release);",
+            "battery_gauge.cc ResetDisplay clear fresh_at_us_",
+        )
+        bg_cc.write_text(txt, encoding="utf-8")
     bq_cc = stage_dir / "main" / "boards" / "common" / "power" / "battery_gauge" / "bq27220_soc.cc"
     if bq_cc.exists():
         txt = bq_cc.read_text(encoding="utf-8")
@@ -1773,6 +3412,24 @@ def patch_idf61_compat(stage_dir: Path) -> None:
     rtc_cc = stage_dir / "main" / "boards" / "common" / "rtc" / "pcf8563" / "pcf8563.cc"
     if rtc_cc.exists():
         txt = rtc_cc.read_text(encoding="utf-8")
+        txt = replace_req(
+            txt,
+            "    // 清 STOP，保证振荡器运行\n"
+            "    uint8_t ctrl1 = 0x00;\n"
+            "    if (!WriteRegs(kRegCtrl1, &ctrl1, 1)) {\n"
+            "        ESP_LOGW(TAG, \"clear CTRL1 failed\");\n"
+            "    }",
+            "    // 清 STOP，保证振荡器运行；同时清理遗留 CTRL2 闹钟/定时器标志，防 P16 上电钳低\n"
+            "    uint8_t ctrl1 = 0x00;\n"
+            "    if (!WriteRegs(kRegCtrl1, &ctrl1, 1)) {\n"
+            "        ESP_LOGW(TAG, \"clear CTRL1 failed\");\n"
+            "    }\n"
+            "    if ((initial_ctrl[1] & 0x0Fu) != 0) {\n"
+            "        uint8_t ctrl2 = 0x00;\n"
+            "        (void)WriteRegs(0x01, &ctrl2, 1);\n"
+            "    }",
+            "pcf8563 clear stale CTRL2",
+        )
         if "SetDailyAlarm" not in txt:
             alarm_impl = (
                 "\nbool Pcf8563::SetDailyAlarm(uint8_t hour_utc, uint8_t minute_utc) {\n"
@@ -1885,6 +3542,31 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "static bool IsWifiBoard() {\n    return true;\n}",
             1,
         )
+        txt = replace_req(
+            txt,
+            "static void UpdateCpuSceneLocked() {\n"
+            "    const bool held = power_policy_mode == PowerPolicyMode::Full || power_policy_mode == PowerPolicyMode::NetActive ||\n"
+            "                      NeedHeld(PowerNeed::LocalPlayback) ||\n"
+            "                      DeviceWantsPerf(power_policy_device_state) || s_hw_flushing ||\n"
+            "                      power_policy_network_stop_pending || power_policy_network_start_pending ||\n"
+            "                      power_policy_main_rail_on_pending || power_policy_main_rail_off_pending;\n"
+            "    PowerPolicyCpuSetPolicyScene(held);\n"
+            "}",
+            "static void UpdateCpuSceneLocked() {\n"
+            "    const bool held = NeedHeld(PowerNeed::OtaDownload) ||\n"
+            "                      DeviceWantsPerf(power_policy_device_state) || s_hw_flushing ||\n"
+            "                      power_policy_network_stop_pending || power_policy_network_start_pending ||\n"
+            "                      power_policy_main_rail_on_pending || power_policy_main_rail_off_pending;\n"
+            "    PowerPolicyCpuSetPolicyScene(held);\n"
+            "}",
+            "power_policy unpin 320MHz on passive net/audio",
+        )
+        txt = replace_req(
+            txt,
+            "        ESP_ERROR_CHECK(esp_timer_start_periodic(power_policy_tick, 1 * 1000 * 1000));",
+            "        ESP_ERROR_CHECK(esp_timer_start_periodic(power_policy_tick, 10 * 1000 * 1000));",
+            "power_policy 10s tick",
+        )
         pwr_pol.write_text(txt, encoding="utf-8")
 
     sys_ctrl = stage_dir / "main" / "sysmgmt" / "system_control.cc"
@@ -1900,7 +3582,8 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         txt = txt.replace('#include "sysmgmt/audio/audio_runtime.h"\n', "")
         pwr_lp.write_text(txt, encoding="utf-8")
 
-    # Raise FatFS open-file limit so LVGL FreeType fonts + HarfBuzz + EPUB + StarDict + covers never exhaust FDs
+    # Raise FatFS open-file limit, enlarge SDMMC DMA bounce buffer (4 KB -> 16 KB with fallback),
+    # and try 40 MHz High-Speed SDMMC with automatic fallback to 20 MHz default clock.
     sd_mgr = stage_dir / "main" / "boards" / "common" / "storage" / "SdCardManager.cc"
     if sd_mgr.exists():
         txt = sd_mgr.read_text(encoding="utf-8")
@@ -1909,7 +3592,978 @@ def patch_idf61_compat(stage_dir: Path) -> None:
         old_layout = "    } else if (!SdEnsureAppLayout()) {\n        ESP_LOGW(TAG, \"app layout incomplete\");\n    }"
         if old_layout in txt:
             txt = txt.replace(old_layout, "    }", 1)
+        txt = replace_req(
+            txt,
+            "    bytes = 4096;\n"
+            "    host.check_buffer_alignment = CheckDmaBuffer;\n"
+            "    #endif\n"
+            "    size_t alignment = 0;\n"
+            "    const esp_err_t alignment_error = esp_cache_get_alignment(caps, &alignment);\n"
+            "    if (alignment_error != ESP_OK) {\n"
+            "        ReportMountFailure(alignment_error);\n"
+            "        ESP_LOGE(TAG, \"SD transfer buffer alignment failed code=0x%x\", static_cast<unsigned>(alignment_error));\n"
+            "        return false;\n"
+            "    }\n"
+            "    if (alignment < 4) {\n"
+            "        alignment = 4;\n"
+            "    }\n"
+            "    dma_buffer_ = heap_caps_aligned_alloc(alignment, bytes, caps);",
+            "    bytes = 16384;\n"
+            "    host.check_buffer_alignment = CheckDmaBuffer;\n"
+            "    #endif\n"
+            "    size_t alignment = 0;\n"
+            "    const esp_err_t alignment_error = esp_cache_get_alignment(caps, &alignment);\n"
+            "    if (alignment_error != ESP_OK) {\n"
+            "        ReportMountFailure(alignment_error);\n"
+            "        ESP_LOGE(TAG, \"SD transfer buffer alignment failed code=0x%x\", static_cast<unsigned>(alignment_error));\n"
+            "        return false;\n"
+            "    }\n"
+            "    if (alignment < 4) {\n"
+            "        alignment = 4;\n"
+            "    }\n"
+            "    dma_buffer_ = heap_caps_aligned_alloc(alignment, bytes, caps);\n"
+            "    if (dma_buffer_ == nullptr && bytes > 4096) {\n"
+            "        bytes = 4096;\n"
+            "        dma_buffer_ = heap_caps_aligned_alloc(alignment, bytes, caps);\n"
+            "    }",
+            "SdCardManager 16KB DMA buffer",
+        )
+        txt = replace_req(
+            txt,
+            "    sdmmc_host_t host = SDMMC_HOST_DEFAULT();\n"
+            "    if (!PrepareDmaBuffer(host)) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {\n"
+            "        .format_if_mount_failed = false,\n"
+            "        .max_files = 48,\n"
+            "        .allocation_unit_size = 16 * 1024,\n"
+            "    };\n\n"
+            "    // Monoleaf: try 4-bit at the normal and the slow probing clock, then the same\n"
+            "    // in 1-bit mode. Stop as soon as the card answers: ESP_FAIL means the card is\n"
+            "    // there but its file system can't be read (exFAT/NTFS/unformatted), and a\n"
+            "    // different bus mode will not change that.\n"
+            "    struct Attempt { int width; uint32_t khz; };\n"
+            "#if defined(SDMMC_D1_PIN)\n"
+            "    const int first_width = s_slot_width;\n"
+            "    const Attempt attempts[] = {{first_width, SDMMC_FREQ_PROBING}, {first_width, kSdInitFallbackKhz},\n"
+            "                                {5 - first_width, SDMMC_FREQ_PROBING}, {5 - first_width, kSdInitFallbackKhz}};\n"
+            "#else\n"
+            "    const Attempt attempts[] = {{1, SDMMC_FREQ_PROBING}, {1, kSdInitFallbackKhz}};\n"
+            "#endif\n"
+            "    sdmmc_card_t* mounted_card = nullptr;\n"
+            "    esp_err_t err = ESP_FAIL;\n"
+            "    for (const auto& attempt : attempts) {\n"
+            "        s_slot_width = attempt.width;\n"
+            "        sdmmc_slot_config_t slot = MakeSlotConfig();\n"
+            "        init_freq_khz_ = attempt.khz;\n"
+            "        ESP_LOGI(TAG, \"mount SDMMC width=%d init_khz=%lu CLK=%d CMD=%d D0=%d\", (int)slot.width,\n"
+            "                 static_cast<unsigned long>(init_freq_khz_), (int)SDMMC_CLK_PIN, (int)SDMMC_CMD_PIN,\n"
+            "                 (int)SDMMC_D0_PIN);\n"
+            "        err = esp_vfs_fat_sdmmc_mount(kMountPoint, &host, &slot, &mount_cfg, &mounted_card);\n"
+            "        if (err == ESP_OK || err == ESP_FAIL || err == ESP_ERR_NO_MEM) {\n"
+            "            break;\n"
+            "        }\n"
+            "        ESP_LOGW(TAG, \"SD initialization failed code=0x%x width=%d freq_khz=%lu\", static_cast<unsigned>(err),\n"
+            "                 (int)slot.width, static_cast<unsigned long>(init_freq_khz_));\n"
+            "    }",
+            "    sdmmc_host_t host = SDMMC_HOST_DEFAULT();\n"
+            "    if (!PrepareDmaBuffer(host)) {\n"
+            "        return false;\n"
+            "    }\n"
+            "    esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {\n"
+            "        .format_if_mount_failed = false,\n"
+            "        .max_files = 48,\n"
+            "        .allocation_unit_size = 16 * 1024,\n"
+            "    };\n\n"
+            "    struct Attempt { int width; uint32_t khz; };\n"
+            "#if defined(SDMMC_D1_PIN)\n"
+            "    const int first_width = s_slot_width;\n"
+            "    const Attempt attempts[] = {{first_width, SDMMC_FREQ_PROBING}, {first_width, kSdInitFallbackKhz},\n"
+            "                                {5 - first_width, SDMMC_FREQ_PROBING}, {5 - first_width, kSdInitFallbackKhz}};\n"
+            "#else\n"
+            "    const Attempt attempts[] = {{1, SDMMC_FREQ_PROBING}, {1, kSdInitFallbackKhz}};\n"
+            "#endif\n"
+            "    sdmmc_card_t* mounted_card = nullptr;\n"
+            "    esp_err_t err = ESP_FAIL;\n"
+            "    const uint32_t max_freqs[] = {SDMMC_FREQ_HIGHSPEED, SDMMC_FREQ_DEFAULT};\n"
+            "    for (uint32_t max_khz : max_freqs) {\n"
+            "        host.max_freq_khz = max_khz;\n"
+            "        for (const auto& attempt : attempts) {\n"
+            "            s_slot_width = attempt.width;\n"
+            "            sdmmc_slot_config_t slot = MakeSlotConfig();\n"
+            "            init_freq_khz_ = attempt.khz;\n"
+            "            ESP_LOGI(TAG, \"mount SDMMC width=%d max_khz=%lu init_khz=%lu CLK=%d CMD=%d D0=%d\", (int)slot.width,\n"
+            "                     static_cast<unsigned long>(max_khz), static_cast<unsigned long>(init_freq_khz_),\n"
+            "                     (int)SDMMC_CLK_PIN, (int)SDMMC_CMD_PIN, (int)SDMMC_D0_PIN);\n"
+            "            err = esp_vfs_fat_sdmmc_mount(kMountPoint, &host, &slot, &mount_cfg, &mounted_card);\n"
+            "            if (err == ESP_OK || err == ESP_FAIL || err == ESP_ERR_NO_MEM) {\n"
+            "                break;\n"
+            "            }\n"
+            "            ESP_LOGW(TAG, \"SD initialization failed code=0x%x width=%d max_khz=%lu freq_khz=%lu\",\n"
+            "                     static_cast<unsigned>(err), (int)slot.width,\n"
+            "                     static_cast<unsigned long>(max_khz), static_cast<unsigned long>(init_freq_khz_));\n"
+            "        }\n"
+            "        if (err == ESP_OK || err == ESP_FAIL || err == ESP_ERR_NO_MEM) {\n"
+            "            break;\n"
+            "        }\n"
+            "    }",
+            "SdCardManager 40MHz high-speed with 20MHz fallback",
+        )
         sd_mgr.write_text(txt, encoding="utf-8")
+
+    # Per-device 400 kHz I2C on Fast-Mode chips (keeping 0x55 BQ27220 strictly at 100 kHz + 10ms SCL wait),
+    # with automatic downshift back to 100 kHz if repeated timeouts ever occur on weak pull-ups.
+    si2c = stage_dir / "main" / "boards" / "common" / "bus" / "i2c" / "shared_i2c_bus.c"
+    if si2c.exists():
+        itxt = si2c.read_text(encoding="utf-8")
+        itxt = replace_req(
+            itxt,
+            "static struct {\n"
+            "    uint8_t addr;\n"
+            "    i2c_master_dev_handle_t handle;\n"
+            "} s_devices[DEVICE_SLOTS];",
+            "static struct {\n"
+            "    uint8_t addr;\n"
+            "    uint32_t scl_hz;\n"
+            "    uint8_t timeouts;\n"
+            "    i2c_master_dev_handle_t handle;\n"
+            "} s_devices[DEVICE_SLOTS];\n\n"
+            "static uint32_t device_initial_hz(uint8_t addr) {\n"
+            "    switch (addr) {\n"
+            "        case 0x38: /* FT6336U touch */\n"
+            "        case 0x20: /* PCA9555/TCA9555 */\n"
+            "        case 0x68: /* TPS65185 PMIC */\n"
+            "        case 0x51: /* PCF8563 RTC */\n"
+            "        case 0x18:\n"
+            "        case 0x19: /* SC7A20H accel */\n"
+            "        case 0x6B: /* CX25601N charger */\n"
+            "            return 400000;\n"
+            "        default:   /* 0x55 BQ27220 gauge & unknown stay 100 kHz */\n"
+            "            return 100000;\n"
+            "    }\n"
+            "}\n\n"
+            "static void shared_i2c_note_err_locked(uint8_t addr, esp_err_t err) {\n"
+            "    if (s_bus == NULL) return;\n"
+            "    for (int i = 0; i < DEVICE_SLOTS; ++i) {\n"
+            "        if (s_devices[i].handle == NULL || s_devices[i].addr != addr) continue;\n"
+            "        if (err == ESP_OK) {\n"
+            "            s_devices[i].timeouts = 0;\n"
+            "            return;\n"
+            "        }\n"
+            "        if (err == ESP_ERR_TIMEOUT && s_devices[i].scl_hz > 100000 && ++s_devices[i].timeouts >= 2) {\n"
+            "            const i2c_device_config_t fallback_cfg = {\n"
+            "                .dev_addr_length = I2C_ADDR_BIT_LEN_7,\n"
+            "                .device_address = addr,\n"
+            "                .scl_speed_hz = 100000,\n"
+            "                .scl_wait_us = 10000,\n"
+            "            };\n"
+            "            i2c_master_dev_handle_t new_dev = NULL;\n"
+            "            (void)i2c_master_bus_rm_device(s_devices[i].handle);\n"
+            "            if (i2c_master_bus_add_device(s_bus, &fallback_cfg, &new_dev) == ESP_OK) {\n"
+            "                s_devices[i].handle = new_dev;\n"
+            "                s_devices[i].scl_hz = 100000;\n"
+            "                s_devices[i].timeouts = 0;\n"
+            "                ESP_LOGW(\"I2cBus\", \"I2C addr 0x%02X downshifted 400k->100k after timeout\", addr);\n"
+            "            } else {\n"
+            "                s_devices[i].handle = NULL;\n"
+            "            }\n"
+            "        }\n"
+            "        return;\n"
+            "    }\n"
+            "}",
+            "shared_i2c_bus per-device 400kHz helper",
+        )
+        itxt = replace_req(
+            itxt,
+            "    const i2c_device_config_t config = {\n"
+            "        .dev_addr_length = I2C_ADDR_BIT_LEN_7,\n"
+            "        .device_address = addr,\n"
+            "        .scl_speed_hz = 100000,\n"
+            "        .scl_wait_us = 10000,  // BQ27220 can stretch >4ms; do not use the short default.\n"
+            "    };\n"
+            "    esp_err_t err = i2c_master_bus_add_device(s_bus, &config, device);\n"
+            "    if (err == ESP_OK) {\n"
+            "        s_devices[free_slot].addr = addr;\n"
+            "        s_devices[free_slot].handle = *device;\n"
+            "    }",
+            "    const uint32_t hz = device_initial_hz(addr);\n"
+            "    const i2c_device_config_t config = {\n"
+            "        .dev_addr_length = I2C_ADDR_BIT_LEN_7,\n"
+            "        .device_address = addr,\n"
+            "        .scl_speed_hz = hz,\n"
+            "        .scl_wait_us = 10000,  // BQ27220 can stretch >4ms; do not use the short default.\n"
+            "    };\n"
+            "    esp_err_t err = i2c_master_bus_add_device(s_bus, &config, device);\n"
+            "    if (err == ESP_OK) {\n"
+            "        s_devices[free_slot].addr = addr;\n"
+            "        s_devices[free_slot].scl_hz = hz;\n"
+            "        s_devices[free_slot].timeouts = 0;\n"
+            "        s_devices[free_slot].handle = *device;\n"
+            "    }",
+            "shared_i2c_bus add_device 400kHz",
+        )
+        itxt = replace_req(
+            itxt,
+            "esp_err_t shared_i2c_bus_transmit_locked(i2c_port_t port, uint8_t addr, const uint8_t* data, size_t len,\n"
+            "                                         int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    return err == ESP_OK ? i2c_master_transmit(device, data, len, timeout_ms) : err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_receive_locked(i2c_port_t port, uint8_t addr, uint8_t* data, size_t len, int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    return err == ESP_OK ? i2c_master_receive(device, data, len, timeout_ms) : err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_transmit_receive_locked(i2c_port_t port, uint8_t addr, const uint8_t* tx, size_t tx_len,\n"
+            "                                                 uint8_t* rx, size_t rx_len, int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    return err == ESP_OK ? i2c_master_transmit_receive(device, tx, tx_len, rx, rx_len, timeout_ms) : err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_write_reg_locked(i2c_port_t port, uint8_t addr, uint8_t reg, const uint8_t* data, size_t len,\n"
+            "                                          int timeout_ms) {\n"
+            "    if (len != 0 && data == NULL) {\n"
+            "        return ESP_ERR_INVALID_ARG;\n"
+            "    }\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    if (err != ESP_OK) {\n"
+            "        return err;\n"
+            "    }\n"
+            "    if (len <= 1) {\n"
+            "        const uint8_t bytes[2] = {reg, len ? data[0] : 0};\n"
+            "        return i2c_master_transmit(device, bytes, len + 1, timeout_ms);\n"
+            "    }\n"
+            "    i2c_master_transmit_multi_buffer_info_t buffers[] = {\n"
+            "        {.write_buffer = &reg, .buffer_size = 1},\n"
+            "        {.write_buffer = data, .buffer_size = len},\n"
+            "    };\n"
+            "    return i2c_master_multi_buffer_transmit(device, buffers, len ? 2 : 1, timeout_ms);\n"
+            "}",
+            "esp_err_t shared_i2c_bus_transmit_locked(i2c_port_t port, uint8_t addr, const uint8_t* data, size_t len,\n"
+            "                                         int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    if (err == ESP_OK) {\n"
+            "        err = i2c_master_transmit(device, data, len, timeout_ms);\n"
+            "        shared_i2c_note_err_locked(addr, err);\n"
+            "    }\n"
+            "    return err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_receive_locked(i2c_port_t port, uint8_t addr, uint8_t* data, size_t len, int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    if (err == ESP_OK) {\n"
+            "        err = i2c_master_receive(device, data, len, timeout_ms);\n"
+            "        shared_i2c_note_err_locked(addr, err);\n"
+            "    }\n"
+            "    return err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_transmit_receive_locked(i2c_port_t port, uint8_t addr, const uint8_t* tx, size_t tx_len,\n"
+            "                                                 uint8_t* rx, size_t rx_len, int timeout_ms) {\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    if (err == ESP_OK) {\n"
+            "        err = i2c_master_transmit_receive(device, tx, tx_len, rx, rx_len, timeout_ms);\n"
+            "        shared_i2c_note_err_locked(addr, err);\n"
+            "    }\n"
+            "    return err;\n"
+            "}\n\n"
+            "esp_err_t shared_i2c_bus_write_reg_locked(i2c_port_t port, uint8_t addr, uint8_t reg, const uint8_t* data, size_t len,\n"
+            "                                          int timeout_ms) {\n"
+            "    if (len != 0 && data == NULL) {\n"
+            "        return ESP_ERR_INVALID_ARG;\n"
+            "    }\n"
+            "    i2c_master_dev_handle_t device;\n"
+            "    esp_err_t err = shared_i2c_bus_device_locked(port, addr, &device);\n"
+            "    if (err != ESP_OK) {\n"
+            "        return err;\n"
+            "    }\n"
+            "    if (len <= 1) {\n"
+            "        const uint8_t bytes[2] = {reg, len ? data[0] : 0};\n"
+            "        err = i2c_master_transmit(device, bytes, len + 1, timeout_ms);\n"
+            "    } else {\n"
+            "        i2c_master_transmit_multi_buffer_info_t buffers[] = {\n"
+            "            {.write_buffer = &reg, .buffer_size = 1},\n"
+            "            {.write_buffer = data, .buffer_size = len},\n"
+            "        };\n"
+            "        err = i2c_master_multi_buffer_transmit(device, buffers, 2, timeout_ms);\n"
+            "    }\n"
+            "    shared_i2c_note_err_locked(addr, err);\n"
+            "    return err;\n"
+            "}",
+            "shared_i2c_bus note_err wrap",
+        )
+        si2c.write_text(itxt, encoding="utf-8")
+
+    # Deduplicate cx25601n VBAT polling, cache en_term register state, and relax idle battery polling 2s -> 15s
+    cx_cc = stage_dir / "main" / "boards" / "common" / "power" / "cx25601n" / "cx25601n.cc"
+    if cx_cc.exists():
+        ctxt = cx_cc.read_text(encoding="utf-8")
+        ctxt = replace_req(
+            ctxt,
+            "static void set_en_term(bool enable) {\n"
+            "    update_bits(REG_CHG_CTRL0, 0x01, 2, enable ? 1 : 0);\n"
+            "}",
+            "static int8_t s_en_term_cached = -1;\n\n"
+            "static void set_en_term(bool enable) {\n"
+            "    const int8_t want = enable ? 1 : 0;\n"
+            "    if (s_en_term_cached == want) {\n"
+            "        return;\n"
+            "    }\n"
+            "    if (update_bits(REG_CHG_CTRL0, 0x01, 2, static_cast<uint8_t>(want)) == ESP_OK) {\n"
+            "        s_en_term_cached = want;\n"
+            "    }\n"
+            "}",
+            "cx25601n cache set_en_term",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "static void charger_vreg_task(void* arg) {\n"
+            "    (void)arg;\n\n"
+            "    while (true) {\n"
+            "        const uint32_t vreg_target = s_vreg_vol_mv;\n"
+            "        const int32_t vbat_peek = battery_get_bat_voltage();\n"
+            "        const bool below_cutoff = (vreg_target >= CX25601N_VREG_MIN_MV && vreg_target <= CX25601N_VREG_MAX_MV &&\n"
+            "                                   vbat_peek >= 2500 && static_cast<uint32_t>(vbat_peek) < vreg_target);\n"
+            "        vTaskDelay(pdMS_TO_TICKS(below_cutoff ? 2000 : 10000));\n\n"
+            "        if (vreg_target < CX25601N_VREG_MIN_MV || vreg_target > CX25601N_VREG_MAX_MV) {\n"
+            "            continue;\n"
+            "        }\n\n"
+            "        apply_vreg_fixed(vreg_target);\n\n"
+            "        const int32_t vbat = battery_get_bat_voltage();",
+            "static void charger_vreg_task(void* arg) {\n"
+            "    (void)arg;\n"
+            "    bool fast_poll = false;\n\n"
+            "    while (true) {\n"
+            "        vTaskDelay(pdMS_TO_TICKS(fast_poll ? 2000 : 15000));\n"
+            "        const uint32_t vreg_target = s_vreg_vol_mv;\n\n"
+            "        if (vreg_target < CX25601N_VREG_MIN_MV || vreg_target > CX25601N_VREG_MAX_MV) {\n"
+            "            fast_poll = false;\n"
+            "            continue;\n"
+            "        }\n\n"
+            "        apply_vreg_fixed(vreg_target);\n\n"
+            "        const int32_t vbat = battery_get_bat_voltage();",
+            "cx25601n single VBAT poll",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "        xSemaphoreTake(s_lock, portMAX_DELAY);\n"
+            "        set_en_term(!vbat_below);\n"
+            "        xSemaphoreGive(s_lock);\n\n"
+            "        if (idle && ima < 5 && vbat_below) {\n"
+            "            kick_recharge(vbat, vreg_target);\n"
+            "        }\n"
+            "    }\n"
+            "}",
+            "        xSemaphoreTake(s_lock, portMAX_DELAY);\n"
+            "        set_en_term(!vbat_below);\n"
+            "        xSemaphoreGive(s_lock);\n\n"
+            "        if (idle && ima < 5 && vbat_below) {\n"
+            "            kick_recharge(vbat, vreg_target);\n"
+            "        }\n"
+            "        const bool near_cutoff = (vbat >= 2500 && vbat <= kUvBatfetShutdownMv + 150);\n"
+            "        fast_poll = charging || near_cutoff || (have_stat && stat != CX25601N_CHG_STAT_NOT);\n"
+            "    }\n"
+            "}",
+            "cx25601n adaptive 2s/15s cadence",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "#include \"esp_check.h\"",
+            "#include <atomic>\n#include \"esp_check.h\"",
+            "cx25601n atomic header",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "static bool s_vreg_suspended = false;",
+            "static bool s_vreg_suspended = false;\n"
+            "static std::atomic<bool> s_vreg_suspend_req{false};\n"
+            "static SemaphoreHandle_t s_vreg_suspended_sem = nullptr;",
+            "cx25601n cooperative suspend state",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "    s_lock = xSemaphoreCreateMutex();\n"
+            "    if (!s_lock) {\n"
+            "        return ESP_ERR_NO_MEM;\n"
+            "    }",
+            "    s_lock = xSemaphoreCreateMutex();\n"
+            "    s_vreg_suspended_sem = xSemaphoreCreateBinary();\n"
+            "    if (!s_lock || !s_vreg_suspended_sem) {\n"
+            "        return ESP_ERR_NO_MEM;\n"
+            "    }",
+            "cx25601n suspend sem init",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "    while (true) {\n"
+            "        vTaskDelay(pdMS_TO_TICKS(fast_poll ? 2000 : 15000));",
+            "    while (true) {\n"
+            "        if (s_vreg_suspend_req.load(std::memory_order_acquire)) {\n"
+            "            if (s_vreg_suspended_sem) xSemaphoreGive(s_vreg_suspended_sem);\n"
+            "            while (s_vreg_suspend_req.load(std::memory_order_acquire)) {\n"
+            "                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);\n"
+            "            }\n"
+            "            continue;\n"
+            "        }\n"
+            "        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(fast_poll ? 2000 : 15000));\n"
+            "        if (s_vreg_suspend_req.load(std::memory_order_acquire)) {\n"
+            "            continue;\n"
+            "        }",
+            "cx25601n cooperative loop pause",
+        )
+        ctxt = replace_req(
+            ctxt,
+            "void cx25601n_vreg_suspend_for_sleep(void) {\n"
+            "    if (s_vreg_task == nullptr || s_vreg_suspended) {\n"
+            "        return;\n"
+            "    }\n"
+            "    vTaskSuspend(s_vreg_task);\n"
+            "    s_vreg_suspended = true;\n"
+            "    vTaskDelay(pdMS_TO_TICKS(1));\n"
+            "}\n\n"
+            "void cx25601n_vreg_resume_after_sleep(void) {\n"
+            "    if (s_vreg_task == nullptr || !s_vreg_suspended) {\n"
+            "        return;\n"
+            "    }\n"
+            "    s_vreg_suspended = false;\n"
+            "    vTaskResume(s_vreg_task);\n"
+            "}",
+            "void cx25601n_vreg_suspend_for_sleep(void) {\n"
+            "    if (s_vreg_task == nullptr || s_vreg_suspended) {\n"
+            "        return;\n"
+            "    }\n"
+            "    if (s_vreg_suspended_sem) {\n"
+            "        while (xSemaphoreTake(s_vreg_suspended_sem, 0) == pdTRUE) {}\n"
+            "    }\n"
+            "    s_vreg_suspend_req.store(true, std::memory_order_release);\n"
+            "    xTaskNotifyGive(s_vreg_task);\n"
+            "    if (s_vreg_suspended_sem) {\n"
+            "        (void)xSemaphoreTake(s_vreg_suspended_sem, pdMS_TO_TICKS(150));\n"
+            "    }\n"
+            "    s_vreg_suspended = true;\n"
+            "}\n\n"
+            "void cx25601n_vreg_resume_after_sleep(void) {\n"
+            "    if (s_vreg_task == nullptr || !s_vreg_suspended) {\n"
+            "        return;\n"
+            "    }\n"
+            "    s_vreg_suspended = false;\n"
+            "    s_vreg_suspend_req.store(false, std::memory_order_release);\n"
+            "    xTaskNotifyGive(s_vreg_task);\n"
+            "}",
+            "cx25601n cooperative suspend/resume",
+        )
+        cx_cc.write_text(ctxt, encoding="utf-8")
+
+    # Risk-free driver & hardware safety fixes:
+    # 1) line_queue.c: single contiguous internal DRAM slab per queue (saves ~1.5-2 KB heap headers)
+    lq_c = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "output_common" / "line_queue.c"
+    if lq_c.exists():
+        lq_txt = lq_c.read_text(encoding="utf-8")
+        lq_txt = replace_req(
+            lq_txt,
+            "    size_t line_q_bytes = 0;\n"
+            "    for (int i = 0; i < queue.size; i++) {\n"
+            "        queue.bufs[i] = heap_caps_aligned_alloc(16, elem_buf_size, MALLOC_CAP_INTERNAL);\n"
+            "        assert(queue.bufs[i] != NULL);\n"
+            "        line_q_bytes += (size_t)elem_buf_size;\n"
+            "    }",
+            "    const size_t line_q_bytes = (size_t)queue.size * (size_t)elem_buf_size;\n"
+            "    uint8_t* slab = heap_caps_aligned_alloc(16, line_q_bytes, MALLOC_CAP_INTERNAL);\n"
+            "    assert(slab != NULL);\n"
+            "    for (int i = 0; i < queue.size; i++) {\n"
+            "        queue.bufs[i] = slab + (size_t)i * (size_t)elem_buf_size;\n"
+            "    }",
+            "line_queue contiguous slab init",
+        )
+        lq_txt = replace_req(
+            lq_txt,
+            "void lq_free(LineQueue_t* queue) {\n"
+            "    for (int i = 0; i < queue->size; i++) {\n"
+            "        heap_caps_free(queue->bufs[i]);\n"
+            "    }\n\n"
+            "    free(queue->bufs);\n"
+            "}",
+            "void lq_free(LineQueue_t* queue) {\n"
+            "    if (queue->size > 0 && queue->bufs != NULL) {\n"
+            "        heap_caps_free(queue->bufs[0]);\n"
+            "    }\n"
+            "    free(queue->bufs);\n"
+            "}",
+            "line_queue contiguous slab free",
+        )
+        lq_c.write_text(lq_txt, encoding="utf-8")
+
+    # 2) wallpaper_frame.cc: mark full render_fb dirty when restoring/drawing wallpaper
+    wf_cc = stage_dir / "main" / "ui" / "common" / "drawing" / "rendering" / "wallpaper_frame.cc"
+    if wf_cc.exists():
+        wf_txt = wf_cc.read_text(encoding="utf-8")
+        wf_txt = replace_req(
+            wf_txt,
+            "    std::memcpy(frame, s_base.get(), FrameBytes());\n    return true;",
+            "    std::memcpy(frame, s_base.get(), FrameBytes());\n"
+            "    EpdMarkRenderDirtyRows(0, EpdGetFrameBuffer().height - 1);\n"
+            "    return true;",
+            "wallpaper_frame mark dirty rows",
+        )
+        wf_cc.write_text(wf_txt, encoding="utf-8")
+
+    # 3) sc7a20h.cc: keep INT1 open-drain (0x02) on shared GPIO2 instead of push-pull high (0x00)
+    sc_cc = stage_dir / "main" / "boards" / "common" / "sensor" / "sc7a20h" / "sc7a20h.cc"
+    if sc_cc.exists():
+        sc_txt = sc_cc.read_text(encoding="utf-8")
+        sc_txt = replace_req(
+            sc_txt,
+            "    WriteReg(kRegCtrlReg6, 0x00);  // 推挽高有效：空闲驱高",
+            "    WriteReg(kRegCtrlReg6, 0x02);  // Open-drain active-low on shared GPIO2",
+            "sc7a20h open-drain INT1",
+        )
+        sc_cc.write_text(sc_txt, encoding="utf-8")
+
+    # 4) sd_access.cc: always balance Enter() with Finish() even on f_close / f_closedir error
+    sda_cc = stage_dir / "main" / "boards" / "common" / "storage" / "sd_access.cc"
+    if sda_cc.exists():
+        sda_txt = sda_cc.read_text(encoding="utf-8")
+        sda_txt = replace_req(
+            sda_txt,
+            "FRESULT __wrap_f_close(FIL* file) {\n"
+            "    FRESULT result = __real_f_close(file);\n"
+            "    if (result == FR_OK) {\n"
+            "        Finish();\n"
+            "    }\n"
+            "    return result;\n"
+            "}",
+            "FRESULT __wrap_f_close(FIL* file) {\n"
+            "    FRESULT result = __real_f_close(file);\n"
+            "    Finish();\n"
+            "    return result;\n"
+            "}",
+            "sd_access __wrap_f_close Finish",
+        )
+        sda_txt = replace_req(
+            sda_txt,
+            "FRESULT __wrap_f_closedir(FF_DIR* dir) {\n"
+            "    FRESULT result = __real_f_closedir(dir);\n"
+            "    if (result == FR_OK) {\n"
+            "        Finish();\n"
+            "    }\n"
+            "    return result;\n"
+            "}",
+            "FRESULT __wrap_f_closedir(FF_DIR* dir) {\n"
+            "    FRESULT result = __real_f_closedir(dir);\n"
+            "    Finish();\n"
+            "    return result;\n"
+            "}",
+            "sd_access __wrap_f_closedir Finish",
+        )
+        sda_cc.write_text(sda_txt, encoding="utf-8")
+
+    # 5) sd_log_writer.cc: wake via task notification instead of 500ms unconditional polling
+    sdl_cc = stage_dir / "main" / "boards" / "common" / "storage" / "sd_log_writer.cc"
+    if sdl_cc.exists():
+        sdl_txt = sdl_cc.read_text(encoding="utf-8")
+        sdl_txt = replace_req(
+            sdl_txt,
+            "static vprintf_like_t s_previous = nullptr;",
+            "static vprintf_like_t s_previous = nullptr;\nstatic TaskHandle_t s_writer_task = nullptr;",
+            "sd_log_writer task handle",
+        )
+        sdl_txt = replace_req(
+            sdl_txt,
+            "                s_used += len;\n"
+            "                portEXIT_CRITICAL(&s_ring_mux);",
+            "                s_used += len;\n"
+            "                portEXIT_CRITICAL(&s_ring_mux);\n"
+            "                if (s_writer_task != nullptr) xTaskNotifyGive(s_writer_task);",
+            "sd_log_writer notify on log",
+        )
+        sdl_txt = replace_req(
+            sdl_txt,
+            "        vTaskDelay(pdMS_TO_TICKS(500));",
+            "        ulTaskNotifyTake(pdTRUE, s_enabled.load(std::memory_order_relaxed) ? pdMS_TO_TICKS(2000) : portMAX_DELAY);",
+            "sd_log_writer notify wait",
+        )
+        sdl_txt = replace_req(
+            sdl_txt,
+            "    if (FirmwareCreateTask(Writer, \"sd_log\", 4096, nullptr, 6, nullptr, 0,",
+            "    if (FirmwareCreateTask(Writer, \"sd_log\", 4096, nullptr, 6, &s_writer_task, 0,",
+            "sd_log_writer capture task handle",
+        )
+        sdl_txt = replace_req(
+            sdl_txt,
+            "void SdLogWriter_SetEnabled(bool enabled) {\n"
+            "    s_enabled.store(enabled);\n"
+            "    s_persist.store(true);  // serial persistence avoids out-of-order NVS tasks\n"
+            "}",
+            "void SdLogWriter_SetEnabled(bool enabled) {\n"
+            "    s_enabled.store(enabled);\n"
+            "    s_persist.store(true);  // serial persistence avoids out-of-order NVS tasks\n"
+            "    if (s_writer_task != nullptr) xTaskNotifyGive(s_writer_task);\n"
+            "}",
+            "sd_log_writer notify on SetEnabled",
+        )
+        sdl_cc.write_text(sdl_txt, encoding="utf-8")
+
+    # 6) tps65185.c: yield I2C bus & CPU between thermistor conversion polls
+    tps_c = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "tps65185" / "tps65185.c"
+    if tps_c.exists():
+        tps_txt = tps_c.read_text(encoding="utf-8")
+        tps_txt = replace_req(
+            tps_txt,
+            "        tries++;\n"
+            "        if (tries >= 100) {\n"
+            "            ESP_LOGE(\"epdiy\", \"thermistor read timeout!\");\n"
+            "            break;\n"
+            "        }\n"
+            "    }",
+            "        tries++;\n"
+            "        if (tries >= 20) {\n"
+            "            ESP_LOGE(\"epdiy\", \"thermistor read timeout!\");\n"
+            "            break;\n"
+            "        }\n"
+            "        vTaskDelay(1);\n"
+            "    }",
+            "tps65185 thermistor poll yield",
+        )
+        tps_c.write_text(tps_txt, encoding="utf-8")
+
+    # 7) pca9555.{h,c} & epd_board_adapter.c: 2-port config batching
+    pca_h = stage_dir / "main" / "boards" / "common" / "io" / "pca9555" / "pca9555.h"
+    if pca_h.exists():
+        ph_txt = pca_h.read_text(encoding="utf-8")
+        ph_txt = replace_req(
+            ph_txt,
+            "esp_err_t pca9555_set_config(i2c_port_t port, uint8_t config_value, int high_port);",
+            "esp_err_t pca9555_set_config(i2c_port_t port, uint8_t config_value, int high_port);\n"
+            "esp_err_t pca9555_set_values(i2c_port_t port, uint8_t p0, uint8_t p1);\n"
+            "esp_err_t pca9555_set_configs(i2c_port_t port, uint8_t p0, uint8_t p1);",
+            "pca9555.h batch decls",
+        )
+        pca_h.write_text(ph_txt, encoding="utf-8")
+    pca_c = stage_dir / "main" / "boards" / "common" / "io" / "pca9555" / "pca9555.c"
+    if pca_c.exists():
+        pc_txt = pca_c.read_text(encoding="utf-8")
+        pc_txt = replace_req(
+            pc_txt,
+            "esp_err_t pca9555_set_value(i2c_port_t port, uint8_t config_value, int high_port) {\n"
+            "    return pca9555_write_single(port, REG_OUTPUT_PORT0 + high_port, config_value);\n"
+            "}",
+            "esp_err_t pca9555_set_value(i2c_port_t port, uint8_t config_value, int high_port) {\n"
+            "    return pca9555_write_single(port, REG_OUTPUT_PORT0 + high_port, config_value);\n"
+            "}\n\n"
+            "esp_err_t pca9555_set_values(i2c_port_t port, uint8_t p0, uint8_t p1) {\n"
+            "    uint8_t w_data[2] = {p0, p1};\n"
+            "    return i2c_master_write_slave(port, REG_OUTPUT_PORT0, w_data, sizeof(w_data));\n"
+            "}\n\n"
+            "esp_err_t pca9555_set_configs(i2c_port_t port, uint8_t p0, uint8_t p1) {\n"
+            "    uint8_t w_data[2] = {p0, p1};\n"
+            "    return i2c_master_write_slave(port, REG_CONFIG_PORT0, w_data, sizeof(w_data));\n"
+            "}",
+            "pca9555.c batch impl",
+        )
+        pca_c.write_text(pc_txt, encoding="utf-8")
+    epd_ba = stage_dir / "main" / "boards" / "common" / "display" / "epdiy" / "panel" / "epd_board_adapter.c"
+    if epd_ba.exists():
+        ba_txt = epd_ba.read_text(encoding="utf-8")
+        ba_txt = replace_req(
+            ba_txt,
+            "        pca9555_set_config(s_ioexp_port, 0xFF, CFG_PORT_CTRL);\n"
+            "        pca9555_set_config(s_ioexp_port, 0xFF, CFG_PORT_INT);",
+            "        pca9555_set_configs(s_ioexp_port, 0xFF, 0xFF);",
+            "epd_board_adapter batch deinit configs",
+        )
+        epd_ba.write_text(ba_txt, encoding="utf-8")
+
+    # 8) wifi_board.cc: stub GetNetwork() -> nullptr so LTO drops unused libesp-ml307.a (~16.4 KB flash)
+    wb_cc = stage_dir / "main" / "boards" / "common" / "board" / "wifi_board.cc"
+    if wb_cc.exists():
+        wb_txt = wb_cc.read_text(encoding="utf-8")
+        wb_txt = replace_req(
+            wb_txt,
+            "NetworkInterface* WifiBoard::GetNetwork() {\n"
+            "    static EspNetwork network;\n"
+            "    return &network;\n"
+            "}",
+            "NetworkInterface* WifiBoard::GetNetwork() {\n"
+            "    return nullptr;\n"
+            "}",
+            "wifi_board stub GetNetwork",
+        )
+        wb_cc.write_text(wb_txt, encoding="utf-8")
+
+    # 9) config.h: enforce [-2400, -1200] mV TPS65185 VCOM hard guardrail
+    b_cfg = stage_dir / "main" / "boards" / "metalio-e-ink4-plus" / "config.h"
+    if b_cfg.exists():
+        bc_txt = b_cfg.read_text(encoding="utf-8")
+        bc_txt = bc_txt.replace("#define EPD_VCOM_MIN_MV 1000", "#define EPD_VCOM_MIN_MV 1200", 1)
+        bc_txt = bc_txt.replace("#define EPD_VCOM_MAX_MV 3000", "#define EPD_VCOM_MAX_MV 2400", 1)
+        b_cfg.write_text(bc_txt, encoding="utf-8")
+
+    # Enable LVGL image cache + 16-entry nibble LUT A1->A8 expansion in home_icon_decoder.cc (#6)
+    hid_cc = stage_dir / "main" / "ui" / "common" / "drawing" / "rendering" / "home_icon_decoder.cc"
+    if hid_cc.exists():
+        htxt = hid_cc.read_text(encoding="utf-8")
+        htxt = replace_req(
+            htxt,
+            "static lv_result_t Open(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc) {\n"
+            "    auto* session = static_cast<HomeIconDecoderSession*>(\n"
+            "        heap_caps_calloc(1, sizeof(HomeIconDecoderSession), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    if (!session) {\n"
+            "        ESP_LOGE(TAG, \"operation=decode stage=session result=no_memory\");\n"
+            "        return LV_RESULT_INVALID;\n"
+            "    }\n"
+            "    const auto* source = static_cast<const lv_image_dsc_t*>(dsc->src);\n"
+            "    const size_t size = size_t(dsc->header.stride) * source->header.h;\n"
+            "    session->pixels = static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));\n"
+            "    if (!session->pixels) {\n"
+            "        ESP_LOGE(TAG, \"operation=decode stage=pixels result=no_memory bytes=%u\", unsigned(size));\n"
+            "        heap_caps_free(session);\n"
+            "        return LV_RESULT_INVALID;\n"
+            "    }\n"
+            "    const uLongf expected = size_t(source->header.stride) * source->header.h;\n"
+            "    uLongf decoded_size = expected;\n"
+            "    const int result = uncompress(session->pixels, &decoded_size, source->data, source->data_size);\n"
+            "    if (result != Z_OK || decoded_size != expected) {\n"
+            "        ESP_LOGE(TAG, \"operation=decode stage=inflate result=%d bytes=%lu expected=%lu\", result,\n"
+            "                 static_cast<unsigned long>(decoded_size), static_cast<unsigned long>(expected));\n"
+            "        heap_caps_free(session->pixels);\n"
+            "        heap_caps_free(session);\n"
+            "        return LV_RESULT_INVALID;\n"
+            "    }\n"
+            "    // 倒序展开，避免覆盖尚未读取的位；每行末尾的填充位不参与绘制。\n"
+            "    if (source->header.flags == kPackedA1) {\n"
+            "        for (int y = source->header.h - 1; y >= 0; --y) {\n"
+            "            for (int x = source->header.w - 1; x >= 0; --x) {\n"
+            "                const uint8_t bit = (session->pixels[size_t(y) * source->header.stride + x / 8] >> (7 - x % 8)) & 1;\n"
+            "                session->pixels[size_t(y) * dsc->header.stride + x] = bit ? 255 : 0;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    session->image.header = dsc->header;\n"
+            "    session->image.data = session->pixels;\n"
+            "    session->image.data_size = size;\n"
+            "    session->image.unaligned_data = session->pixels;\n"
+            "    session->image.handlers = lv_draw_buf_get_image_handlers();\n"
+            "    dsc->user_data = session;\n"
+            "    dsc->args.no_cache = true;\n"
+            "    dsc->decoded = &session->image;\n"
+            "    return LV_RESULT_OK;\n"
+            "}\n\n"
+            "static void Close(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc) {\n"
+            "    auto* session = static_cast<HomeIconDecoderSession*>(dsc->user_data);\n"
+            "    if (session) {\n"
+            "        heap_caps_free(session->pixels);\n"
+            "    }\n"
+            "    heap_caps_free(session);\n"
+            "    dsc->user_data = nullptr;\n"
+            "    dsc->decoded = nullptr;\n"
+            "}",
+            "static const lv_draw_buf_handlers_t* HomeIconPsramHandlers() {\n"
+            "    static lv_draw_buf_handlers_t s_handlers = [] {\n"
+            "        lv_draw_buf_handlers_t h{};\n"
+            "        lv_draw_buf_init_with_default_handlers(&h);\n"
+            "        h.buf_malloc_cb = [](size_t sz, lv_color_format_t) -> void* {\n"
+            "            return heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);\n"
+            "        };\n"
+            "        h.buf_free_cb = [](void* p) { heap_caps_free(p); };\n"
+            "        return h;\n"
+            "    }();\n"
+            "    return &s_handlers;\n"
+            "}\n\n"
+            "static lv_result_t Open(lv_image_decoder_t* decoder, lv_image_decoder_dsc_t* dsc) {\n"
+            "    const auto* source = static_cast<const lv_image_dsc_t*>(dsc->src);\n"
+            "    lv_draw_buf_t* decoded = lv_draw_buf_create_ex(\n"
+            "        HomeIconPsramHandlers(), source->header.w, source->header.h, LV_COLOR_FORMAT_A8, dsc->header.stride);\n"
+            "    if (!decoded || !decoded->data) {\n"
+            "        if (decoded) lv_draw_buf_destroy(decoded);\n"
+            "        ESP_LOGE(TAG, \"operation=decode stage=pixels result=no_memory\");\n"
+            "        return LV_RESULT_INVALID;\n"
+            "    }\n"
+            "    uint8_t* pixels = decoded->data;\n"
+            "    const uLongf expected = size_t(source->header.stride) * source->header.h;\n"
+            "    uLongf decoded_size = expected;\n"
+            "    const int result = uncompress(pixels, &decoded_size, source->data, source->data_size);\n"
+            "    if (result != Z_OK || decoded_size != expected) {\n"
+            "        ESP_LOGE(TAG, \"operation=decode stage=uncompress result=%d size=%lu expected=%lu\",\n"
+            "                 result, static_cast<unsigned long>(decoded_size), static_cast<unsigned long>(expected));\n"
+            "        lv_draw_buf_destroy(decoded);\n"
+            "        return LV_RESULT_INVALID;\n"
+            "    }\n"
+            "    if (source->header.flags == kPackedA1) {\n"
+            "        static constexpr uint8_t kNibLut[16][4] = {\n"
+            "            {0, 0, 0, 0},     {0, 0, 0, 255},     {0, 0, 255, 0},     {0, 0, 255, 255},\n"
+            "            {0, 255, 0, 0},   {0, 255, 0, 255},   {0, 255, 255, 0},   {0, 255, 255, 255},\n"
+            "            {255, 0, 0, 0},   {255, 0, 0, 255},   {255, 0, 255, 0},   {255, 0, 255, 255},\n"
+            "            {255, 255, 0, 0}, {255, 255, 0, 255}, {255, 255, 255, 0}, {255, 255, 255, 255},\n"
+            "        };\n"
+            "        const int w = source->header.w;\n"
+            "        const size_t src_stride = source->header.stride;\n"
+            "        const size_t dst_stride = dsc->header.stride;\n"
+            "        for (int y = source->header.h - 1; y >= 0; --y) {\n"
+            "            const uint8_t* srow = pixels + size_t(y) * src_stride;\n"
+            "            uint8_t* drow = pixels + size_t(y) * dst_stride;\n"
+            "            int x = w;\n"
+            "            const int tail = x & 7;\n"
+            "            if (tail != 0) {\n"
+            "                const int base = x - tail;\n"
+            "                const uint8_t b = srow[base >> 3];\n"
+            "                for (int k = tail - 1; k >= 0; --k) {\n"
+            "                    drow[base + k] = ((b >> (7 - k)) & 1) ? 255 : 0;\n"
+            "                }\n"
+            "                x = base;\n"
+            "            }\n"
+            "            for (int bx = (x >> 3) - 1; bx >= 0; --bx) {\n"
+            "                const uint8_t b = srow[bx];\n"
+            "                const uint8_t* hi = kNibLut[b >> 4];\n"
+            "                const uint8_t* lo = kNibLut[b & 0x0f];\n"
+            "                uint8_t* out = drow + (bx << 3);\n"
+            "                out[7] = lo[3]; out[6] = lo[2]; out[5] = lo[1]; out[4] = lo[0];\n"
+            "                out[3] = hi[3]; out[2] = hi[2]; out[1] = hi[1]; out[0] = hi[0];\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    dsc->user_data = nullptr;\n"
+            "    dsc->decoded = decoded;\n"
+            "    if (!dsc->args.no_cache && lv_image_cache_is_enabled()) {\n"
+            "        lv_image_cache_data_t search_key{};\n"
+            "        search_key.src_type = dsc->src_type;\n"
+            "        search_key.src = dsc->src;\n"
+            "        search_key.slot.size = decoded->data_size;\n"
+            "        lv_cache_entry_t* entry = lv_image_decoder_add_to_cache(decoder, &search_key, decoded, nullptr);\n"
+            "        if (entry != nullptr) {\n"
+            "            dsc->cache_entry = entry;\n"
+            "        }\n"
+            "    }\n"
+            "    return LV_RESULT_OK;\n"
+            "}\n\n"
+            "static void Close(lv_image_decoder_t*, lv_image_decoder_dsc_t* dsc) {\n"
+            "    if ((dsc->args.no_cache || !lv_image_cache_is_enabled() || !dsc->cache_entry) && dsc->decoded) {\n"
+            "        lv_draw_buf_destroy(const_cast<lv_draw_buf_t*>(dsc->decoded));\n"
+            "    }\n"
+            "    dsc->user_data = nullptr;\n"
+            "    dsc->decoded = nullptr;\n"
+            "}",
+            "home_icon_decoder cache + nibble LUT",
+        )
+        hid_cc.write_text(htxt, encoding="utf-8")
+
+    # Pair 2 pixels per byte in WallpaperFrame_Draw (#10)
+    wf_cc = stage_dir / "main" / "ui" / "common" / "drawing" / "rendering" / "wallpaper_frame.cc"
+    if wf_cc.exists():
+        wtxt = wf_cc.read_text(encoding="utf-8")
+        wtxt = replace_req(
+            wtxt,
+            "    for (int y = 0; y < image.height; ++y) {\n"
+            "        for (int x = 0; x < image.width; ++x) {\n"
+            "            const size_t index = size_t(y) * image.width + x;\n"
+            "            const unsigned opacity = alpha.empty() ? 255 : alpha[index];\n"
+            "            if (opacity == 0) {\n"
+            "                continue;\n"
+            "            }\n"
+            "            // 竖屏：逻辑行写入物理列，逻辑列从物理底边向上。\n"
+            "            const int px = top + y;\n"
+            "            const int py = layout.height - 1 - (left + x);\n"
+            "            if (px < 0 || py < 0 || px >= layout.width || py >= layout.height) {\n"
+            "                return false;\n"
+            "            }\n"
+            "            #if CONFIG_DISPLAY_BACKEND_EPDIY\n"
+            "            uint8_t& pair = frame[size_t(py) * stride + px / 2];\n"
+            "            const int shift = (px & 1) * 4;\n"
+            "            const unsigned gray = EpdL8Gray(image.pixels[index], opacity, (pair >> shift) & 15);\n"
+            "            pair = (pair & ~(15 << shift)) | (gray << shift);\n"
+            "            #else\n"
+            "            auto& byte = frame[size_t(py) * stride + px / 8];\n"
+            "            const uint8_t mask = 0x80u >> (px & 7);\n"
+            "            unsigned value = DarkenImagePixel(image.pixels[index]);\n"
+            "            const unsigned background = (byte & mask) ? 255 : 0;\n"
+            "            value = (value * opacity + background * (255 - opacity) + 127) / 255;\n"
+            "            static constexpr uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};\n"
+            "            if (value > unsigned(bayer[py & 3][px & 3]) * 16 + 7) {\n"
+            "                byte |= mask;\n"
+            "            } else {\n"
+            "                byte &= static_cast<uint8_t>(~mask);\n"
+            "            }\n"
+            "            #endif\n"
+            "        }\n"
+            "        if ((y & 63) == 0) {\n"
+            "            taskYIELD();\n"
+            "        }\n"
+            "    }",
+            "    #if CONFIG_DISPLAY_BACKEND_EPDIY\n"
+            "    if (alpha.empty() && top >= 0 && top + image.height <= layout.width && left >= 0 &&\n"
+            "        left + image.width <= layout.height) {\n"
+            "        const int h = image.height;\n"
+            "        const int w = image.width;\n"
+            "        for (int y = 0; y < h;) {\n"
+            "            const int px = top + y;\n"
+            "            const uint8_t* row0 = image.pixels.data() + size_t(y) * w;\n"
+            "            if ((px & 1) == 0 && (y + 1) < h) {\n"
+            "                const uint8_t* row1 = row0 + w;\n"
+            "                const int col_byte = px >> 1;\n"
+            "                for (int x = 0; x < w; ++x) {\n"
+            "                    const int py = layout.height - 1 - (left + x);\n"
+            "                    frame[size_t(py) * stride + col_byte] =\n"
+            "                        static_cast<uint8_t>((kEpdL8GrayLut[row1[x]] << 4) | kEpdL8GrayLut[row0[x]]);\n"
+            "                }\n"
+            "                y += 2;\n"
+            "            } else {\n"
+            "                const int col_byte = px >> 1;\n"
+            "                const int shift = (px & 1) * 4;\n"
+            "                for (int x = 0; x < w; ++x) {\n"
+            "                    const int py = layout.height - 1 - (left + x);\n"
+            "                    uint8_t& pair = frame[size_t(py) * stride + col_byte];\n"
+            "                    pair = static_cast<uint8_t>((pair & ~(15 << shift)) | (kEpdL8GrayLut[row0[x]] << shift));\n"
+            "                }\n"
+            "                ++y;\n"
+            "            }\n"
+            "            if ((y & 63) <= 1) {\n"
+            "                taskYIELD();\n"
+            "            }\n"
+            "        }\n"
+            "        return true;\n"
+            "    }\n"
+            "    #endif\n"
+            "    for (int y = 0; y < image.height; ++y) {\n"
+            "        for (int x = 0; x < image.width; ++x) {\n"
+            "            const size_t index = size_t(y) * image.width + x;\n"
+            "            const unsigned opacity = alpha.empty() ? 255 : alpha[index];\n"
+            "            if (opacity == 0) {\n"
+            "                continue;\n"
+            "            }\n"
+            "            const int px = top + y;\n"
+            "            const int py = layout.height - 1 - (left + x);\n"
+            "            if (px < 0 || py < 0 || px >= layout.width || py >= layout.height) {\n"
+            "                return false;\n"
+            "            }\n"
+            "            #if CONFIG_DISPLAY_BACKEND_EPDIY\n"
+            "            uint8_t& pair = frame[size_t(py) * stride + px / 2];\n"
+            "            const int shift = (px & 1) * 4;\n"
+            "            const unsigned gray = EpdL8Gray(image.pixels[index], opacity, (pair >> shift) & 15);\n"
+            "            pair = (pair & ~(15 << shift)) | (gray << shift);\n"
+            "            #else\n"
+            "            auto& byte = frame[size_t(py) * stride + px / 8];\n"
+            "            const uint8_t mask = 0x80u >> (px & 7);\n"
+            "            unsigned value = DarkenImagePixel(image.pixels[index]);\n"
+            "            const unsigned background = (byte & mask) ? 255 : 0;\n"
+            "            value = (value * opacity + background * (255 - opacity) + 127) / 255;\n"
+            "            static constexpr uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};\n"
+            "            if (value > unsigned(bayer[py & 3][px & 3]) * 16 + 7) {\n"
+            "                byte |= mask;\n"
+            "            } else {\n"
+            "                byte &= static_cast<uint8_t>(~mask);\n"
+            "            }\n"
+            "            #endif\n"
+            "        }\n"
+            "        if ((y & 63) == 0) {\n"
+            "            taskYIELD();\n"
+            "        }\n"
+            "    }",
+            "wallpaper_frame paired pixel blit",
+        )
+        wf_cc.write_text(wtxt, encoding="utf-8")
     usb_vd = stage_dir / "main" / "boards" / "common" / "storage" / "usb_virtual_disk.cc"
     if usb_vd.exists():
         txt = usb_vd.read_text(encoding="utf-8")
@@ -2013,6 +4667,11 @@ def patch_idf61_compat(stage_dir: Path) -> None:
             "",
             txt,
             count=1,
+        )
+        txt = txt.replace(
+            "uart.begin(BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, 115200, config.uart_port, config.shared_gpio_uart)",
+            "uart.begin(BT_AUDIO_TX_PIN, BT_AUDIO_RX_PIN, 115200, config.uart_port, true)",
+            1,
         )
         if "PulseBtChipWakeBclk" not in txt:
             if "#include <driver/gpio.h>" not in txt:
@@ -2284,8 +4943,26 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "        epd_board_adapter_bus_restore();\n"
                 "        return -1;\n"
                 "    }\n"
-                "    const uint8_t wake_inputs = (1u << (EPD_IO_POWER & 7)) | (1u << (EPD_IO_VOL_UP & 7)) | (1u << (EPD_IO_VOL_DOWN & 7)) | (AvocadoRtcAlarmArmed() ? (1u << (EPD_IO_RTC_INT & 7)) : 0u);\n"
+                "    const uint8_t key_mask = (1u << (EPD_IO_POWER & 7)) | (1u << (EPD_IO_VOL_UP & 7)) | (1u << (EPD_IO_VOL_DOWN & 7));\n"
+                "    const bool rtc_armed = AvocadoRtcAlarmArmed();\n"
+                "    const uint8_t wake_inputs = key_mask | (rtc_armed ? (1u << (EPD_IO_RTC_INT & 7)) : 0u);\n"
                 "    if (!epd_board_adapter_ioexp_enable_key_wake_pins(wake_inputs) || !WaitIntLineHigh()) {\n"
+                "        const bool boot_down = (gpio_get_level(BOOT_BUTTON_GPIO) == 0);\n"
+                "        uint8_t p1 = 0xFF;\n"
+                "        const bool have_p1 = epd_board_adapter_ioexp_read_port(1, &p1);\n"
+                "        const bool key_down = boot_down || (have_p1 && ((p1 & key_mask) != key_mask));\n"
+                "        if (!key_down && rtc_armed && Pcf8563::GetInstance().CheckAndClearAlarmFlag()) {\n"
+                "            ExpanderButtonInput_ResumeAfterSleep();\n"
+                "            cx25601n_vreg_resume_after_sleep();\n"
+                "            epd_board_adapter_bus_restore();\n"
+                "            return 2;\n"
+                "        }\n"
+                "        if (!key_down) {\n"
+                "            Accelerometer_ReleaseIntLine();\n"
+                "            cx25601n_vreg_resume_after_sleep();\n"
+                "            epd_board_adapter_bus_restore();\n"
+                "            return -1;\n"
+                "        }\n"
                 "        ExpanderButtonInput_ResumeAfterSleep();\n"
                 "        cx25601n_vreg_resume_after_sleep();\n"
                 "        epd_board_adapter_bus_restore();\n"
@@ -2354,14 +5031,28 @@ def patch_idf61_compat(stage_dir: Path) -> None:
                 "    AvocadoNotifyCpuActivity();\n"
                 "    epd_board_adapter_bus_restore();\n"
                 "    cx25601n_vreg_resume_after_sleep();\n"
-                "    ExpanderButtonInput_ResumeAfterSleep();\n"
-                "    S31SleepCheckpoint(S31SleepPhase::Restored, applied);\n"
                 "    bool rtc_fired = false;\n"
                 "    if (AvocadoRtcAlarmArmed() && Pcf8563::GetInstance().CheckAndClearAlarmFlag()) {\n"
                 "        rtc_fired = true;\n"
                 "    }\n"
-                "    const bool key_woke = boot_low || ioexp_key_low ||\n"
-                "                          (!rtc_fired && (int_low || (sleep_err == ESP_OK && ((causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) || (causes & (1u << ESP_SLEEP_WAKEUP_GPIO))))));\n"
+                "    // GPIO2 is shared with SC7A20H/PCF8563/TCA9555; never treat bare EXT1/int_low as a button wake without confirming a physical key.\n"
+                "    bool key_woke = boot_low || ioexp_key_low;\n"
+                "    if (!key_woke && !rtc_fired && sleep_err == ESP_OK &&\n"
+                "        ((causes & (1u << ESP_SLEEP_WAKEUP_EXT1)) || (causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) || int_low)) {\n"
+                "        uint8_t ports[2] = {0xFF, 0xFF};\n"
+                "        if (epd_board_adapter_ioexp_read_inputs(ports)) {\n"
+                "            key_woke = ((ports[1] & key_mask) != key_mask) || (gpio_get_level(BOOT_BUTTON_GPIO) == 0);\n"
+                "        }\n"
+                "        if (!key_woke) {\n"
+                "            ESP_LOGW(TAG, \"Suppressed spurious wake (causes=0x%lx int=%d P1=0x%02X)\",\n"
+                "                     static_cast<unsigned long>(causes), int_low ? 1 : 0, ports[1]);\n"
+                "            Accelerometer_ReleaseIntLine();\n"
+                "        }\n"
+                "    }\n"
+                "    if (key_woke || rtc_fired || sleep_err != ESP_OK) {\n"
+                "        ExpanderButtonInput_ResumeAfterSleep();\n"
+                "    }\n"
+                "    S31SleepCheckpoint(S31SleepPhase::Restored, applied);\n"
                 "    // Drain any key-click emitted by waking button press so SleepWake doesn't immediately re-lock.\n"
                 "    if (key_woke && !rtc_fired) {\n"
                 "        (void)InputTakePowerClick();\n"

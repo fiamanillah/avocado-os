@@ -108,7 +108,6 @@ public:
     void set_ntp_auto_sync(bool on) override;
     bool sync_time_ntp() override;
     void set_rtc_sync_alarm(bool enabled, uint8_t hour, uint8_t minute) override;
-    bool consume_rtc_alarm_fired() override;
     BatteryState get_battery() const override;
     void invalidate_battery_cache() override;
     void trigger_haptic(uint16_t ms) override;
@@ -122,6 +121,7 @@ public:
     void power_off() override;
     void set_cpu_power_mode(CpuPowerMode mode) override;
     CpuPowerMode cpu_power_mode() const override;
+    void set_cpu_work_boost(bool active) override;
     void set_charge_limit_ma(uint16_t ma) override;
     uint16_t charge_limit_ma() const override;
 
@@ -185,6 +185,8 @@ private:
     void audio_rx_loop();
     void stop_audio_task_only();
     bool start_audio_task();
+    bool stop_wifi_sta_locked();
+    bool stop_wifi_ap_locked();
     void ensure_bt_audio_init();
     void send_bt_uart_at(const char* cmd);
     void on_bt_uart_rx(const std::vector<uint8_t>& data);
@@ -228,6 +230,8 @@ private:
     std::string bt_rx_line_;
     std::vector<BtDevice> bt_scan_results_;
     std::atomic<BtAudioMode> bt_mode_{BtAudioMode::Off};
+    bool bt_chip_in_tx_mode_ = false;
+    bool rtc_dirty_after_sleep_ = false;
     std::string bt_audio_addr_;
     std::string bt_audio_name_;
     CpuPowerMode cpu_mode_ = CpuPowerMode::PowerSaving;
@@ -244,7 +248,6 @@ private:
     bool touch_locked_ = false;
     int orient_pending_state_ = -1;
     int64_t orient_pending_since_us_ = 0;
-    std::atomic<bool> rtc_alarm_fired_{false};
     AccelMode accel_mode_ = AccelMode::Off;
     int64_t last_accel_gesture_us_ = 0;
     bool accel_armed_ = false;
@@ -259,15 +262,17 @@ private:
 
     // Bounded flat PCM playback ring buffer for smooth background I2S streaming
     mutable std::mutex audio_mu_;
+    mutable std::mutex audio_resampler_mu_;
     mutable std::mutex codec_hw_mu_;
     std::vector<int16_t> pcm_ring_;
     size_t pcm_head_ = 0;
     size_t pcm_tail_ = 0;
     size_t pcm_count_ = 0;
-    double audio_resample_pos_ = 0.0;
-    std::vector<float> audio_mono_scratch_;
-    std::vector<float> audio_resample_carry_;
-    std::vector<float> audio_sinc_table_;
+    uint32_t audio_resample_pos_q16_ = 0;
+    std::vector<int16_t> audio_mono_scratch_;
+    std::vector<int16_t> audio_resample_carry_;
+    std::vector<int16_t> audio_out_scratch_;
+    std::vector<int16_t> audio_sinc_q15_;
     int audio_sinc_rate_ = 0;
     int audio_sinc_speed_ = 100;
     int audio_src_rate_ = 0;

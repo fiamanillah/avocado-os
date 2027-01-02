@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <string_view>
 
 namespace avocado {
 
@@ -19,6 +20,85 @@ inline uint32_t rd32(const uint8_t* p) {
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+inline uint64_t fnv1a_64(std::string_view sv) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+// Normalizes a ZIP path ('\'->'/', collapses '//' and '/./', drops leading './' and '/',
+// percent-decodes %XX, ASCII-lowercases) into dst without extra allocations when cap suffices.
+size_t normalize_zip_key_buf(std::string_view s, char* dst, size_t dst_cap) {
+    size_t out_n = 0;
+    auto push = [&](char c) {
+        if (out_n < dst_cap) dst[out_n] = c;
+        ++out_n;
+    };
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\\') c = '/';
+        if (c == '/') {
+            if (out_n == 0 || (out_n <= dst_cap && dst[out_n - 1] == '/')) {
+                ++i;
+                continue;
+            }
+            push('/');
+            ++i;
+            continue;
+        }
+        if (c == '.' && (out_n == 0 || (out_n <= dst_cap && dst[out_n - 1] == '/'))) {
+            const char next = (i + 1 < n) ? (s[i + 1] == '\\' ? '/' : s[i + 1]) : '\0';
+            if (next == '/') {
+                i += 2;
+                continue;
+            }
+            if (next == '\0') {
+                ++i;
+                continue;
+            }
+        }
+        if (c == '%' && i + 2 < n) {
+            const int h1 = hex_val(s[i + 1]);
+            const int h2 = hex_val(s[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                c = static_cast<char>((h1 << 4) | h2);
+                i += 2;
+            }
+        }
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc >= 'A' && uc <= 'Z') uc = static_cast<unsigned char>(uc + 32);
+        push(static_cast<char>(uc));
+        ++i;
+    }
+    if (out_n > 1 && out_n <= dst_cap && dst[out_n - 1] == '/') {
+        // Keep trailing '/' only if original ended with '/'; no change needed
+    }
+    return out_n;
+}
+
+std::string_view normalize_zip_key_view(std::string_view s, char* stack_buf, size_t stack_cap,
+                                         std::string& heap_buf) {
+    const size_t need = normalize_zip_key_buf(s, stack_buf, stack_cap);
+    if (need <= stack_cap) {
+        return std::string_view(stack_buf, need);
+    }
+    heap_buf.resize(need);
+    normalize_zip_key_buf(s, heap_buf.data(), need);
+    return heap_buf;
+}
+
 }  // namespace
 
 ZipReader::~ZipReader() { close(); }
@@ -29,7 +109,9 @@ void ZipReader::close() {
         fp_ = nullptr;
     }
     file_size_ = 0;
-    entries_.clear();
+    std::vector<ZipIndexEntry>().swap(entries_);
+    std::vector<char>().swap(name_arena_);
+    std::vector<uint8_t>().swap(scratch_inbuf_);
 }
 
 void ZipReader::close_file_only() {
@@ -94,6 +176,10 @@ bool ZipReader::open(const std::string& path) {
         close();
         return false;
     }
+    // Release the 65 KB EOCD tail buffer before allocating Central Directory.
+    {
+        std::vector<uint8_t>().swap(tail);
+    }
 
     std::vector<uint8_t> cd(cd_size);
     if (std::fseek(fp_, static_cast<long>(cd_offset), SEEK_SET) != 0 ||
@@ -102,7 +188,11 @@ bool ZipReader::open(const std::string& path) {
         return false;
     }
 
-    entries_.reserve(std::min<size_t>(entry_count, cd.size() / 46u));
+    const size_t est = std::min<size_t>(entry_count, cd.size() / 46u);
+    entries_.reserve(est);
+    name_arena_.reserve(est * 48u);
+    char stack_buf[512];
+    std::string heap_buf;
     size_t pos = 0;
     while (pos + 46 <= cd.size()) {
         if (rd32(&cd[pos]) != 0x02014b50u) break;
@@ -116,12 +206,49 @@ bool ZipReader::open(const std::string& path) {
         e.local_hdr_offset = rd32(&cd[pos + 42]);
 
         if (pos + 46 + name_len > cd.size()) break;
-        std::string name(reinterpret_cast<const char*>(&cd[pos + 46]), name_len);
-        std::replace(name.begin(), name.end(), '\\', '/');
-        entries_.emplace(std::move(name), e);
+        const char* raw_name = reinterpret_cast<const char*>(&cd[pos + 46]);
+        const uint32_t exact_off = static_cast<uint32_t>(name_arena_.size());
+        name_arena_.insert(name_arena_.end(), raw_name, raw_name + name_len);
+        std::replace(name_arena_.begin() + exact_off, name_arena_.end(), '\\', '/');
+        const std::string_view exact_sv(&name_arena_[exact_off], name_len);
+        const std::string_view norm_sv = normalize_zip_key_view(exact_sv, stack_buf, sizeof(stack_buf), heap_buf);
+        const uint32_t norm_off = static_cast<uint32_t>(name_arena_.size());
+        name_arena_.insert(name_arena_.end(), norm_sv.begin(), norm_sv.end());
+
+        ZipIndexEntry idx_e;
+        idx_e.hash = fnv1a_64(norm_sv);
+        idx_e.norm_off = norm_off;
+        idx_e.exact_off = exact_off;
+        idx_e.norm_len = static_cast<uint16_t>(std::min<size_t>(norm_sv.size(), UINT16_MAX));
+        idx_e.exact_len = name_len;
+        idx_e.entry = e;
+        entries_.push_back(idx_e);
         pos += 46 + name_len + extra_len + cmt_len;
     }
+    finalize_index();
     return !entries_.empty();
+}
+
+void ZipReader::finalize_index() {
+    auto key_view = [&](const ZipIndexEntry& z) {
+        return std::string_view(&name_arena_[z.norm_off], z.norm_len);
+    };
+    std::stable_sort(entries_.begin(), entries_.end(), [&](const ZipIndexEntry& a, const ZipIndexEntry& b) {
+        if (a.hash != b.hash) return a.hash < b.hash;
+        if (a.norm_len != b.norm_len) return a.norm_len < b.norm_len;
+        return key_view(a) < key_view(b);
+    });
+    // Keep first occurrence on duplicate normalized keys, matching unordered_map::emplace.
+    size_t write_i = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (write_i > 0 && entries_[i].hash == entries_[write_i - 1].hash &&
+            entries_[i].norm_len == entries_[write_i - 1].norm_len &&
+            key_view(entries_[i]) == key_view(entries_[write_i - 1])) {
+            continue;
+        }
+        entries_[write_i++] = entries_[i];
+    }
+    entries_.resize(write_i);
 }
 
 bool ZipReader::open_indexed(const std::string& path,
@@ -141,68 +268,48 @@ bool ZipReader::open_indexed(const std::string& path,
     }
     file_size_ = static_cast<uint64_t>(fsz);
     entries_.reserve(entries.size());
+    name_arena_.reserve(entries.size() * 48u);
+    char stack_buf[512];
+    std::string heap_buf;
     for (const auto& kv : entries) {
         if (kv.second.local_hdr_offset < file_size_) {
-            entries_.emplace(kv.first, kv.second);
+            const uint32_t exact_off = static_cast<uint32_t>(name_arena_.size());
+            const uint16_t exact_len = static_cast<uint16_t>(std::min<size_t>(kv.first.size(), UINT16_MAX));
+            name_arena_.insert(name_arena_.end(), kv.first.data(), kv.first.data() + exact_len);
+            const std::string_view norm_sv =
+                normalize_zip_key_view(kv.first, stack_buf, sizeof(stack_buf), heap_buf);
+            const uint32_t norm_off = static_cast<uint32_t>(name_arena_.size());
+            name_arena_.insert(name_arena_.end(), norm_sv.begin(), norm_sv.end());
+
+            ZipIndexEntry idx_e;
+            idx_e.hash = fnv1a_64(norm_sv);
+            idx_e.norm_off = norm_off;
+            idx_e.exact_off = exact_off;
+            idx_e.norm_len = static_cast<uint16_t>(std::min<size_t>(norm_sv.size(), UINT16_MAX));
+            idx_e.exact_len = exact_len;
+            idx_e.entry = kv.second;
+            entries_.push_back(idx_e);
         }
     }
+    finalize_index();
     return !entries_.empty();
 }
 
 const ZipEntry* ZipReader::find_entry_ptr(const std::string& name) const {
-    if (name.empty()) return nullptr;
-    auto it = entries_.find(name);
-    if (it != entries_.end()) return &it->second;
-
-    std::string norm = name;
-    std::replace(norm.begin(), norm.end(), '\\', '/');
-    while (norm.size() >= 2 && norm[0] == '.' && norm[1] == '/') norm.erase(0, 2);
-    if (!norm.empty() && norm[0] == '/') norm.erase(0, 1);
-    if (norm != name) {
-        it = entries_.find(norm);
-        if (it != entries_.end()) return &it->second;
-    }
-
-    auto ieq_ascii = [](const std::string& a, const std::string& b) -> bool {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            unsigned char ca = static_cast<unsigned char>(a[i]);
-            unsigned char cb = static_cast<unsigned char>(b[i]);
-            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
-            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + 32);
-            if (ca != cb) return false;
+    if (name.empty() || entries_.empty()) return nullptr;
+    char stack_buf[512];
+    std::string heap_buf;
+    const std::string_view target = normalize_zip_key_view(name, stack_buf, sizeof(stack_buf), heap_buf);
+    const uint64_t h = fnv1a_64(target);
+    const uint16_t tlen = static_cast<uint16_t>(std::min<size_t>(target.size(), UINT16_MAX));
+    auto it = std::lower_bound(entries_.begin(), entries_.end(), h,
+                               [](const ZipIndexEntry& z, uint64_t hv) { return z.hash < hv; });
+    while (it != entries_.end() && it->hash == h) {
+        if (it->norm_len == tlen &&
+            std::string_view(&name_arena_[it->norm_off], it->norm_len) == target) {
+            return &it->entry;
         }
-        return true;
-    };
-    auto hex_dec = [](const std::string& s) -> std::string {
-        std::string out;
-        out.reserve(s.size());
-        auto hv = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-            return -1;
-        };
-        for (size_t i = 0; i < s.size(); ++i) {
-            if (s[i] == '%' && i + 2 < s.size()) {
-                int h1 = hv(s[i + 1]);
-                int h2 = hv(s[i + 2]);
-                if (h1 >= 0 && h2 >= 0) {
-                    out.push_back(static_cast<char>((h1 << 4) | h2));
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push_back(s[i]);
-        }
-        return out;
-    };
-
-    for (const auto& kv : entries_) {
-        if (ieq_ascii(kv.first, norm)) return &kv.second;
-        if (kv.first.find('%') != std::string::npos && ieq_ascii(hex_dec(kv.first), norm)) {
-            return &kv.second;
-        }
+        ++it;
     }
     return nullptr;
 }
@@ -226,7 +333,9 @@ uint32_t ZipReader::entry_uncomp_size(const std::string& name) const {
 std::vector<std::string> ZipReader::list_entries() const {
     std::vector<std::string> out;
     out.reserve(entries_.size());
-    for (const auto& kv : entries_) out.push_back(kv.first);
+    for (const auto& z : entries_) {
+        out.emplace_back(&name_arena_[z.exact_off], z.exact_len);
+    }
     return out;
 }
 
@@ -307,18 +416,19 @@ bool ZipReader::read_entry_raw(const ZipEntry& e, std::string* dst_str, std::vec
     zs.avail_out = static_cast<uInt>(out_cap);
 
     static constexpr uint32_t kChunkBytes = 16u * 1024u;
-    std::vector<uint8_t> inbuf(std::min<uint32_t>(std::max<uint32_t>(1u, e.comp_size), kChunkBytes));
+    const size_t want_in = std::min<uint32_t>(std::max<uint32_t>(1u, e.comp_size), kChunkBytes);
+    if (scratch_inbuf_.size() < want_in) scratch_inbuf_.resize(want_in);
     uint32_t rem = e.comp_size;
     int rc = Z_OK;
     bool read_ok = true;
     while (rem > 0 && rc == Z_OK) {
-        const uint32_t want = std::min<uint32_t>(rem, static_cast<uint32_t>(inbuf.size()));
-        if (std::fread(inbuf.data(), 1, want, fp_) != want) {
+        const uint32_t want = std::min<uint32_t>(rem, static_cast<uint32_t>(want_in));
+        if (std::fread(scratch_inbuf_.data(), 1, want, fp_) != want) {
             read_ok = false;
             break;
         }
         rem -= want;
-        zs.next_in = inbuf.data();
+        zs.next_in = scratch_inbuf_.data();
         zs.avail_in = static_cast<uInt>(want);
         rc = inflate(&zs, rem == 0 ? Z_FINISH : Z_NO_FLUSH);
         if (rc == Z_BUF_ERROR && zs.avail_in == 0 && rem > 0) {

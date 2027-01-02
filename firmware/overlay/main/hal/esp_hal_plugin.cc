@@ -146,16 +146,23 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         if (err_out) *err_out = "Invalid ELF size";
         return false;
     }
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    const size_t rd = std::fread(buf.data(), 1, buf.size(), fp);
+    std::unique_ptr<uint8_t, decltype(&std::free)> buf(
+        static_cast<uint8_t*>(std::malloc(static_cast<size_t>(sz))), std::free);
+    if (!buf) {
+        std::fclose(fp);
+        if (err_out) *err_out = "Out of memory loading plugin ELF";
+        return false;
+    }
+    const size_t rd = std::fread(buf.get(), 1, static_cast<size_t>(sz), fp);
     std::fclose(fp);
-    if (rd != buf.size()) {
+    if (rd != static_cast<size_t>(sz)) {
         if (err_out) *err_out = "Failed reading ELF";
         return false;
     }
-    if (buf[0] != 0x7Fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F' ||
-        buf[4] != 1u || buf[5] != 1u ||
-        (static_cast<uint16_t>(buf[18]) | (static_cast<uint16_t>(buf[19]) << 8)) != 243u) {
+    const uint8_t* elf_bytes = buf.get();
+    if (elf_bytes[0] != 0x7Fu || elf_bytes[1] != 'E' || elf_bytes[2] != 'L' || elf_bytes[3] != 'F' ||
+        elf_bytes[4] != 1u || elf_bytes[5] != 1u ||
+        (static_cast<uint16_t>(elf_bytes[18]) | (static_cast<uint16_t>(elf_bytes[19]) << 8)) != 243u) {
         if (err_out) *err_out = "Invalid RISC-V ELF32 binary";
         return false;
     }
@@ -165,7 +172,7 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         if (err_out) *err_out = "Missing or invalid plugin SHA-256 in manifest.json";
         return false;
     }
-    const std::string actual_sha = sha256_bytes(buf.data(), buf.size());
+    const std::string actual_sha = sha256_bytes(elf_bytes, static_cast<size_t>(sz));
     if (!ct_equal_hex(actual_sha, expected_sha)) {
         if (err_out) *err_out = "Plugin SHA-256 mismatch — execution blocked";
         return false;
@@ -177,13 +184,12 @@ bool EspHal::launch_plugin(const std::string& elf_path, void* lv_root, int w, in
         return false;
     }
     s_elf_initialized = true;
-    if (esp_elf_relocate(&s_elf, buf.data(), buf.size()) != 0) {
+    if (esp_elf_relocate(&s_elf, elf_bytes, static_cast<size_t>(sz)) != 0) {
         close_elf_locked();
         if (err_out) *err_out = "esp_elf_relocate failed";
         return false;
     }
-    buf.clear();
-    buf.shrink_to_fit();
+    buf.reset();
 
     avocado_plugin_api_t* api_ptr = nullptr;
     if (!PluginLvglHost::instance().prepare_session(this, elf_path, lv_root, w, h, &api_ptr)) {

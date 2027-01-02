@@ -28,13 +28,30 @@ void strip_sensitive_redirect_headers(esp_http_client_handle_t client) {
     esp_http_client_delete_header(client, "Cookie");
 }
 
-bool open_with_safe_redirects(esp_http_client_handle_t client,
-                              const std::string& orig_url,
-                              const std::string& orig_host,
-                              const std::string* write_body,
-                              int64_t& content_len,
-                              int& status,
-                              std::string* err_out) {
+esp_http_client_handle_t init_http_client(const std::string& url,
+                                          int timeout_ms,
+                                          int rx_buf_bytes,
+                                          const std::vector<std::string>& headers) {
+    esp_http_client_config_t cfg{};
+    cfg.url = url.c_str();
+    cfg.timeout_ms = timeout_ms;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.buffer_size = rx_buf_bytes;
+    cfg.buffer_size_tx = 2048;
+    cfg.disable_auto_redirect = true;
+    cfg.max_redirection_count = 0;
+    cfg.keep_alive_enable = true;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client) apply_http_headers(client, headers);
+    return client;
+}
+
+bool open_and_fetch_headers(esp_http_client_handle_t client,
+                            const std::string* write_body,
+                            int64_t& content_len,
+                            int& status,
+                            std::string* err_out) {
     const int wlen = write_body ? static_cast<int>(write_body->size()) : 0;
     esp_err_t err = esp_http_client_open(client, wlen);
     if (err != ESP_OK) {
@@ -42,8 +59,7 @@ bool open_with_safe_redirects(esp_http_client_handle_t client,
         return false;
     }
     if (write_body && !write_body->empty()) {
-        int wr = esp_http_client_write(client, write_body->data(), static_cast<int>(write_body->size()));
-        if (wr < 0) {
+        if (esp_http_client_write(client, write_body->data(), static_cast<int>(write_body->size())) < 0) {
             if (err_out) *err_out = "http write failed";
             esp_http_client_close(client);
             return false;
@@ -51,9 +67,32 @@ bool open_with_safe_redirects(esp_http_client_handle_t client,
     }
     content_len = esp_http_client_fetch_headers(client);
     status = esp_http_client_get_status_code(client);
+    return true;
+}
+
+bool open_with_safe_redirects(esp_http_client_handle_t client,
+                              const std::string& orig_url,
+                              const std::string& orig_host,
+                              const std::string* write_body,
+                              int64_t& content_len,
+                              int& status,
+                              std::string* err_out,
+                              const std::atomic<bool>* cancel_flag = nullptr) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        if (err_out) *err_out = "Cancelled";
+        return false;
+    }
+    if (!open_and_fetch_headers(client, write_body, content_len, status, err_out)) {
+        return false;
+    }
 
     int redirs = 0;
     while ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && redirs < 5) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            if (err_out) *err_out = "Cancelled";
+            esp_http_client_close(client);
+            return false;
+        }
         ++redirs;
         esp_err_t rerr = esp_http_client_set_redirection(client);
         if (rerr != ESP_OK) {
@@ -84,22 +123,10 @@ bool open_with_safe_redirects(esp_http_client_handle_t client,
         if (!preserve_body && write_body) {
             esp_http_client_set_method(client, HTTP_METHOD_GET);
         }
-        rerr = esp_http_client_open(client, preserve_body ? static_cast<int>(write_body->size()) : 0);
-        if (rerr != ESP_OK) {
-            if (err_out) *err_out = esp_err_to_name(rerr);
-            esp_http_client_close(client);
+        const std::string* hop_body = preserve_body ? write_body : nullptr;
+        if (!open_and_fetch_headers(client, hop_body, content_len, status, err_out)) {
             return false;
         }
-        if (preserve_body) {
-            int wr = esp_http_client_write(client, write_body->data(), static_cast<int>(write_body->size()));
-            if (wr < 0) {
-                if (err_out) *err_out = "http write failed";
-                esp_http_client_close(client);
-                return false;
-            }
-        }
-        content_len = esp_http_client_fetch_headers(client);
-        status = esp_http_client_get_status_code(client);
     }
     return true;
 }
@@ -116,25 +143,19 @@ HttpResponse EspHal::http_request(const std::string& method, const std::string& 
     }
     PowerNeedHold net_hold(PowerNeed::OtaDownload);
 
-    esp_http_client_config_t cfg{};
-    cfg.url = url.c_str();
-    cfg.timeout_ms = 20000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = 4096;
-    cfg.buffer_size_tx = 2048;
-    cfg.disable_auto_redirect = true;
-    cfg.max_redirection_count = 0;
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    esp_http_client_handle_t client = init_http_client(url, 20000, 4096, headers);
     if (!client) {
         out.error = "http init failed";
         return out;
     }
-    if (method == "POST") esp_http_client_set_method(client, HTTP_METHOD_POST);
-    else if (method == "PUT") esp_http_client_set_method(client, HTTP_METHOD_PUT);
-    else esp_http_client_set_method(client, HTTP_METHOD_GET);
+    const esp_http_client_method_t m =
+        (method == "POST")   ? HTTP_METHOD_POST :
+        (method == "PUT")    ? HTTP_METHOD_PUT :
+        (method == "DELETE") ? HTTP_METHOD_DELETE :
+        (method == "PATCH")  ? HTTP_METHOD_PATCH :
+        (method == "HEAD")   ? HTTP_METHOD_HEAD : HTTP_METHOD_GET;
+    esp_http_client_set_method(client, m);
 
-    apply_http_headers(client, headers);
     const std::string orig_host = http_url_origin_host(url);
     int64_t content_len = 0;
     int status = 0;
@@ -184,32 +205,25 @@ bool EspHal::http_download_file(const std::string& url,
         return false;
     }
     PowerNeedHold net_hold(PowerNeed::OtaDownload);
+    PowerCpuWorkHold cpu_work(PowerCpuState::Active);
     FILE* fp = std::fopen(dest_path.c_str(), "wb");
     if (!fp) {
         if (err_out) *err_out = "Cannot open SD destination";
         return false;
     }
+    // 16 KB buf matches SDMMC DMA bounce & FatFS cluster directly; skip extra stdio buffer copy.
+    (void)std::setvbuf(fp, nullptr, _IONBF, 0);
 
-    esp_http_client_config_t cfg{};
-    cfg.url = url.c_str();
-    cfg.timeout_ms = 30000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = kHttpDownloadChunkBytes;
-    cfg.buffer_size_tx = 2048;
-    cfg.disable_auto_redirect = true;
-    cfg.max_redirection_count = 0;
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    esp_http_client_handle_t client = init_http_client(url, 30000, kHttpDownloadChunkBytes, headers);
     if (!client) {
         std::fclose(fp);
         if (err_out) *err_out = "HTTP client init failed";
         return false;
     }
-    apply_http_headers(client, headers);
     const std::string orig_host = http_url_origin_host(url);
     int64_t content_len = 0;
     int status = 0;
-    if (!open_with_safe_redirects(client, url, orig_host, nullptr, content_len, status, err_out)) {
+    if (!open_with_safe_redirects(client, url, orig_host, nullptr, content_len, status, err_out, cancel_flag)) {
         esp_http_client_cleanup(client);
         std::fclose(fp);
         std::remove(dest_path.c_str());
@@ -266,8 +280,14 @@ bool EspHal::http_download_file(const std::string& url,
     if (ok && progress_cb && dl > 0) {
         progress_cb(dl, total_u > 0 ? total_u : dl);
     }
-    std::fflush(fp);
-    std::fclose(fp);
+    if (std::fflush(fp) != 0 && ok) {
+        ok = false;
+        if (err_out) *err_out = "SD card flush error";
+    }
+    if (std::fclose(fp) != 0 && ok) {
+        ok = false;
+        if (err_out) *err_out = "SD card close error";
+    }
     if (!ok) {
         std::remove(dest_path.c_str());
     }
@@ -350,11 +370,13 @@ OtaInfo EspHal::get_ota_info() const {
 
 bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
     PowerNeedHold hold(PowerNeed::OtaDownload);
+    PowerCpuWorkHold cpu_work(PowerCpuState::Active);
     FILE* fp = std::fopen(bin_path.c_str(), "rb");
     if (!fp) {
         if (err_out) *err_out = "OTA image file not found";
         return false;
     }
+    (void)std::setvbuf(fp, nullptr, _IOFBF, kHttpDownloadChunkBytes);
     std::fseek(fp, 0, SEEK_END);
     long sz = std::ftell(fp);
     std::fseek(fp, 0, SEEK_SET);
@@ -383,7 +405,7 @@ bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
     const bool have_running = (esp_ota_get_partition_description(esp_ota_get_running_partition(), &running_desc) == ESP_OK);
     constexpr size_t kDescOffset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
     std::fseek(fp, 0, SEEK_SET);
-    std::vector<uint8_t> buf(8192);
+    std::vector<uint8_t> buf(kHttpDownloadChunkBytes);
     if (static_cast<size_t>(sz) < kDescOffset + sizeof(esp_app_desc_t) ||
         std::fread(buf.data(), 1, kDescOffset + sizeof(esp_app_desc_t), fp) != kDescOffset + sizeof(esp_app_desc_t)) {
         std::fclose(fp);
@@ -406,10 +428,16 @@ bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
         }
         auto parse_semver = [](const char* s, uint32_t& maj, uint32_t& min, uint32_t& pat) -> bool {
             if (!s) return false;
-            while (*s == 'v' || *s == 'V') ++s;
-            return std::sscanf(s, "%lu.%lu.%lu", reinterpret_cast<unsigned long*>(&maj),
-                               reinterpret_cast<unsigned long*>(&min),
-                               reinterpret_cast<unsigned long*>(&pat)) == 3;
+            char ver_buf[33]{};
+            std::memcpy(ver_buf, s, 32);
+            const char* vp = ver_buf;
+            while (*vp == 'v' || *vp == 'V') ++vp;
+            unsigned int m = 0, n = 0, p = 0;
+            if (std::sscanf(vp, "%u.%u.%u", &m, &n, &p) != 3) return false;
+            maj = m;
+            min = n;
+            pat = p;
+            return true;
         };
         uint32_t nm = 0, nn = 0, np = 0, rm = 0, rn = 0, rp = 0;
         if (parse_semver(new_desc.version, nm, nn, np) &&
@@ -423,6 +451,7 @@ bool EspHal::ota_apply_file(const std::string& bin_path, std::string* err_out) {
         }
     }
     std::fseek(fp, 0, SEEK_SET);
+    Display::WaitPanelIdle(1500);
 
     esp_ota_handle_t ota_handle = 0;
     esp_err_t err = esp_ota_begin(update, static_cast<size_t>(sz), &ota_handle);

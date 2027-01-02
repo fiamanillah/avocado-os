@@ -365,6 +365,36 @@ static void test_bounded_audio_ring_no_skip_overflow() {
     TEST_CHECK(saved_sum.has_resume && saved_sum.speed_x100 == 75 && saved_sum.elapsed_sec >= 12);
     player.pause();
     player.close();
+
+    // Failed open_track on corrupt MP3 must NOT wipe saved resume position on close
+    const std::string bad_dir = (tmp.path() / "bad_ab").string();
+    fs::create_directories(bad_dir);
+    std::string src_mp3;
+    for (const auto& e : fs::directory_iterator(ab_dir)) {
+        if (e.is_regular_file() && e.path().extension() == ".mp3") {
+            src_mp3 = e.path().string();
+            break;
+        }
+    }
+    if (!src_mp3.empty()) {
+        const std::string dst_mp3 = bad_dir + "/t1.mp3";
+        fs::copy_file(src_mp3, dst_mp3);
+        TEST_CHECK(player.open_book(bad_dir));
+        player.play();
+        player.seek_absolute(12);
+        player.pause();
+        player.close();
+        {
+            std::ofstream corrupt(dst_mp3, std::ios::binary | std::ios::trunc);
+            corrupt << "not_an_mp3";
+        }
+        avocado::AudiobookPlayer bad_open(hal, tmp.str());
+        TEST_CHECK(!bad_open.open_book(bad_dir));
+        TEST_CHECK(!bad_open.is_open());
+        bad_open.close();
+        auto preserved = player.read_resume_summary(bad_dir);
+        TEST_CHECK(preserved.has_resume && preserved.elapsed_sec >= 12);
+    }
 }
 
 int main() {

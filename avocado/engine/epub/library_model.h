@@ -75,6 +75,7 @@ struct LibraryItem {
     std::string author;
     std::string title_lower;
     std::string author_lower;
+    std::string meta_lower;
     std::string category;
     std::string series;
     float series_index = 0.0f;

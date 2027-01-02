@@ -3,10 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace avocado::utf8 {
 
-inline uint32_t decode_next(const std::string& s, size_t& pos) {
+inline uint32_t decode_next(std::string_view s, size_t& pos) {
     if (pos >= s.size()) return 0;
     const uint8_t c0 = static_cast<uint8_t>(s[pos]);
     if (c0 < 0x80u) {

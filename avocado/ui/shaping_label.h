@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "lvgl.h"
@@ -10,7 +11,7 @@ namespace avocado {
 
 // Returns true if UTF-8 text contains complex Indic (Bengali/Devanagari/etc.) or Arabic/Hebrew
 // codepoints that require OpenType HarfBuzz shaping (conjuncts, pre-base matras, ligatures, RTL).
-bool needs_complex_shaping(const std::string& utf8);
+bool needs_complex_shaping(std::string_view utf8);
 
 struct ShapedAlphaBitmap {
     int width = 0;

@@ -64,6 +64,8 @@ def main() -> int:
         assert "s_wake_refr_timer" in lv_epd and "lv_timer_ready(rt)" in lv_epd
         assert "s_lv_next_wait_ms" in lv_epd and "lv_timer_handler();" in lv_epd
         assert "DisplayUiCreateStartup(" not in lv_epd
+        assert "lv_indev_set_scroll_limit(indev, 28);" in lv_epd
+        assert "lv_indev_set_gesture_min_distance(indev, 32);" in lv_epd
         assert lv_epd.index("AvocadoShouldPreserveSleepOnPowerOff()") < lv_epd.index("DisplayUiPreparePowerOff()")
         disp_cc = (stage / "main" / "ui" / "common" / "drawing" / "display.cc").read_text(encoding="utf-8")
         assert "LvAdapterEpdiy_WakeTick" in disp_cc
@@ -190,6 +192,70 @@ def main() -> int:
         assert "probe_jpeg_dims_mem(" in cov_cc
         wd_cc = (root / "avocado" / "engine" / "transfer" / "web_drop_server.cc").read_text(encoding="utf-8")
         assert "if (!referer.empty()) return extract_authority(referer) == host;\n    return false;" in wd_cc
+
+        # 10. Verify atomic g_app publish, BT Headphones->Off reset, Wi-Fi wakeup, OTA semver & landscape BMP fixes
+        app_main = (stage / "main" / "app_main.cc").read_text(encoding="utf-8")
+        assert "std::atomic<avocado::AvocadoApp*> g_app" in app_main
+        assert "g_app.store(app, std::memory_order_release);" in app_main
+        hal_sys = (stage / "main" / "hal" / "esp_hal_system.cc").read_text(encoding="utf-8")
+        assert "if (spawned != pdPASS)" in hal_sys
+        assert "(void)WifiRadio::GetInstance().ResumeFromSleep();" in hal_sys
+        hal_radio = (stage / "main" / "hal" / "esp_hal_radio.cc").read_text(encoding="utf-8")
+        assert 'send_bt_uart_at("AT+DISCON\\r\\n")' in hal_radio
+        assert "BluetoothAudio_OnPowerOff();\n                BluetoothAudio_OnPowerRestored();" not in hal_radio
+        assert "bt_reset_attempted_.exchange(true" in hal_radio
+        assert "stop_wifi_sta_locked();" in hal_radio and "BlePageTurnerPoll();" in hal_radio
+        hal_ota = (stage / "main" / "hal" / "esp_hal_http_ota.cc").read_text(encoding="utf-8")
+        assert "char ver_buf[33]{};" in hal_ota
+        hal_disp = (stage / "main" / "hal" / "esp_hal_display.cc").read_text(encoding="utf-8")
+        assert "DisplayUiLogW()" in hal_disp and "DisplayUiLogH()" in hal_disp
+
+        # 11. Verify all 27 safe low-level & firmware performance optimizations
+        assert "60000 - (esp_timer_get_time()" not in epd_ref, "60 ms screen-change stall must be stripped"
+        assert "std::swap(hl->front_fb, pending_fb);" in epd_ref, "zero-copy front_fb swap required"
+        assert "heap_caps_aligned_alloc(64, fb_bytes" in epd_ref, "64B AXI-GDMA alignment required"
+        assert "EpdWaitUiRenderSlot" in epd_ref and "EpdWaitUiRenderSlot" in lv_epd
+        assert "s_done_waiters" in epd_ref and "vTaskDelay(pdMS_TO_TICKS(10))" not in epd_ref.split("bool EpdWait(")[1].split("return last_error")[0]
+        assert "taskYIELD();\n            continue;" not in lv_epd
+        assert "EpdVisibleContentNeedsGray(s_disp) ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_I1" in lv_epd
+        assert "kEpdL8GrayLut[row1[sx]]" in lv_epd
+        epd_prep = (stage / "main" / "ui" / "common" / "drawing" / "rendering" / "epd_prepare.h").read_text(encoding="utf-8")
+        assert "kEpdL8GrayLut" in epd_prep and "0x0F0F0F0Fu" in epd_prep
+        lcd_drv = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "output_lcd" / "lcd_driver.c").read_text(encoding="utf-8")
+        assert '__attribute__((optimize("O3"))) static IRAM_ATTR bool fill_bounce_buffer' in lcd_drv
+        assert "clear_dirtyness" in rlcd and "temp_line_buf" in rlcd
+        epd_rnd = (stage / "main" / "boards" / "common" / "display" / "epdiy" / "render.c").read_text(encoding="utf-8")
+        assert "render_context.clear_dirtyness" in epd_rnd
+        assert "#define TOUCH_FEED_MS 20" in ti_c and "uint8_t buf[5] = {0};" in ti_c and "const bool sample_ok = feed_one_sample();" in ti_c
+        sd_mgr = (stage / "main" / "boards" / "common" / "storage" / "SdCardManager.cc").read_text(encoding="utf-8")
+        assert "bytes = 16384;" in sd_mgr and "SDMMC_FREQ_HIGHSPEED" in sd_mgr
+        si2c = (stage / "main" / "boards" / "common" / "bus" / "i2c" / "shared_i2c_bus.c").read_text(encoding="utf-8")
+        assert "device_initial_hz" in si2c and "shared_i2c_note_err_locked" in si2c and "return 400000;" in si2c
+        cx_cc = (stage / "main" / "boards" / "common" / "power" / "cx25601n" / "cx25601n.cc").read_text(encoding="utf-8")
+        assert "s_en_term_cached" in cx_cc and "fast_poll ? 2000 : 15000" in cx_cc and "vbat_peek" not in cx_cc
+        assert "s_pa_asserted" in bt_cc and "960 * 2 * sizeof(int32_t)" in bt_cc
+        assert "CONFIG_FATFS_USE_FASTSEEK=y" in sdk_av and "CONFIG_FATFS_VFS_FSTAT_BLKSIZE=4096" in sdk_av
+        assert "CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384" in sdk_av
+        assert "set_cpu_work_boost" in hal_sys and "NotifyCpuActivity()" in hal_sys
+        assert "PowerCpuWorkHold cpu_work" in hal_ota and "16384" in (stage / "main" / "hal" / "esp_hal_internal.h").read_text(encoding="utf-8")
+        assert "std::copy_n(src, first" in hal_audio
+
+        # Verify Stage 1 & Stage 2 audit fixes landed cleanly
+        assert "_IONBF" in hal_ota and "std::fflush(fp)" in hal_ota and "WaitPanelIdle(1500)" in hal_ota
+        assert "audio_resampler_mu_" in hal_audio and "audio_sinc_q15_" in hal_audio
+        assert "s_diff_cache_valid = false;" in (stage / "main" / "boards" / "common" / "display" / "epdiy" / "highlevel.c").read_text(encoding="utf-8")
+        assert "LV_INDEV_MODE_EVENT" in lv_epd and "EpdMarkRenderDirtyRows" in lv_epd
+        assert "portMAX_DELAY" in ti_c and "touch_wake_task" in ti_c
+        assert "s_vreg_suspend_req" in cx_cc
+        assert "Finish();" in (stage / "main" / "boards" / "common" / "storage" / "sd_access.cc").read_text(encoding="utf-8")
+        assert "0x02" in (stage / "main" / "boards" / "common" / "sensor" / "sc7a20h" / "sc7a20h.cc").read_text(encoding="utf-8")
+        assert "if constexpr (border <= 0)" in (stage / "main" / "ui" / "common" / "drawing" / "adapter" / "epdiy" / "epd_refresh.cc").read_text(encoding="utf-8")
+        assert "2400" in (stage / "main" / "boards" / "metalio-e-ink4-plus" / "config.h").read_text(encoding="utf-8")
+        hb_cm = (stage / "components" / "harfbuzz" / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert "HB_NO_AAT" in hb_cm and "HB_NO_CFF" in hb_cm
+        avo_cm = (stage / "main" / "avocado_sources.cmake").read_text(encoding="utf-8")
+        assert "avocado/core/avocado_util.cc" in avo_cm
+        assert "epub_xhtml.cc" not in avo_cm.split("set_source_files_properties")[2]
 
     print("PASS: test_apply_overlay")
     return 0

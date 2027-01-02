@@ -526,6 +526,28 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
     std::string lq = lower_ascii(trim(query));
     if (lq.empty()) return;
 
+    // Pick longest contiguous ASCII alphanumeric word (>=4 chars) as safe raw XHTML pre-filter.
+    // Using tok.substr(1) when >=5 chars still matches drop-cap tags like <span>H</span>ello.
+    std::string_view probe_tok;
+    if (meta_.is_epub && lq.find('&') == std::string::npos) {
+        size_t i = 0;
+        while (i < lq.size()) {
+            while (i < lq.size() && lq[i] == ' ') ++i;
+            size_t st = i;
+            bool pure_alnum = true;
+            while (i < lq.size() && lq[i] != ' ') {
+                unsigned char c = static_cast<unsigned char>(lq[i]);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) pure_alnum = false;
+                ++i;
+            }
+            if (pure_alnum && (i - st) >= 4) {
+                std::string_view tok(lq.data() + st, i - st);
+                if (tok.size() > probe_tok.size()) probe_tok = tok;
+            }
+        }
+        if (probe_tok.size() >= 5) probe_tok.remove_prefix(1);
+    }
+
     // Build quick chapter index -> TOC title lookup
     std::unordered_map<int, std::string> ch_titles;
     for (const auto& t : toc_) {
@@ -533,11 +555,26 @@ void BookDocument::search_text(const std::string& query, std::vector<BookSearchH
     }
 
     std::vector<Paragraph> paras;
+    std::string raw_html;
     const int n_ch = chapter_count();
     for (int ch = 0; ch < n_ch && static_cast<int>(out.size()) < max_hits; ++ch) {
-        if (!load_chapter(ch, paras)) continue;
-        for (int pi = 0; pi < static_cast<int>(paras.size()) && static_cast<int>(out.size()) < max_hits; ++pi) {
-            const auto& p = paras[static_cast<size_t>(pi)];
+        const std::vector<Paragraph>* paras_ptr = nullptr;
+        if (!meta_.is_epub) {
+            paras_ptr = &txt_chapters_[static_cast<size_t>(ch)];
+        } else {
+            const std::string& ch_href = spine_hrefs_[static_cast<size_t>(ch)];
+            if (!zip_.read_entry(ch_href, raw_html)) continue;
+            if (!probe_tok.empty() && find_ci(raw_html, probe_tok) == std::string_view::npos) {
+                continue;
+            }
+            paras.clear();
+            parse_xhtml_to_paragraphs(raw_html, dir_of(ch_href), centered_classes_, right_classes_, paras);
+            if (paras.empty()) continue;
+            paras_ptr = &paras;
+        }
+        const auto& ch_paras = *paras_ptr;
+        for (int pi = 0; pi < static_cast<int>(ch_paras.size()) && static_cast<int>(out.size()) < max_hits; ++pi) {
+            const auto& p = ch_paras[static_cast<size_t>(pi)];
             size_t pos = find_ci(p.text, lq);
             if (pos == std::string_view::npos) continue;
 

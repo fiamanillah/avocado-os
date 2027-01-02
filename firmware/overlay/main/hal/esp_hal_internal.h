@@ -70,7 +70,7 @@ namespace avocado::esp_hal_internal {
 inline constexpr const char* kTag = "AvocadoHAL";
 inline constexpr size_t kMaxPcmFifoSamples = 65536;  // ~128 KB PSRAM ring (~4.1 s @ 16 kHz)
 inline constexpr size_t kMaxRecFifoSamples = 16384;  // ~32 KB bounded 16 kHz mono mic FIFO (~1 s)
-inline constexpr size_t kHttpDownloadChunkBytes = 8192;
+inline constexpr size_t kHttpDownloadChunkBytes = 16384;
 
 extern std::atomic<bool> s_preserve_sleep_on_poweroff;
 extern std::atomic<bool> s_rtc_alarm_armed_flag;

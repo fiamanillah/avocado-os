@@ -773,13 +773,17 @@ void AvocadoApp::build_reader_modal_sheets(ReaderModal modal, int vw, int vh) {
     // 9. FINISHED READING & NEXT IN SERIES AUTO-PROMPT (Live Bottom Sheet)
     // =========================================================================
     if (modal == ReaderModal::FinishPrompt) {
-        const std::string next_path = book_.is_open() ? library_index_.find_next_in_series(book_.meta().path) : "";
+        std::string next_path;
         std::string next_title;
-        if (!next_path.empty()) {
-            auto it = library_index_.entries().find(next_path);
-            next_title = (it != library_index_.entries().end() && !it->second.title.empty())
-                             ? it->second.title
-                             : fs::path(next_path).stem().string();
+        if (book_.is_open()) {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            next_path = library_index_.find_next_in_series(book_.meta().path);
+            if (!next_path.empty()) {
+                auto it = library_index_.entries().find(next_path);
+                next_title = (it != library_index_.entries().end() && !it->second.title.empty())
+                                 ? it->second.title
+                                 : fs::path(next_path).stem().string();
+            }
         }
         lv_obj_t* sheet = lv_obj_create(reader_modal_backdrop_);
         lv_obj_set_size(sheet, LV_PCT(100), LV_SIZE_CONTENT);

@@ -55,11 +55,11 @@ std::atomic<bool> s_vcom_manual_override{false};
 
 int NormalizeVcomMv(int mv) {
     const int rounded = ((mv >= 0 ? mv + 5 : mv - 5) / 10) * 10;
-    return std::clamp(rounded, -EPD_VCOM_MAX_MV, -EPD_VCOM_MIN_MV);
+    return std::clamp(rounded, -2400, -1200);
 }
 
 bool IsValidFactoryVcomMv(int mv) {
-    return mv <= -EPD_VCOM_MIN_MV && mv >= -EPD_VCOM_MAX_MV && (mv % 10 == 0);
+    return mv <= -1200 && mv >= -2400 && (mv % 10 == 0);
 }
 
 void SharedBtUartObserver(const std::vector<uint8_t>& data) {

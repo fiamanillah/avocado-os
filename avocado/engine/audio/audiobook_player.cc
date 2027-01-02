@@ -248,7 +248,11 @@ bool AudiobookPlayer::open_book(const std::string& path, const std::string& star
     }
 
     tr = std::clamp(tr, 0, static_cast<int>(state_.tracks.size()) - 1);
-    return open_track(tr, sec);
+    if (!open_track(tr, sec)) {
+        state_ = AudiobookState{};
+        return false;
+    }
+    return true;
 }
 
 bool AudiobookPlayer::open_track(int idx, int resume_sec) {

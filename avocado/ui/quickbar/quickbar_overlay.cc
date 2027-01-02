@@ -74,11 +74,25 @@ void AvocadoApp::on_top_swipe_down() {
     handle_vertical_swipe(false);
 }
 
-void AvocadoApp::close_quickbar(bool full_refresh) {
+void AvocadoApp::reset_quickbar_widgets() {
     for (int k = 0; k < 3; ++k) {
         qb_stepper_val_[k] = nullptr;
         for (int i = 0; i < 10; ++i) qb_stepper_boxes_[k][i] = nullptr;
     }
+    for (int i = 0; i < 12; ++i) {
+        qb_act_cells_[i] = nullptr;
+        qb_act_icons_[i] = nullptr;
+        qb_act_lbls_[i] = nullptr;
+    }
+    qb_audio_info_btn_ = nullptr;
+    qb_audio_thumb_ = nullptr;
+    qb_audio_sub_lbl_ = nullptr;
+    qb_audio_play_btn_ = nullptr;
+    qb_audio_play_ic_ = nullptr;
+}
+
+void AvocadoApp::close_quickbar(bool full_refresh) {
+    reset_quickbar_widgets();
     if (!quickbar_backdrop_) return;
     lv_obj_delete(quickbar_backdrop_);
     quickbar_backdrop_ = nullptr;
@@ -89,12 +103,105 @@ void AvocadoApp::close_quickbar(bool full_refresh) {
     }
     sync_glyph_aa_mode();
     if (full_refresh) hal_.request_full_refresh();
-    if (config_dirty_) flush_pending_saves(true);
     refresh_status_bar();
+}
+
+void AvocadoApp::refresh_quickbar_in_place() {
+    if (!quickbar_backdrop_) return;
+    const bool light_mode = is_power_saver();
+    const auto fl = hal_.get_frontlight();
+    const bool bt_active = !light_mode && (hal_.bt_audio_mode() == BtAudioMode::HeadphonesTx || hal_.ble_pager_enabled());
+    const bool wifi_active = !light_mode && hal_.wifi_enabled();
+    const bool wifi_conn = wifi_active && (!hal_.local_ip().empty() || !hal_.wifi_ssid().empty());
+    const bool fl_on = fl.enabled && fl.brightness > 0;
+    const bool land_on = (screen_ == ScreenId::Reader) ? (reader_orient_ != 0) : cfg_.landscape_mode;
+    const bool tlock_on = hal_.touch_locked() || quickbar_paused_touch_lock_;
+    const auto& ast = audio_player_.state();
+
+    if (qb_audio_info_btn_ && audio_player_.is_open()) {
+        std::string tr_title =
+            (ast.track_idx >= 0 && ast.track_idx < static_cast<int>(ast.tracks.size()))
+                ? ast.tracks[static_cast<size_t>(ast.track_idx)].title
+                : ast.book_name;
+        if (tr_title.empty()) tr_title = "Audiobook";
+        if (qb_audio_thumb_) {
+            lv_obj_clean(qb_audio_thumb_);
+            const std::string tpath = audio_player_.current_track_path();
+            const lv_image_dsc_t* mcov = tpath.empty() ? nullptr : cover_cache_.get_cached_only(tpath, 52, 52);
+            if (mcov) {
+                lv_obj_t* img = lv_image_create(qb_audio_thumb_);
+                lv_image_set_src(img, mcov);
+                lv_obj_center(img);
+            } else if (font_icon_sm_) {
+                lv_obj_center(ui::icon(qb_audio_thumb_, ast.playing ? icons::ICON_AUDIO_LINES : icons::ICON_HEADPHONES,
+                                        font_icon_sm_, ui::ink()));
+            }
+        }
+        // Rebuild shaped title + subtitle cleanly (supports RTL/Bengali titles).
+        while (lv_obj_get_child_count(qb_audio_info_btn_) > 1) {
+            lv_obj_delete(lv_obj_get_child(qb_audio_info_btn_, 1));
+        }
+        const int inner_w = reader_view_w() - 36 - 40;
+        lv_obj_t* mt = make_ui_text(qb_audio_info_btn_, tr_title.c_str(), f_sm(), ui::ink(),
+                                    inner_w - 306, 1, LV_TEXT_ALIGN_LEFT);
+        lv_obj_align(mt, LV_ALIGN_TOP_LEFT, 66, 8);
+        std::string msub = std::string(ast.playing ? "Playing · " : "Paused · ") +
+                           ui::format_mmss(ast.elapsed_sec) + " / " + ui::format_mmss(ast.duration_sec);
+        qb_audio_sub_lbl_ = ui::label(qb_audio_info_btn_, msub.c_str(), f_xs(), ui::muted());
+        lv_label_set_long_mode(qb_audio_sub_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_size(qb_audio_sub_lbl_, inner_w - 306, 22);
+        lv_obj_align(qb_audio_sub_lbl_, LV_ALIGN_BOTTOM_LEFT, 66, -8);
+        if (qb_audio_play_ic_) {
+            lv_label_set_text(qb_audio_play_ic_, ast.playing ? icons::ICON_PAUSE : icons::ICON_PLAY);
+        }
+    }
+
+    struct QuickAct { const char* icon; const char* label; bool active; bool disabled; };
+    const QuickAct acts[12] = {
+        {!wifi_active ? icons::ICON_WIFI_OFF : (wifi_conn ? icons::ICON_WIFI : icons::ICON_WIFI_LOW),
+         "Wi-Fi", wifi_active, light_mode},
+        {icons::ICON_BLUETOOTH, "Bluetooth", bt_active, light_mode},
+        {light_mode ? icons::ICON_LEAF : icons::ICON_ZAP, light_mode ? "Light Mode" : "Full Mode", light_mode, false},
+        {icons::ICON_SUN, fl_on ? "Light On" : "Light Off", fl_on, false},
+        {icons::ICON_FORWARD, land_on ? "Landscape" : "Portrait", land_on, false},
+        {icons::ICON_REWIND, cfg_.orientation_auto ? "Auto-Rot On" : "Auto-Rotate", cfg_.orientation_auto, false},
+        {icons::ICON_LOCK, tlock_on ? "Touch Off" : "Touch Lock", tlock_on, false},
+        {icons::ICON_REFRESH, "Refresh", false, false},
+        {icons::ICON_HEADPHONES, "Audio", ast.playing, false},
+        {icons::ICON_GRID, "Apps", false, false},
+        {icons::ICON_SETTINGS, "Settings", false, false},
+        {icons::ICON_MOON, "Sleep", false, false},
+    };
+    for (int i = 0; i < 12; ++i) {
+        lv_obj_t* cell = qb_act_cells_[i];
+        if (!cell) continue;
+        const auto& ac = acts[i];
+        if (ac.disabled) {
+            lv_obj_set_style_bg_color(cell, lv_color_hex(0xE8E8E8), 0);
+            lv_obj_set_style_border_width(cell, 1, 0);
+            lv_obj_set_style_border_color(cell, lv_color_hex(0xB8B8B8), 0);
+            lv_obj_clear_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+        } else {
+            lv_obj_set_style_bg_color(cell, ac.active ? ui::ink() : ui::paper(), 0);
+            lv_obj_set_style_border_width(cell, 2, 0);
+            lv_obj_set_style_border_color(cell, ui::ink(), 0);
+            lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+        }
+        lv_color_t fg = ac.active ? ui::paper() : (ac.disabled ? lv_color_hex(0x888888) : ui::ink());
+        if (qb_act_icons_[i]) {
+            lv_label_set_text(qb_act_icons_[i], ac.icon);
+            lv_obj_set_style_text_color(qb_act_icons_[i], fg, 0);
+        }
+        if (qb_act_lbls_[i]) {
+            lv_label_set_text(qb_act_lbls_[i], ac.label);
+            lv_obj_set_style_text_color(qb_act_lbls_[i], fg, 0);
+        }
+    }
 }
 
 void AvocadoApp::open_quickbar() {
     if (screen_ == ScreenId::Boot || screen_ == ScreenId::Sleep) return;
+    if (page_peek_active_) reader_end_page_peek();
     const bool was_paused_tlock = quickbar_paused_touch_lock_;
     quickbar_paused_touch_lock_ = false;
     close_quickbar(false);
@@ -257,6 +364,7 @@ void AvocadoApp::open_quickbar() {
             a->close_quickbar(false);
             a->show_screen(ScreenId::AudiobookPlayer);
         }, LV_EVENT_CLICKED, this);
+        qb_audio_info_btn_ = info_btn;
 
         lv_obj_t* th = lv_obj_create(info_btn);
         lv_obj_set_size(th, 54, 54);
@@ -269,6 +377,7 @@ void AvocadoApp::open_quickbar() {
         lv_obj_set_style_clip_corner(th, true, 0);
         lv_obj_clear_flag(th, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_clear_flag(th, LV_OBJ_FLAG_CLICKABLE);
+        qb_audio_thumb_ = th;
 
         const std::string tpath = audio_player_.current_track_path();
         const lv_image_dsc_t* mcov = tpath.empty() ? nullptr : cover_cache_.get_cached_only(tpath, 52, 52);
@@ -290,6 +399,7 @@ void AvocadoApp::open_quickbar() {
         lv_label_set_long_mode(ms, LV_LABEL_LONG_DOT);
         lv_obj_set_size(ms, inner_w - 306, 22);
         lv_obj_align(ms, LV_ALIGN_BOTTOM_LEFT, 66, -8);
+        qb_audio_sub_lbl_ = ms;
 
         // Mini transport controls: Prev | Play/Pause | Next | Kill [×]
         lv_obj_t* mctrl = lv_obj_create(mcard);
@@ -303,7 +413,8 @@ void AvocadoApp::open_quickbar() {
         lv_obj_set_flex_flow(mctrl, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(mctrl, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-        auto mk_mbtn = [&](const char* ic, int sz, bool solid, lv_event_cb_t cb) {
+        auto mk_mbtn = [&](const char* ic, int sz, bool solid, lv_event_cb_t cb,
+                           lv_obj_t** out_btn = nullptr, lv_obj_t** out_ic = nullptr) {
             lv_obj_t* b = lv_button_create(mctrl);
             lv_obj_set_size(b, sz, sz);
             lv_obj_add_style(b, solid ? &st_btn_solid_ : &st_row_, 0);
@@ -312,21 +423,24 @@ void AvocadoApp::open_quickbar() {
             lv_obj_set_style_pad_all(b, 0, 0);
             lv_obj_set_ext_click_area(b, 8);
             lv_obj_clear_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
-            if (font_icon_xs_) lv_obj_center(ui::icon(b, ic, font_icon_xs_, solid ? ui::paper() : ui::ink()));
+            lv_obj_t* il = font_icon_xs_ ? ui::icon(b, ic, font_icon_xs_, solid ? ui::paper() : ui::ink()) : nullptr;
+            if (il) lv_obj_center(il);
+            if (out_btn) *out_btn = b;
+            if (out_ic) *out_ic = il;
             lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, this);
         };
         mk_mbtn(icons::ICON_SKIP_BACK, 46, false, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->audio_player_.prev_track();
-            a->open_quickbar();
+            a->refresh_quickbar_in_place();
         });
         mk_mbtn(ast.playing ? icons::ICON_PAUSE : icons::ICON_PLAY, 46, true, [](lv_event_t* e) {
             static_cast<AvocadoApp*>(lv_event_get_user_data(e))->toggle_audio_playback();
-        });
+        }, &qb_audio_play_btn_, &qb_audio_play_ic_);
         mk_mbtn(icons::ICON_SKIP_FWD, 46, false, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->audio_player_.next_track();
-            a->open_quickbar();
+            a->refresh_quickbar_in_place();
         });
         mk_mbtn(icons::ICON_CLOSE, 46, false, [](lv_event_t* e) {
             static_cast<AvocadoApp*>(lv_event_get_user_data(e))->stop_background_audio();
@@ -378,7 +492,8 @@ void AvocadoApp::open_quickbar() {
         {icons::ICON_MOON, "Sleep", false, false, 3},
     };
 
-    for (const auto& ac : acts) {
+    for (int ai = 0; ai < 12; ++ai) {
+        const auto& ac = acts[ai];
         lv_obj_t* cell = lv_button_create(grid);
         lv_obj_set_size(cell, 151, 78);
         lv_obj_add_style(cell, ac.active ? &st_btn_solid_ : &st_row_, 0);
@@ -401,14 +516,12 @@ void AvocadoApp::open_quickbar() {
         lv_obj_set_style_pad_row(cell, 6, 0);
 
         lv_color_t fg = ac.active ? ui::paper() : (ac.disabled ? lv_color_hex(0x888888) : ui::ink());
-        if (font_icon_md_) {
-            ui::icon(cell, ac.icon, font_icon_md_, fg);
-        }
-        ui::label(cell, ac.label, f_xs(), fg);
+        qb_act_cells_[ai] = cell;
+        qb_act_icons_[ai] = font_icon_md_ ? ui::icon(cell, ac.icon, font_icon_md_, fg) : nullptr;
+        qb_act_lbls_[ai] = ui::label(cell, ac.label, f_xs(), fg);
 
-        if (!ac.disabled) {
-            lv_obj_set_user_data(cell, reinterpret_cast<void*>(static_cast<uintptr_t>(ac.id)));
-            lv_obj_add_event_cb(cell, [](lv_event_t* e) {
+        lv_obj_set_user_data(cell, reinterpret_cast<void*>(static_cast<uintptr_t>(ac.id)));
+        lv_obj_add_event_cb(cell, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             int id = static_cast<int>(reinterpret_cast<uintptr_t>(
                 lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
@@ -417,7 +530,7 @@ void AvocadoApp::open_quickbar() {
                     if (a->is_power_saver()) break;  // Disabled in Light Mode
                     a->hal_.set_wifi_enabled(!a->hal_.wifi_enabled());
                     a->refresh_status_bar();
-                    a->open_quickbar();
+                    a->refresh_quickbar_in_place();
                     break;
                 case 1: {
                     if (a->is_power_saver()) break;  // Disabled in Light Mode
@@ -429,7 +542,7 @@ void AvocadoApp::open_quickbar() {
                                            next == BtAudioMode::HeadphonesTx ? a->cfg_.bt_audio_paired_addr
                                                                              : std::string());
                     a->refresh_status_bar();
-                    a->open_quickbar();
+                    a->refresh_quickbar_in_place();
                     break;
                 }
                 case 2:
@@ -440,12 +553,12 @@ void AvocadoApp::open_quickbar() {
                     break;
                 case 4:
                     a->set_power_mode(a->is_power_saver() ? CpuPowerMode::Normal : CpuPowerMode::PowerSaving);
-                    a->open_quickbar();
+                    a->refresh_quickbar_in_place();
                     break;
                 case 5: {
                     a->adjust_frontlight(0, 2);
                     a->refresh_status_bar();
-                    a->open_quickbar();
+                    a->refresh_quickbar_in_place();
                     break;
                 }
                 case 6:
@@ -461,7 +574,7 @@ void AvocadoApp::open_quickbar() {
                     } else {
                         a->cfg_.landscape_mode = !a->cfg_.landscape_mode;
                         a->mark_config_dirty();
-                        a->open_quickbar();
+                        a->refresh_quickbar_in_place();
                     }
                     break;
                 case 8:
@@ -473,7 +586,7 @@ void AvocadoApp::open_quickbar() {
                     a->cfg_.orientation_auto = !a->cfg_.orientation_auto;
                     if (a->screen_ == ScreenId::Reader) a->hal_.set_orientation_auto(a->cfg_.orientation_auto);
                     a->mark_config_dirty();
-                    a->open_quickbar();
+                    a->refresh_quickbar_in_place();
                     break;
                 case 10:
                     a->quickbar_paused_touch_lock_ = false;
@@ -488,7 +601,6 @@ void AvocadoApp::open_quickbar() {
                 default: break;
             }
         }, LV_EVENT_CLICKED, this);
-        }
     }
 }
 

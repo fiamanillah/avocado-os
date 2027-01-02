@@ -2,6 +2,7 @@
 #include <string>
 
 #include "avocado/core/avocado_diag.h"
+#include "avocado/core/avocado_util.h"
 #include "avocado/core/reading_stats.h"
 #include "tests/test_common.h"
 
@@ -224,6 +225,23 @@ static void test_subminute_carry_bak_recovery_and_force_reload() {
     TEST_CHECK(rec.summarize(d, 30).today_minutes == 99);
 }
 
+static void test_load_failed_preserves_history() {
+    avocado::test::TempDir tmp("avocado_test_stats_loadfail");
+    const std::string unreadable_payload = "corrupt_pending_recovery_bytes\n";
+    tmp.write_file("reading_stats.tsv", unreadable_payload);
+    avocado::ReadingStatsStore st(tmp.str());
+    TEST_CHECK(!st.load());
+    avocado::RtcDateTime d{};
+    d.year = 2027; d.month = 1; d.day = 2;
+    st.record_seconds(d, 120);
+    st.record_pages(d, 5);
+    TEST_CHECK(!st.is_dirty());
+    TEST_CHECK(!st.load(true));
+    std::string after;
+    TEST_CHECK(avocado::read_file_str(tmp.str() + "/reading_stats.tsv", after));
+    TEST_CHECK(after == unreadable_payload);
+}
+
 int main() {
     TEST_CASE("streaks_bars_and_persistence", test_streaks_bars_and_persistence);
     TEST_CASE("tmp_recovery_and_clock_shift", test_tmp_recovery_and_clock_shift);
@@ -232,5 +250,6 @@ int main() {
     TEST_CASE("heatmap_12w_alignment_and_year_rollover", test_heatmap_12w_alignment_and_year_rollover);
     TEST_CASE("diag_logger_minimal_and_crash_report", test_diag_logger_minimal_and_crash_report);
     TEST_CASE("dirty_flag_wraparound_and_failed_save", test_dirty_flag_wraparound_and_failed_save);
+    TEST_CASE("load_failed_preserves_history", test_load_failed_preserves_history);
     return avocado::test::finish("test_stats_diag");
 }

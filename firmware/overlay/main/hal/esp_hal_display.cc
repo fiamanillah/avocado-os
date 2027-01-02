@@ -344,12 +344,12 @@ bool EspHal::capture_screenshot_bmp(const std::string& path) {
     std::vector<char> io_buf(16384);
     (void)std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
 
-    constexpr uint32_t kW = 684;
-    constexpr uint32_t kH = 1216;
-    constexpr uint32_t kRowStride = ((kW + 1) / 2 + 3) & ~3u;  // 344 bytes (4-byte aligned)
-    constexpr uint32_t kPixelBytes = kRowStride * kH;
-    constexpr uint32_t kHeaderSize = 14 + 40 + 64;
-    constexpr uint32_t kFileSize = kHeaderSize + kPixelBytes;
+    const uint32_t kW = static_cast<uint32_t>(std::max(1, DisplayUiLogW()));
+    const uint32_t kH = static_cast<uint32_t>(std::max(1, DisplayUiLogH()));
+    const uint32_t kRowStride = ((kW + 1u) / 2u + 3u) & ~3u;  // 4-byte aligned BMP stride
+    const uint32_t kPixelBytes = kRowStride * kH;
+    const uint32_t kHeaderSize = 14 + 40 + 64;
+    const uint32_t kFileSize = kHeaderSize + kPixelBytes;
 
     auto put16 = [](uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; };
     auto put32 = [](uint8_t* p, uint32_t v) {
@@ -376,11 +376,9 @@ bool EspHal::capture_screenshot_bmp(const std::string& path) {
     bool ok = (std::fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr)) &&
               (std::fwrite(pal, 1, sizeof(pal), fp) == sizeof(pal));
 
-    uint8_t row[kRowStride];
-    const int log_w = std::max(1, DisplayUiLogW());
-    const int log_h = std::max(1, DisplayUiLogH());
-    const int off_x = (static_cast<int>(kW) - log_w) / 2;
-    const int off_y = (static_cast<int>(kH) - log_h) / 2;
+    std::vector<uint8_t> row(kRowStride, 0xFFu);
+    const int log_w = static_cast<int>(kW);
+    const int log_h = static_cast<int>(kH);
     const int max_lx = log_w - 1;
     const int max_ly = log_h - 1;
 
@@ -409,32 +407,34 @@ bool EspHal::capture_screenshot_bmp(const std::string& path) {
         return read_panel_nibble(px, py);
     };
 
-    for (int y = static_cast<int>(kH) - 1; y >= 0 && ok; --y) {
-        std::memset(row, 0xFF, sizeof(row));
-        const int cly = std::clamp(y - off_y, 0, max_ly);
+    for (int y = log_h - 1; y >= 0 && ok; --y) {
+        std::fill(row.begin(), row.end(), 0xFFu);
+        const int cly = y;
         if (affine_fast) {
             const int row_px0 = px0 + cly * dpx_dy;
             const int row_py0 = py0 + cly * dpy_dy;
-            for (int x = 0; x < static_cast<int>(kW); x += 2) {
-                const int clx0 = std::clamp(x - off_x, 0, max_lx);
-                const int clx1 = std::clamp(x + 1 - off_x, 0, max_lx);
+            for (int x = 0; x < log_w; x += 2) {
+                const int clx0 = x;
+                const int clx1 = std::min(x + 1, max_lx);
                 const uint8_t hi = read_panel_nibble(row_px0 + clx0 * dpx_dx, row_py0 + clx0 * dpy_dx);
-                const uint8_t lo = read_panel_nibble(row_px0 + clx1 * dpx_dx, row_py0 + clx1 * dpy_dx);
+                const uint8_t lo = (x + 1 < log_w)
+                                       ? read_panel_nibble(row_px0 + clx1 * dpx_dx, row_py0 + clx1 * dpy_dx)
+                                       : 0x0Fu;
                 row[x >> 1] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
             }
         } else {
-            for (int x = 0; x < static_cast<int>(kW); x += 2) {
-                const int clx0 = std::clamp(x - off_x, 0, max_lx);
-                const int clx1 = std::clamp(x + 1 - off_x, 0, max_lx);
+            for (int x = 0; x < log_w; x += 2) {
+                const int clx0 = x;
+                const int clx1 = std::min(x + 1, max_lx);
                 const uint8_t hi = read_nibble_exact(clx0, cly);
-                const uint8_t lo = read_nibble_exact(clx1, cly);
+                const uint8_t lo = (x + 1 < log_w) ? read_nibble_exact(clx1, cly) : 0x0Fu;
                 row[x >> 1] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
             }
         }
-        if (std::fwrite(row, 1, kRowStride, fp) != kRowStride) ok = false;
+        if (std::fwrite(row.data(), 1, kRowStride, fp) != kRowStride) ok = false;
     }
-    std::fflush(fp);
-    std::fclose(fp);
+    if (std::fflush(fp) != 0) ok = false;
+    if (std::fclose(fp) != 0) ok = false;
     if (!ok) {
         std::remove(path.c_str());
         return false;

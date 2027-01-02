@@ -92,7 +92,10 @@ AvocadoApp::~AvocadoApp() {
     stop_transfer_services();
     flush_pending_saves(true);
     stats_store_.save();
-    library_index_.save();
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        library_index_.save();
+    }
     save_config();
     if (vol_toast_) {
         lv_obj_delete(vol_toast_);
@@ -232,6 +235,7 @@ void AvocadoApp::start_cover_worker() {
             }
             if (!cover_cache_.has_disk_cache(job.path, job.w, job.h, job.preserve_aspect) &&
                 !cover_cache_.is_known_missing(job.path)) {
+                ScopedCpuWorkBoost cpu_boost(hal_);
                 cover_cache_.warm_cover(job.path, job.w, job.h, job.preserve_aspect);
                 hal_.log("cache", "BG cached " + std::to_string(job.w) + "x" + std::to_string(job.h) +
                                       " for " + fs::path(job.path).filename().string());

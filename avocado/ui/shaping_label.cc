@@ -16,7 +16,7 @@ namespace avocado {
 
 namespace {
 
-bool decode_utf8(const std::string& s, size_t& pos, uint32_t& cp) {
+bool decode_utf8(std::string_view s, size_t& pos, uint32_t& cp) {
     if (pos >= s.size()) return false;
     cp = avocado::utf8::decode_next(s, pos);
     return true;
@@ -112,11 +112,14 @@ struct ShapedGlyph {
     int32_t x_adv_266 = 0;
     int32_t x_off_266 = 0;
     int32_t y_off_266 = 0;
+    uint32_t byte_end = 0;
+    bool is_rtl = false;
 };
 
 struct ShapedRun {
     ScriptKind kind = ScriptKind::Latin;
     std::string text;
+    size_t byte_offset = 0;
 };
 
 std::vector<ShapedRun> split_script_runs(const std::string& utf8) {
@@ -157,12 +160,14 @@ std::vector<ShapedRun> split_script_runs(const std::string& utf8) {
     }
 
     std::vector<ShapedRun> runs;
+    size_t byte_off = 0;
     for (const auto& c : cps) {
         if (!runs.empty() && runs.back().kind == c.kind) {
             runs.back().text.append(utf8, c.start, c.len);
         } else {
-            runs.push_back({c.kind, utf8.substr(c.start, c.len)});
+            runs.push_back({c.kind, utf8.substr(c.start, c.len), byte_off});
         }
+        byte_off += c.len;
     }
     return runs;
 }
@@ -174,9 +179,13 @@ struct OwnedImageBuf {
 
 }  // namespace
 
-bool needs_complex_shaping(const std::string& utf8) {
+bool needs_complex_shaping(std::string_view utf8) {
     size_t pos = 0;
     while (pos < utf8.size()) {
+        if (static_cast<uint8_t>(utf8[pos]) < 0x80u) {
+            ++pos;
+            continue;
+        }
         uint32_t cp = 0;
         decode_utf8(utf8, pos, cp);
         if (is_complex_cp(cp)) return true;
@@ -200,6 +209,18 @@ struct UiShaper::Impl {
     static constexpr size_t kMaxCache = 128;
     std::list<CacheItem> cache_lru;
     std::unordered_map<std::string, std::list<CacheItem>::iterator> cache_map;
+
+    struct CachedGlyphBmp {
+        uint64_t key = 0;
+        int16_t left = 0;
+        int16_t top = 0;
+        uint16_t w = 0;
+        uint16_t h = 0;
+        std::vector<uint8_t> alpha;
+    };
+    static constexpr size_t kMaxGlyphCache = 256;
+    std::list<CachedGlyphBmp> glyph_lru;
+    std::unordered_map<uint64_t, std::list<CachedGlyphBmp>::iterator> glyph_map;
     bool monochrome = false;
 
     ~Impl() { close_all(); }
@@ -207,6 +228,49 @@ struct UiShaper::Impl {
     void clear_cache() {
         cache_map.clear();
         cache_lru.clear();
+        glyph_map.clear();
+        glyph_lru.clear();
+    }
+
+    const CachedGlyphBmp* get_glyph_bmp(FontSlot* fs, uint32_t gid, int px_size) {
+        if (!fs || !fs->owner()->face) return nullptr;
+        FontSlot* owner = fs->owner();
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(owner->face);
+        const uint64_t gkey = ((static_cast<uint64_t>(ptr_bits) * 0x9e3779b97f4a7c15ull) ^
+                               (static_cast<uint64_t>(px_size & 0xFF) << 32) ^ static_cast<uint64_t>(gid));
+        auto git = glyph_map.find(gkey);
+        if (git != glyph_map.end() && git->second->key == gkey) {
+            glyph_lru.splice(glyph_lru.begin(), glyph_lru, git->second);
+            return &(*git->second);
+        }
+        owner->set_px(px_size);
+        if (FT_Load_Glyph(owner->face, gid, FT_LOAD_NO_HINTING | FT_LOAD_RENDER) != 0) {
+            return nullptr;
+        }
+        FT_GlyphSlot slot = owner->face->glyph;
+        const FT_Bitmap& bm = slot->bitmap;
+        CachedGlyphBmp cb;
+        cb.key = gkey;
+        cb.left = static_cast<int16_t>(slot->bitmap_left);
+        cb.top = static_cast<int16_t>(slot->bitmap_top);
+        cb.w = static_cast<uint16_t>(bm.width);
+        cb.h = static_cast<uint16_t>(bm.rows);
+        if (cb.w > 0 && cb.h > 0 && bm.buffer) {
+            cb.alpha.resize(static_cast<size_t>(cb.w) * cb.h);
+            for (unsigned int row = 0; row < bm.rows; ++row) {
+                const uint8_t* src = (bm.pitch >= 0)
+                                         ? (bm.buffer + row * static_cast<unsigned int>(bm.pitch))
+                                         : (bm.buffer + (bm.rows - 1 - row) * static_cast<unsigned int>(-bm.pitch));
+                std::memcpy(cb.alpha.data() + static_cast<size_t>(row) * cb.w, src, cb.w);
+            }
+        }
+        if (glyph_lru.size() >= kMaxGlyphCache) {
+            glyph_map.erase(glyph_lru.back().key);
+            glyph_lru.pop_back();
+        }
+        glyph_lru.push_front(std::move(cb));
+        glyph_map[gkey] = glyph_lru.begin();
+        return &glyph_lru.front();
     }
 
     void close_all() {
@@ -295,6 +359,25 @@ struct UiShaper::Impl {
                 g.x_adv_266 = pos[i].x_advance;
                 g.x_off_266 = pos[i].x_offset;
                 g.y_off_266 = pos[i].y_offset;
+                uint32_t c_end = static_cast<uint32_t>(r.text.size());
+                const uint32_t cur_c = infos[i].cluster;
+                if (r.kind != ScriptKind::Arabic) {
+                    for (unsigned int j = i + 1; j < count; ++j) {
+                        if (infos[j].cluster > cur_c) {
+                            c_end = static_cast<uint32_t>(infos[j].cluster);
+                            break;
+                        }
+                    }
+                } else {
+                    for (unsigned int j = i; j-- > 0;) {
+                        if (infos[j].cluster > cur_c) {
+                            c_end = static_cast<uint32_t>(infos[j].cluster);
+                            break;
+                        }
+                    }
+                }
+                g.byte_end = static_cast<uint32_t>(r.byte_offset) + c_end;
+                g.is_rtl = (r.kind == ScriptKind::Arabic);
                 pen_266 += g.x_adv_266;
                 out_glyphs.push_back(g);
             }
@@ -309,13 +392,56 @@ struct UiShaper::Impl {
         if (max_w <= 0 || out_w <= max_w) return line;
 
         std::vector<size_t> char_ends;
+        char_ends.reserve(line.size());
         size_t p = 0;
         while (p < line.size()) {
             uint32_t cp = 0;
             decode_utf8(line, p, cp);
             char_ends.push_back(p);
         }
-        // Binary search longest prefix + "..." that fits
+
+        std::vector<ShapedGlyph> ell_g;
+        int ell_w = 0;
+        shape_line("...", px_size, bold, ell_g, ell_w);
+        int64_t ell_adv_266 = 0;
+        for (const auto& eg : ell_g) ell_adv_266 += eg.x_adv_266;
+        const int64_t budget_266 = (static_cast<int64_t>(max_w) << 6) - ell_adv_266;
+
+        bool has_rtl = false;
+        for (const auto& g : out_glyphs) {
+            if (g.is_rtl) {
+                has_rtl = true;
+                break;
+            }
+        }
+
+        if (!has_rtl && !out_glyphs.empty()) {
+            // Single-pass LTR estimate from existing glyph advances + at most 1-2 confirmation shapes.
+            size_t cut_bytes = 0;
+            if (budget_266 > 0) {
+                int64_t acc_266 = 0;
+                for (const auto& g : out_glyphs) {
+                    if (acc_266 + g.x_adv_266 > budget_266) break;
+                    acc_266 += g.x_adv_266;
+                    cut_bytes = g.byte_end;
+                }
+            }
+            auto it = std::lower_bound(char_ends.begin(), char_ends.end(), cut_bytes);
+            size_t idx = static_cast<size_t>(it - char_ends.begin());
+            while (idx > 0 && char_ends[idx - 1] > cut_bytes) --idx;
+
+            while (idx > 0) {
+                std::string cand = line.substr(0, char_ends[idx - 1]) + "...";
+                shape_line(cand, px_size, bold, out_glyphs, out_w);
+                if (out_w <= max_w) return cand;
+                --idx;
+            }
+            out_glyphs = std::move(ell_g);
+            out_w = ell_w;
+            return "...";
+        }
+
+        // Arabic/mixed RTL fallback: binary search with ellipsis fast-fail
         size_t lo = 0, hi = char_ends.size();
         std::string best = "...";
         while (lo < hi) {
@@ -518,22 +644,17 @@ bool UiShaper::render_alpha(const std::string& utf8, int px_size, bool bold,
         const int base_y = static_cast<int>(li) * line_h + ascender;
 
         for (const auto& g : ld.glyphs) {
-            if (!g.font || !g.font->face) continue;
-            g.font->set_px(px_size);
-            if (FT_Load_Glyph(g.font->face, g.gid, FT_LOAD_NO_HINTING | FT_LOAD_RENDER) == 0) {
-                FT_GlyphSlot slot = g.font->face->glyph;
-                const FT_Bitmap& bm = slot->bitmap;
-                const int gx = static_cast<int>((pen_x_266 + g.x_off_266 + 32) >> 6) + slot->bitmap_left;
-                const int gy = base_y - ((g.y_off_266 + 32) >> 6) - slot->bitmap_top;
+            const auto* cb = impl_->get_glyph_bmp(g.font, g.gid, px_size);
+            if (cb && cb->w > 0 && cb->h > 0 && !cb->alpha.empty()) {
+                const int gx = static_cast<int>((pen_x_266 + g.x_off_266 + 32) >> 6) + cb->left;
+                const int gy = base_y - ((g.y_off_266 + 32) >> 6) - cb->top;
 
-                for (unsigned int row = 0; row < bm.rows; ++row) {
+                for (uint16_t row = 0; row < cb->h; ++row) {
                     int dy = gy + static_cast<int>(row);
                     if (dy < 0 || dy >= bmp_h) continue;
-                    const uint8_t* src = (bm.pitch >= 0)
-                                             ? (bm.buffer + row * static_cast<unsigned int>(bm.pitch))
-                                             : (bm.buffer + (bm.rows - 1 - row) * static_cast<unsigned int>(-bm.pitch));
+                    const uint8_t* src = cb->alpha.data() + static_cast<size_t>(row) * cb->w;
                     uint8_t* dst = out.alpha.data() + static_cast<size_t>(dy) * static_cast<size_t>(bmp_w);
-                    for (unsigned int col = 0; col < bm.width; ++col) {
+                    for (uint16_t col = 0; col < cb->w; ++col) {
                         int dx = gx + static_cast<int>(col);
                         if (dx < 0 || dx >= bmp_w) continue;
                         uint8_t v = src[col];

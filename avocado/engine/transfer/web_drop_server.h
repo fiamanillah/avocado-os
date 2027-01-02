@@ -91,15 +91,18 @@ private:
 #endif
 
     struct ClientAuthState {
+        uint32_t ip = 0;
         int fails = 0;
         int64_t lockout_until_ms = 0;
         int64_t last_seen_ms = 0;
+        bool used = false;
     };
+    static constexpr size_t kMaxAuthClients = 16;
     std::string sd_root_;
     std::string auth_token_;
     bool require_auth_ = true;
     mutable std::mutex auth_mu_;
-    mutable std::unordered_map<uint32_t, ClientAuthState> auth_clients_;
+    mutable ClientAuthState auth_clients_[kMaxAuthClients]{};
     uint16_t port_ = 8080;
     mutable std::mutex listen_fd_mu_;
     int listen_fd_ = -1;

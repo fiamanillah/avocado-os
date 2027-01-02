@@ -10,7 +10,7 @@
 namespace avocado::epub_internal {
 
 std::string url_decode_sv(std::string_view s) {
-    return url_decode(s);
+    return url_decode(s, false);
 }
 
 bool is_external_href(std::string_view href) {
@@ -505,17 +505,30 @@ void parse_xhtml_to_paragraphs(const std::string& html, const std::string& chapt
                     std::string_view align_attr = get_attr_sv(raw_tag, "align");
                     std::string_view cls_attr = get_attr_sv(raw_tag, "class");
 
-                    bool exp_right = contains_ci(style, "text-align:right") ||
-                                     contains_ci(style, "text-align: right") ||
+                    bool style_right = false, style_center = false, style_left = false;
+                    if (!style.empty()) {
+                        size_t tp = 0;
+                        while ((tp = find_ci(style, "text-align", tp)) != std::string_view::npos) {
+                            tp += 10;
+                            while (tp < style.size() && is_ascii_space(static_cast<unsigned char>(style[tp]))) ++tp;
+                            if (tp < style.size() && style[tp] == ':') {
+                                ++tp;
+                                while (tp < style.size() && is_ascii_space(static_cast<unsigned char>(style[tp]))) ++tp;
+                                std::string_view rest = style.substr(tp);
+                                style_right = rest.size() >= 5 && iequals_ascii(rest.substr(0, 5), "right");
+                                style_center = !style_right && rest.size() >= 6 && iequals_ascii(rest.substr(0, 6), "center");
+                                style_left = !style_right && !style_center && rest.size() >= 4 &&
+                                             iequals_ascii(rest.substr(0, 4), "left");
+                            }
+                        }
+                    }
+                    bool exp_right = style_right ||
                                      iequals_ascii(align_attr, "right") ||
                                      match_class_attr(cls_attr, *right_ptr, false);
-                    bool exp_center = contains_ci(style, "text-align:center") ||
-                                      contains_ci(style, "text-align: center") ||
+                    bool exp_center = style_center ||
                                       iequals_ascii(align_attr, "center") ||
                                       match_class_attr(cls_attr, *centered_ptr, true);
-                    bool exp_left = contains_ci(style, "text-align:left") ||
-                                    contains_ci(style, "text-align: left") ||
-                                    iequals_ascii(align_attr, "left");
+                    bool exp_left = style_left || iequals_ascii(align_attr, "left");
 
                     cur.is_rtl = iequals_ascii(dir, "rtl");
                     uint8_t self_align = 0;

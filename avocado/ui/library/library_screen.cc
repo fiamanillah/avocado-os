@@ -806,7 +806,11 @@ void AvocadoApp::request_open_book(const std::string& path, const std::string& t
         const bool ok_st = (::stat(path.c_str(), &st) == 0);
         const uint64_t sz = (ok_st && st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ull;
         const uint64_t mt = (ok_st && st.st_mtime > 0) ? static_cast<uint64_t>(st.st_mtime) : 0ull;
-        auto meta = library_index_.get_or_probe(path, sz, mt);
+        BookMeta meta;
+        {
+            std::lock_guard<std::mutex> clk(companion_mu_);
+            meta = library_index_.get_or_probe(path, sz, mt);
+        }
         pending_open_book_title_ = meta.title.empty() ? fs::path(path).stem().string() : meta.title;
         if (pending_open_book_author_.empty()) pending_open_book_author_ = meta.author;
     }

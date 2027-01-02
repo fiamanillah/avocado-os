@@ -8,7 +8,7 @@
 
 namespace avocado::pr_internal {
 
-bool is_pure_ascii_word(const std::string& s) {
+bool is_pure_ascii_word(std::string_view s) {
     if (s.empty()) return false;
     for (unsigned char c : s) {
         if (c < 0x20 || c > 0x7E) return false;
@@ -76,7 +76,7 @@ bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& 
     return false;
 }
 
-uint32_t first_meaningful_cp(const std::string& word) {
+uint32_t first_meaningful_cp(std::string_view word) {
     size_t i = 0;
     uint32_t first = 0;
     while (i < word.size()) {
@@ -90,9 +90,22 @@ uint32_t first_meaningful_cp(const std::string& word) {
 // Splits a word token into contiguous same-script runs (Latin / Bengali / Arabic)
 // so mixed tokens like "'কি", "বললো,-", "1971-এর", or "Allah(الله)" never jump baselines
 // or drop glyphs across script boundaries.
-std::vector<ScriptRun> split_script_runs(const std::string& word) {
-    std::vector<ScriptRun> runs;
-    if (word.empty()) return runs;
+void split_script_runs(std::string_view word, std::vector<ScriptRun>& runs) {
+    runs.clear();
+    if (word.empty()) return;
+
+    // Fast path for non-mixed ASCII/Latin tokens (avoids multi-pass decode).
+    bool pure_ascii_latin = true;
+    for (unsigned char c : word) {
+        if (c >= 0x80u) {
+            pure_ascii_latin = false;
+            break;
+        }
+    }
+    if (pure_ascii_latin) {
+        runs.push_back({word, ScriptKind::Latin});
+        return;
+    }
 
     // Determine dominant non-Latin script in the word for ZWJ/ZWNJ attachment
     ScriptKind dominant = ScriptKind::Latin;
@@ -144,10 +157,9 @@ std::vector<ScriptRun> split_script_runs(const std::string& word) {
     if (has_cur && run_start < word.size()) {
         runs.push_back({word.substr(run_start), cur_sc});
     }
-    return runs;
 }
 
-void split_words_into(const std::string& text, std::vector<std::string>& words) {
+void split_words_into(std::string_view text, std::vector<std::string>& words) {
     words.clear();
     size_t i = 0;
     while (i < text.size()) {
@@ -160,7 +172,7 @@ void split_words_into(const std::string& text, std::vector<std::string>& words) 
     }
 }
 
-std::vector<std::string> split_words(const std::string& text) {
+std::vector<std::string> split_words(std::string_view text) {
     std::vector<std::string> words;
     split_words_into(text, words);
     return words;

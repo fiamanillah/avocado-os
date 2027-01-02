@@ -94,7 +94,7 @@ void VocabularyStore::load() {
     entries_.clear();
 
     std::string raw;
-    if (!read_file_str(file_path(), raw)) return;
+    if (!read_file_with_recovery(file_path(), raw)) return;
     for_each_line(raw, [&](const std::string& line) {
         if (line.empty() || line[0] == '#') return;
         std::vector<std::string> cols;
@@ -217,10 +217,7 @@ bool VocabularyStore::remove_word(const std::string& word) {
 }
 
 bool VocabularyStore::save() const {
-    std::error_code ec;
-    fs::create_directories(settings_dir_, ec);
-    std::string dst = file_path();
-    std::string tmp = dst + ".tmp";
+    const std::string dst = file_path();
     StrBuf sb;
     sb.add("# avocado vocabulary v2\n");
     for (const auto& e : entries_) {
@@ -230,8 +227,7 @@ bool VocabularyStore::save() const {
                static_cast<long long>(e.due_serial),
                static_cast<unsigned>(e.ease_x100));
     }
-    if (!write_file_str(tmp, sb.str())) return false;
-    return atomic_replace_file(tmp, dst);
+    return atomic_write_str(dst, sb.str());
 }
 
 }  // namespace avocado

@@ -498,6 +498,39 @@ void AvocadoApp::render_bluetooth_settings() {
     lv_obj_set_style_pad_row(body, 12, 0);
 
     const bool bt_busy = bt_job_.active.load(std::memory_order_relaxed);
+    auto mk_bt_pager = [&]() {
+        if (bt_total_pages_ <= 1) return;
+        lv_obj_t* prow = lv_obj_create(body);
+        lv_obj_set_size(prow, kContentW, 44);
+        lv_obj_add_style(prow, &st_flat_, 0);
+        lv_obj_clear_flag(prow, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t* prev_b = lv_button_create(prow);
+        lv_obj_set_size(prev_b, 120, 40);
+        lv_obj_align(prev_b, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_add_style(prev_b, &st_row_, 0);
+        lv_obj_center(s_label(prev_b, "< Prev", f_xs(), sc_ink()));
+        lv_obj_add_event_cb(prev_b, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            if (a->turn_list_page(a->bt_page_, a->bt_total_pages_, -1)) {
+                a->show_screen(ScreenId::SettingsDetail, 4, false);
+            }
+        }, LV_EVENT_CLICKED, this);
+
+        std::string pl = std::to_string(bt_page_ + 1) + " / " + std::to_string(bt_total_pages_);
+        lv_obj_align(s_label(prow, pl.c_str(), f_xs(), sc_muted()), LV_ALIGN_CENTER, 0, 0);
+
+        lv_obj_t* next_b = lv_button_create(prow);
+        lv_obj_set_size(next_b, 120, 40);
+        lv_obj_align(next_b, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_style(next_b, &st_row_, 0);
+        lv_obj_center(s_label(next_b, "Next >", f_xs(), sc_ink()));
+        lv_obj_add_event_cb(next_b, [](lv_event_t* e) {
+            auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+            if (a->turn_list_page(a->bt_page_, a->bt_total_pages_, +1)) {
+                a->show_screen(ScreenId::SettingsDetail, 4, false);
+            }
+        }, LV_EVENT_CLICKED, this);
+    };
 
     if (bt_tab_ == 0) {
         const BtAudioMode cur_mode = hal_.bt_audio_mode();
@@ -698,38 +731,7 @@ void AvocadoApp::render_bluetooth_settings() {
             }, LV_EVENT_CLICKED, this);
         }
 
-        if (bt_total_pages_ > 1) {
-            lv_obj_t* prow = lv_obj_create(body);
-            lv_obj_set_size(prow, kContentW, 44);
-            lv_obj_add_style(prow, &st_flat_, 0);
-            lv_obj_clear_flag(prow, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_t* prev_b = lv_button_create(prow);
-            lv_obj_set_size(prev_b, 120, 40);
-            lv_obj_align(prev_b, LV_ALIGN_LEFT_MID, 0, 0);
-            lv_obj_add_style(prev_b, &st_row_, 0);
-            lv_obj_center(s_label(prev_b, "< Prev", f_xs(), sc_ink()));
-            lv_obj_add_event_cb(prev_b, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->turn_list_page(a->bt_page_, a->bt_total_pages_, -1)) {
-                    a->show_screen(ScreenId::SettingsDetail, 4, false);
-                }
-            }, LV_EVENT_CLICKED, this);
-
-            std::string pl = std::to_string(bt_page_ + 1) + " / " + std::to_string(bt_total_pages_);
-            lv_obj_align(s_label(prow, pl.c_str(), f_xs(), sc_muted()), LV_ALIGN_CENTER, 0, 0);
-
-            lv_obj_t* next_b = lv_button_create(prow);
-            lv_obj_set_size(next_b, 120, 40);
-            lv_obj_align(next_b, LV_ALIGN_RIGHT_MID, 0, 0);
-            lv_obj_add_style(next_b, &st_row_, 0);
-            lv_obj_center(s_label(next_b, "Next >", f_xs(), sc_ink()));
-            lv_obj_add_event_cb(next_b, [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->turn_list_page(a->bt_page_, a->bt_total_pages_, +1)) {
-                    a->show_screen(ScreenId::SettingsDetail, 4, false);
-                }
-            }, LV_EVENT_CLICKED, this);
-        }
+        mk_bt_pager();
     } else {
         // Tab 1: BLE Page Turners & HID Devices (NOT for audio/headphones)
         const bool ble_on = hal_.ble_pager_enabled();
@@ -799,7 +801,12 @@ void AvocadoApp::render_bluetooth_settings() {
                                           : "No page turners found yet. Tap Scan above.",
                                   f_sm(), sc_muted()));
         } else {
-            for (size_t i = 0; i < std::min<size_t>(ble_devices_.size(), 5); ++i) {
+            constexpr int kPerPage = 5;
+            bt_total_pages_ = std::max(1, static_cast<int>((ble_devices_.size() + kPerPage - 1) / kPerPage));
+            bt_page_ = std::clamp(bt_page_, 0, bt_total_pages_ - 1);
+            const size_t start = static_cast<size_t>(bt_page_ * kPerPage);
+            const size_t end = std::min(ble_devices_.size(), start + kPerPage);
+            for (size_t i = start; i < end; ++i) {
                 const auto& dev = ble_devices_[i];
                 const bool active = dev.connected || (!cur_ble.empty() && cur_ble == dev.name);
 
@@ -864,6 +871,7 @@ void AvocadoApp::render_bluetooth_settings() {
                     a->show_screen(ScreenId::SettingsDetail, 4, false);
                 }, LV_EVENT_CLICKED, this);
             }
+            mk_bt_pager();
         }
     }
 }

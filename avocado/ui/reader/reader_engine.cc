@@ -185,8 +185,10 @@ void AvocadoApp::collect_page_highlights(int ch, int pg, const RenderedPage* pag
             for (const auto& line : page->lines) {
                 if (line.is_image) continue;
                 const int lp = line.para_idx;
-                for (size_t wi = 0; wi < line.words.size(); ++wi) {
-                    const int pw = line.word_para_idx(wi);
+                const size_t n = line.words.size();
+                for (size_t idx = 0; idx < n; ++idx) {
+                    const size_t src_idx = line.is_rtl_line ? (n - 1 - idx) : idx;
+                    const int pw = line.word_para_idx(src_idx);
                     const bool in_range =
                         (lp > sp || (lp == sp && pw >= spw)) &&
                         (lp < ep || (lp == ep && pw <= epw));
@@ -243,15 +245,13 @@ bool AvocadoApp::reader_has_pending_cache_work() const {
     for (int off : kOffsets) {
         const int tp = cur_page_ + off;
         if (tp < 0 || tp >= n_pages) continue;
-        if (!chapter_page_has_highlight(cur_chapter_, tp) &&
-            find_page_cache_slot(cur_chapter_, tp) < 0) return true;
+        if (find_page_cache_slot(cur_chapter_, tp) < 0) return true;
     }
     if ((cur_page_ + 3 >= n_pages || n_pages <= 4) && cur_chapter_ + 1 < book_.chapter_count()) {
         if (preloaded_chapter_idx_ != cur_chapter_ + 1) return true;
         if (!preloaded_chapter_page0_ready_) return true;
         if (!preloaded_chapter_pages_.empty()) {
-            if (!chapter_page_has_highlight(cur_chapter_ + 1, 0) &&
-                find_page_cache_slot(cur_chapter_ + 1, 0) < 0) return true;
+            if (find_page_cache_slot(cur_chapter_ + 1, 0) < 0) return true;
         }
     }
     return false;
@@ -277,6 +277,7 @@ bool AvocadoApp::load_chapter_or_retry(int ch, std::vector<Paragraph>& out) {
 }
 
 bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
+    ScopedCpuWorkBoost cpu_boost(hal_);
     if (path.empty() || !book_.open(path, paths_.cache_dir())) return false;
     sync_active_book_snapshot();
     reader_repaginate_pending_ = false;
@@ -353,23 +354,26 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
         PaginationIndexData pidx;
         if (file_sig_stat(path, fsz, mtime) && fsz > 0 &&
             load_pagination_index(paths_.cache_dir(), path, fsz, mtime, current_layout_sig(), pidx)) {
+            chapter_page_counts_.assign(pidx.chapter_pages.size(), 0);
             for (size_t i = 0; i < pidx.chapter_pages.size(); ++i) {
                 if (pidx.chapter_pages[i] > 0) {
-                    chapter_page_counts_[static_cast<int>(i)] = pidx.chapter_pages[i];
+                    chapter_page_counts_[i] = pidx.chapter_pages[i];
                 }
             }
         }
     }
     bool ch_loaded = load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
     auto paginate_at_frac = [&](float frac) {
-        auto known_it = chapter_page_counts_.find(cur_chapter_);
+        const int known_pg = (cur_chapter_ >= 0 && static_cast<size_t>(cur_chapter_) < chapter_page_counts_.size())
+                                 ? chapter_page_counts_[static_cast<size_t>(cur_chapter_)]
+                                 : 0;
         if (frac <= 0.0f) {
             cur_page_ = 0;
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
-        } else if (known_it != chapter_page_counts_.end() && known_it->second > 1) {
+        } else if (known_pg > 1) {
             const int est_pg = std::clamp(
-                static_cast<int>(std::lround(frac * (known_it->second - 1))),
-                0, known_it->second - 1);
+                static_cast<int>(std::lround(frac * (known_pg - 1))),
+                0, known_pg - 1);
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, est_pg);
             cur_page_ = std::clamp(est_pg, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
         } else {
@@ -422,15 +426,20 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
         }
     }
     if (renderer_.pagination_complete()) {
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
     }
     update_current_progress_in_memory();
 
-    // Pre-render the next page into slot 0 so the very first page turn is instantaneous!
+    // Pre-render the next page (including any saved highlights) into slot 0 so the first page turn is instantaneous!
     if (precache_next && cur_page_ + 1 < static_cast<int>(cur_pages_.size())) {
         const auto& np = cur_pages_[static_cast<size_t>(cur_page_ + 1)];
-        if (!page_has_highlights(cur_chapter_, cur_page_ + 1, &np, &cur_paragraphs_) &&
-            renderer_.render_page_to_buffer(np, page_cache_[0].pixels, page_cache_[0].words)) {
+        std::unordered_set<int> hl_lines;
+        std::vector<std::pair<int, int>> hl_word_ranges;
+        collect_page_highlights(cur_chapter_, cur_page_ + 1, &np, &cur_paragraphs_,
+                                hl_word_ranges, hl_lines);
+        if (renderer_.render_page_to_buffer(np, page_cache_[0].pixels, page_cache_[0].words,
+                                            hl_lines.empty() ? nullptr : &hl_lines,
+                                            hl_word_ranges.empty() ? nullptr : &hl_word_ranges)) {
             page_cache_[0].chapter = cur_chapter_;
             page_cache_[0].page = cur_page_ + 1;
         }
@@ -442,6 +451,86 @@ bool AvocadoApp::open_book_path(const std::string& path, bool precache_next) {
     return true;
 }
 
+bool AvocadoApp::switch_to_chapter_buffer(int target_ch, int want_pg, bool save_leaving) {
+    const int old_ch = cur_chapter_;
+    if (target_ch == old_ch) return false;
+    const bool old_complete = renderer_.pagination_complete();
+    evict_page_cache_except(target_ch, old_ch);
+    cur_chapter_ = target_ch;
+
+    if (want_pg < 0) {
+        if (prev_chapter_idx_ == cur_chapter_ && prev_chapter_complete_ && !prev_chapter_pages_.empty()) {
+            // Instant O(1) swap back into the chapter we just left!
+            const bool old_ok = !cur_pages_.empty();
+            std::vector<Paragraph> leaving_paras = std::move(cur_paragraphs_);
+            cur_paragraphs_ = std::move(prev_chapter_paras_);
+            cur_pages_ = std::move(prev_chapter_pages_);
+            prev_chapter_idx_ = -1;
+            prev_chapter_complete_ = false;
+            renderer_.mark_pagination_complete();
+            if (save_leaving && old_ok) {
+                preloaded_chapter_idx_ = old_ch;
+                preloaded_chapter_paras_ = std::move(leaving_paras);
+                preloaded_chapter_pages_.clear();
+                preloaded_chapter_page0_ready_ = false;
+                renderer_.clear_preloaded_chapter();
+            }
+        } else {
+            (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
+            paginate_current_chapter(true);
+        }
+        cur_page_ = std::max(0, static_cast<int>(cur_pages_.size()) - 1);
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
+        return true;
+    }
+
+    if (preloaded_chapter_idx_ == cur_chapter_ && !preloaded_chapter_paras_.empty()) {
+        if (save_leaving && old_complete && !cur_pages_.empty()) {
+            prev_chapter_idx_ = old_ch;
+            prev_chapter_paras_ = std::move(cur_paragraphs_);
+            prev_chapter_pages_ = std::move(cur_pages_);
+            prev_chapter_complete_ = true;
+        }
+        cur_paragraphs_ = std::move(preloaded_chapter_paras_);
+        preloaded_chapter_idx_ = -1;
+        preloaded_chapter_paras_.clear();
+        if (want_pg == 0 && preloaded_chapter_page0_ready_ &&
+            renderer_.adopt_preloaded_chapter(cur_paragraphs_, cur_pages_, std::move(preloaded_chapter_pages_))) {
+            preloaded_chapter_page0_ready_ = false;
+        } else {
+            preloaded_chapter_page0_ready_ = false;
+            preloaded_chapter_pages_.clear();
+            renderer_.clear_preloaded_chapter();
+            renderer_.paginate_begin(cur_paragraphs_, cur_pages_, want_pg);
+        }
+    } else if (prev_chapter_idx_ == cur_chapter_ && prev_chapter_complete_ && !prev_chapter_pages_.empty()) {
+        std::swap(cur_paragraphs_, prev_chapter_paras_);
+        std::swap(cur_pages_, prev_chapter_pages_);
+        if (save_leaving) {
+            prev_chapter_idx_ = old_ch;
+            prev_chapter_complete_ = old_complete;
+        } else {
+            prev_chapter_idx_ = -1;
+            prev_chapter_complete_ = false;
+        }
+        renderer_.mark_pagination_complete();
+    } else {
+        if (save_leaving && old_complete && !cur_pages_.empty()) {
+            prev_chapter_idx_ = old_ch;
+            prev_chapter_paras_ = std::move(cur_paragraphs_);
+            prev_chapter_pages_ = std::move(cur_pages_);
+            prev_chapter_complete_ = true;
+        }
+        preloaded_chapter_idx_ = -1;
+        preloaded_chapter_paras_.clear();
+        preloaded_chapter_page0_ready_ = false;
+        renderer_.clear_preloaded_chapter();
+        (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
+        renderer_.paginate_begin(cur_paragraphs_, cur_pages_, want_pg);
+    }
+    return true;
+}
+
 void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx, bool apply_chapter_frac) {
     if (!book_.is_open()) return;
     reader_end_page_peek();
@@ -450,48 +539,7 @@ void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx, bool apply_chapt
     sel_start_idx_ = sel_end_idx_ = -1;
     const int target_ch = std::clamp(chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
     const int want_pg = std::max(0, page_idx);
-    if (target_ch != cur_chapter_) {
-        const int old_ch = cur_chapter_;
-        const bool old_complete = renderer_.pagination_complete();
-        // Keep slots for target_ch and old_ch warm; evict unrelated chapters.
-        evict_page_cache_except(target_ch, old_ch);
-        cur_chapter_ = target_ch;
-        if (preloaded_chapter_idx_ == cur_chapter_ && !preloaded_chapter_paras_.empty()) {
-            if (old_complete && !cur_pages_.empty()) {
-                prev_chapter_idx_ = old_ch;
-                prev_chapter_paras_ = std::move(cur_paragraphs_);
-                prev_chapter_pages_ = std::move(cur_pages_);
-                prev_chapter_complete_ = true;
-            }
-            cur_paragraphs_ = std::move(preloaded_chapter_paras_);
-            preloaded_chapter_idx_ = -1;
-            preloaded_chapter_paras_.clear();
-            if (want_pg == 0 && preloaded_chapter_page0_ready_ &&
-                renderer_.adopt_preloaded_chapter(cur_paragraphs_, cur_pages_, std::move(preloaded_chapter_pages_))) {
-                preloaded_chapter_page0_ready_ = false;
-            } else {
-                preloaded_chapter_page0_ready_ = false;
-                preloaded_chapter_pages_.clear();
-                renderer_.clear_preloaded_chapter();
-                renderer_.paginate_begin(cur_paragraphs_, cur_pages_, want_pg);
-            }
-        } else if (prev_chapter_idx_ == cur_chapter_ && prev_chapter_complete_ && !prev_chapter_pages_.empty()) {
-            std::swap(cur_paragraphs_, prev_chapter_paras_);
-            std::swap(cur_pages_, prev_chapter_pages_);
-            prev_chapter_idx_ = old_ch;
-            prev_chapter_complete_ = old_complete;
-            renderer_.mark_pagination_complete();
-        } else {
-            if (old_complete && !cur_pages_.empty()) {
-                prev_chapter_idx_ = old_ch;
-                prev_chapter_paras_ = std::move(cur_paragraphs_);
-                prev_chapter_pages_ = std::move(cur_pages_);
-                prev_chapter_complete_ = true;
-            }
-            (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
-            renderer_.paginate_begin(cur_paragraphs_, cur_pages_, want_pg);
-        }
-    }
+    switch_to_chapter_buffer(target_ch, want_pg, /*save_leaving=*/true);
     if (apply_chapter_frac && book_prog_.chapter_frac >= 0.0f) {
         if (!renderer_.pagination_complete()) {
             renderer_.paginate(cur_paragraphs_, cur_pages_);
@@ -507,7 +555,7 @@ void AvocadoApp::jump_to_chapter(int chapter_idx, int page_idx, bool apply_chapt
         cur_page_ = std::clamp(want_pg, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
     }
     if (renderer_.pagination_complete()) {
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
     }
     update_current_progress_in_memory();
     if (!clipping_peek_active_) {
@@ -596,25 +644,7 @@ void AvocadoApp::jump_to_clipping_in_reader(int clip_ch, int clip_pg,
             }
             renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
         }
-        while (!renderer_.pagination_complete()) {
-            bool passed = false;
-            if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
-                for (const auto& ln : cur_pages_.back().lines) {
-                    if (ln.para_idx > target_para ||
-                        (ln.para_idx == target_para && target_pw >= 0 &&
-                         ln.word_para_idx(ln.words.empty() ? 0 : ln.words.size() - 1) >= target_pw)) {
-                        passed = true;
-                        break;
-                    }
-                    if (ln.para_idx >= target_para && target_pw < 0) {
-                        passed = true;
-                        break;
-                    }
-                }
-            }
-            if (passed) break;
-            if (!renderer_.paginate_step(cur_pages_, 16)) break;
-        }
+        paginate_until_para(target_para, target_pw);
         target_pg = PageRenderer::find_page_for_para(cur_pages_, target_para);
         if (target_pw >= 0) {
             for (int p = target_pg; p < static_cast<int>(cur_pages_.size()); ++p) {
@@ -633,6 +663,30 @@ void AvocadoApp::jump_to_clipping_in_reader(int clip_ch, int clip_pg,
 found_clip_page:
     clipping_peek_active_ = (target_ch != clipping_resume_ch_ || target_pg != clipping_resume_pg_);
     jump_to_chapter(target_ch, target_pg);
+}
+
+void AvocadoApp::paginate_until_para(int target_para, int target_pw) {
+    if (target_para < 0) return;
+    while (!renderer_.pagination_complete()) {
+        bool passed = false;
+        if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
+            for (const auto& ln : cur_pages_.back().lines) {
+                if (ln.para_idx > target_para) {
+                    passed = true;
+                    break;
+                }
+                if (ln.para_idx == target_para) {
+                    if (target_pw < 0 || ln.words.empty() ||
+                        ln.word_para_idx(ln.words.size() - 1) >= target_pw) {
+                        passed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (passed) break;
+        if (!renderer_.paginate_step(cur_pages_, 16)) break;
+    }
 }
 
 void AvocadoApp::resume_reading_from_clipping() {
@@ -660,35 +714,16 @@ void AvocadoApp::jump_to_anchor(int chapter_idx, int para_idx, bool push_back) {
     sel_start_idx_ = sel_end_idx_ = -1;
     clear_page_cache(false);
     int target_ch = std::clamp(chapter_idx, 0, std::max(0, book_.chapter_count() - 1));
-    if (target_ch != cur_chapter_) {
-        cur_chapter_ = target_ch;
-        if (preloaded_chapter_idx_ == cur_chapter_ && !preloaded_chapter_paras_.empty()) {
-            std::swap(cur_paragraphs_, preloaded_chapter_paras_);
-            preloaded_chapter_idx_ = -1;
-            preloaded_chapter_paras_.clear();
-        } else {
-            (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
-        }
-        renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
-    }
+    switch_to_chapter_buffer(target_ch, 0, /*save_leaving=*/false);
     if (para_idx >= 0) {
-        while (!renderer_.pagination_complete()) {
-            bool passed = false;
-            if (!cur_pages_.empty() && !cur_pages_.back().lines.empty()) {
-                for (const auto& ln : cur_pages_.back().lines) {
-                    if (ln.para_idx >= para_idx) { passed = true; break; }
-                }
-            }
-            if (passed) break;
-            if (!renderer_.paginate_step(cur_pages_, 16)) break;
-        }
+        paginate_until_para(para_idx, -1);
         cur_page_ = PageRenderer::find_page_for_para(cur_pages_, para_idx);
     } else {
         cur_page_ = 0;
     }
     cur_page_ = std::clamp(cur_page_, 0, std::max(0, static_cast<int>(cur_pages_.size()) - 1));
     if (renderer_.pagination_complete()) {
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
     }
     update_current_progress_in_memory();
     if (!clipping_peek_active_ && reader_link_back_stack_.empty()) {
@@ -872,32 +907,7 @@ void AvocadoApp::reader_turn_page(int delta) {
     int next = cur_page_ + delta;
     if (next < 0) {
         if (cur_chapter_ <= 0) return;
-        const int old_ch = cur_chapter_;
-        const int prev_ch = cur_chapter_ - 1;
-        evict_page_cache_except(prev_ch, old_ch);
-        cur_chapter_ = prev_ch;
-        if (prev_chapter_idx_ == cur_chapter_ && prev_chapter_complete_ && !prev_chapter_pages_.empty()) {
-            // Instant O(1) swap back into the chapter we just left!
-            const bool old_ok = !cur_pages_.empty();
-            std::vector<Paragraph> leaving_paras = std::move(cur_paragraphs_);
-            cur_paragraphs_ = std::move(prev_chapter_paras_);
-            cur_pages_ = std::move(prev_chapter_pages_);
-            prev_chapter_idx_ = -1;
-            prev_chapter_complete_ = false;
-            renderer_.mark_pagination_complete();
-            if (old_ok) {
-                preloaded_chapter_idx_ = old_ch;
-                preloaded_chapter_paras_ = std::move(leaving_paras);
-                preloaded_chapter_pages_.clear();
-                preloaded_chapter_page0_ready_ = false;
-                renderer_.clear_preloaded_chapter();
-            }
-            cur_page_ = std::max(0, static_cast<int>(cur_pages_.size()) - 1);
-        } else {
-            (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
-            paginate_current_chapter(true);
-        }
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        switch_to_chapter_buffer(cur_chapter_ - 1, -1, /*save_leaving=*/true);
     } else if (next >= static_cast<int>(cur_pages_.size())) {
         if (!renderer_.pagination_complete()) {
             renderer_.paginate_step(cur_pages_, 3);
@@ -911,37 +921,7 @@ void AvocadoApp::reader_turn_page(int delta) {
                 }
                 return;
             }
-            const int old_ch = cur_chapter_;
-            const int next_ch = cur_chapter_ + 1;
-            // Save completed outgoing chapter in O(1) for instant backward chapter-crossing!
-            prev_chapter_idx_ = old_ch;
-            prev_chapter_paras_ = std::move(cur_paragraphs_);
-            prev_chapter_pages_ = std::move(cur_pages_);
-            prev_chapter_complete_ = renderer_.pagination_complete();
-            // Keep pre-rendered (next_ch, 0) AND just-left (old_ch, last_page) warm in page_cache_!
-            evict_page_cache_except(next_ch, old_ch);
-            cur_chapter_ = next_ch;
-            if (preloaded_chapter_idx_ == cur_chapter_ && !preloaded_chapter_paras_.empty()) {
-                cur_paragraphs_ = std::move(preloaded_chapter_paras_);
-                preloaded_chapter_idx_ = -1;
-                preloaded_chapter_paras_.clear();
-                if (preloaded_chapter_page0_ready_ &&
-                    renderer_.adopt_preloaded_chapter(cur_paragraphs_, cur_pages_, std::move(preloaded_chapter_pages_))) {
-                    preloaded_chapter_page0_ready_ = false;
-                } else {
-                    preloaded_chapter_page0_ready_ = false;
-                    preloaded_chapter_pages_.clear();
-                    renderer_.clear_preloaded_chapter();
-                    renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
-                }
-            } else {
-                preloaded_chapter_idx_ = -1;
-                preloaded_chapter_paras_.clear();
-                preloaded_chapter_page0_ready_ = false;
-                renderer_.clear_preloaded_chapter();
-                (void)load_chapter_or_retry(cur_chapter_, cur_paragraphs_);
-                renderer_.paginate_begin(cur_paragraphs_, cur_pages_, 0);
-            }
+            switch_to_chapter_buffer(cur_chapter_ + 1, 0, /*save_leaving=*/true);
             cur_page_ = 0;
         } else {
             cur_page_ = next;
@@ -1023,10 +1003,11 @@ void AvocadoApp::persist_pagination_cache() {
     pd.chapter_pages.assign(pd.chapter_count, 0);
     uint32_t total = 0;
     uint32_t indexed = 0;
-    for (const auto& kv : chapter_page_counts_) {
-        if (kv.first >= 0 && kv.first < static_cast<int>(pd.chapter_count) && kv.second > 0) {
-            pd.chapter_pages[static_cast<size_t>(kv.first)] = static_cast<uint16_t>(std::min(kv.second, 65535));
-            total += static_cast<uint32_t>(kv.second);
+    for (size_t i = 0; i < chapter_page_counts_.size() && i < pd.chapter_count; ++i) {
+        const int pgs = chapter_page_counts_[i];
+        if (pgs > 0) {
+            pd.chapter_pages[i] = static_cast<uint16_t>(std::min(pgs, 65535));
+            total += static_cast<uint32_t>(pgs);
             ++indexed;
         }
     }
@@ -1038,7 +1019,10 @@ void AvocadoApp::persist_pagination_cache() {
         pd.total_pages = static_cast<uint32_t>(std::max(1, est.total_pages));
     }
     save_pagination_index(paths_.cache_dir(), path, pd);
-    library_index_.update_page_info(path, pd.total_pages, pd.chapter_count);
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        library_index_.update_page_info(path, pd.total_pages, pd.chapter_count);
+    }
     pidx_dirty_ = false;
 }
 

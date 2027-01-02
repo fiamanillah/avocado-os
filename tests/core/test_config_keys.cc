@@ -3,6 +3,7 @@
 #include <string>
 
 #include "avocado/core/avocado_config.h"
+#include "avocado/core/avocado_util.h"
 #include "avocado/core/key_bindings.h"
 #include "tests/test_common.h"
 
@@ -228,6 +229,17 @@ static void test_key_bindings_guardrails_and_corrupt_json() {
     avocado::KeyBindings kb3;
     kb3.load((tmp.path() / "bad_keys").string());
     TEST_CHECK(kb3.is_valid());
+
+    // Crash mid-swap (.pos/.json missing, only .bak exists) recovers key bindings cleanly
+    avocado::test::TempDir kb_bak_dir("avocado_test_keys_bak");
+    TEST_CHECK(kb.save(kb_bak_dir.str()));
+    std::error_code ec;
+    fs::rename(kb_bak_dir.path() / "key_bindings.json", kb_bak_dir.path() / "key_bindings.json.bak", ec);
+    TEST_CHECK(!ec && !fs::exists(kb_bak_dir.path() / "key_bindings.json"));
+    avocado::KeyBindings kb_rec;
+    TEST_CHECK(kb_rec.load(kb_bak_dir.str()));
+    TEST_CHECK(kb_rec.get(avocado::HardwareKey::Boot).short_action == avocado::KeyAction::FrontlightToggle);
+    TEST_CHECK(fs::exists(kb_bak_dir.path() / "key_bindings.json"));
 }
 
 static void test_face_down_sleep_config_roundtrip() {
@@ -239,6 +251,8 @@ static void test_face_down_sleep_config_roundtrip() {
     avocado::DeviceConfig loaded;
     TEST_CHECK(avocado::load_device_config(tmp.str(), loaded));
     TEST_CHECK(loaded.face_down_sleep == false);
+    TEST_CHECK(avocado::url_decode("Text/C++_Guide%201+2.xhtml", false) == "Text/C++_Guide 1+2.xhtml");
+    TEST_CHECK(avocado::url_decode("a+b%20c", true) == "a b c");
 }
 
 int main() {

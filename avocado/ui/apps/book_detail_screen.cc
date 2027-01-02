@@ -20,6 +20,7 @@ bool AvocadoApp::open_book_detail(const std::string& path) {
     if (book_.is_open() && book_.meta().path == path) {
         detail_book_chapters_ = book_.chapter_count();
     } else {
+        std::lock_guard<std::mutex> clk(companion_mu_);
         auto it = library_index_.entries().find(path);
         if (it != library_index_.entries().end()) {
             detail_book_chapters_ = static_cast<int>(it->second.chapter_count);
@@ -146,30 +147,33 @@ void AvocadoApp::select_next_active_book(const std::string& exclude_path) {
     uint64_t best_ts = 0;
     bool best_inprog = false;
 
-    for (const auto& kv : library_index_.entries()) {
-        if (!exclude_path.empty() &&
-            (kv.first == exclude_path || BookProgressStore::hash_book_filename(kv.first) == excl_hash)) {
-            continue;
-        }
-        std::error_code ec;
-        if (!fs::exists(kv.first, ec)) continue;
-        uint8_t pct = 0;
-        uint64_t ts = 0;
-        if (!progress_store_.get_summary(kv.first, pct, ts)) {
-            pct = 0;
-            ts = 0;
-        }
-        const bool inprog = (pct > 0 && pct < 98);
-        const bool better = best_path.empty() ||
-                            (inprog != best_inprog ? inprog
-                             : (ts != best_ts ? ts > best_ts : pct > best_pct));
-        if (better) {
-            best_path = kv.first;
-            best_title = kv.second.title.empty() ? fs::path(kv.first).stem().string() : kv.second.title;
-            best_author = kv.second.author.empty() ? "Unknown Author" : kv.second.author;
-            best_pct = pct;
-            best_ts = ts;
-            best_inprog = inprog;
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        for (const auto& kv : library_index_.entries()) {
+            if (!exclude_path.empty() &&
+                (kv.first == exclude_path || BookProgressStore::hash_book_filename(kv.first) == excl_hash)) {
+                continue;
+            }
+            std::error_code ec;
+            if (!fs::exists(kv.first, ec)) continue;
+            uint8_t pct = 0;
+            uint64_t ts = 0;
+            if (!progress_store_.get_summary(kv.first, pct, ts)) {
+                pct = 0;
+                ts = 0;
+            }
+            const bool inprog = (pct > 0 && pct < 98);
+            const bool better = best_path.empty() ||
+                                (inprog != best_inprog ? inprog
+                                 : (ts != best_ts ? ts > best_ts : pct > best_pct));
+            if (better) {
+                best_path = kv.first;
+                best_title = kv.second.title.empty() ? fs::path(kv.first).stem().string() : kv.second.title;
+                best_author = kv.second.author.empty() ? "Unknown Author" : kv.second.author;
+                best_pct = pct;
+                best_ts = ts;
+                best_inprog = inprog;
+            }
         }
     }
 
@@ -202,38 +206,39 @@ void AvocadoApp::select_next_active_book(const std::string& exclude_path) {
 void AvocadoApp::book_detail_toggle_finished() {
     if (detail_book_path_.empty()) return;
     BookProgress bp;
-    progress_store_.load(detail_book_path_, bp);
-    bp.book_path = detail_book_path_;
-    auto it = library_index_.entries().find(detail_book_path_);
-    if (it != library_index_.entries().end() && !it->second.title.empty()) {
-        bp.book_title = it->second.title;
-    } else if (bp.book_title.empty()) {
-        bp.book_title = fs::path(detail_book_path_).stem().string();
-    }
-
-    const bool marking_unread = (bp.finished || bp.progress_pct >= 100);
-    if (marking_unread) {
-        bp.finished = false;
-        bp.finish_prompted = false;
-        bp.progress_pct = 0;
-        bp.chapter_idx = 0;
-        bp.page_idx = 0;
-        bp.reading_seconds = 0;
-        bp.updated_ts = 0;
-        detail_status_ = "Marked as Unread (0%).";
-    } else {
-        bp.finished = true;
-        bp.finish_prompted = true;
-        bp.progress_pct = 100;
-        if (detail_book_chapters_ > 0) bp.chapter_idx = detail_book_chapters_ - 1;
-        bp.page_idx = 0;
-        bp.updated_ts = rtc_epoch_sec();
-        stats_store_.record_book_finished(hal_.get_time(), BookProgressStore::hash_book_filename(detail_book_path_));
-        stats_store_.save();
-        detail_status_ = "Marked as Finished (100%).";
-    }
+    bool marking_unread = false;
     {
         std::lock_guard<std::mutex> clk(companion_mu_);
+        progress_store_.load(detail_book_path_, bp);
+        bp.book_path = detail_book_path_;
+        auto it = library_index_.entries().find(detail_book_path_);
+        if (it != library_index_.entries().end() && !it->second.title.empty()) {
+            bp.book_title = it->second.title;
+        } else if (bp.book_title.empty()) {
+            bp.book_title = fs::path(detail_book_path_).stem().string();
+        }
+
+        marking_unread = (bp.finished || bp.progress_pct >= 100);
+        if (marking_unread) {
+            bp.finished = false;
+            bp.finish_prompted = false;
+            bp.progress_pct = 0;
+            bp.chapter_idx = 0;
+            bp.page_idx = 0;
+            bp.reading_seconds = 0;
+            bp.updated_ts = 0;
+            detail_status_ = "Marked as Unread (0%).";
+        } else {
+            bp.finished = true;
+            bp.finish_prompted = true;
+            bp.progress_pct = 100;
+            if (detail_book_chapters_ > 0) bp.chapter_idx = detail_book_chapters_ - 1;
+            bp.page_idx = 0;
+            bp.updated_ts = rtc_epoch_sec();
+            stats_store_.record_book_finished(hal_.get_time(), BookProgressStore::hash_book_filename(detail_book_path_));
+            stats_store_.save();
+            detail_status_ = "Marked as Finished (100%).";
+        }
         progress_store_.save(detail_book_path_, bp);
         BookProgressStore::export_koreader_sdr(detail_book_path_, bp);
     }
@@ -363,10 +368,13 @@ void AvocadoApp::render_book_detail() {
 
     std::string title = p.stem().string();
     std::string author = "Unknown Author";
-    auto idx_it = library_index_.entries().find(detail_book_path_);
-    if (idx_it != library_index_.entries().end()) {
-        if (!idx_it->second.title.empty()) title = idx_it->second.title;
-        if (!idx_it->second.author.empty()) author = idx_it->second.author;
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        auto idx_it = library_index_.entries().find(detail_book_path_);
+        if (idx_it != library_index_.entries().end()) {
+            if (!idx_it->second.title.empty()) title = idx_it->second.title;
+            if (!idx_it->second.author.empty()) author = idx_it->second.author;
+        }
     }
 
     BookProgress bp;
@@ -474,20 +482,10 @@ void AvocadoApp::render_book_detail() {
     }
     lv_obj_align(a_label(rcol, ch_prog, f_xs(), ac_ink()), LV_ALIGN_BOTTOM_LEFT, 0, -22);
 
-    lv_obj_t* pbar = lv_bar_create(rcol);
-    lv_obj_set_size(pbar, kContentW - 228, 10);
-    lv_bar_set_range(pbar, 0, 100);
-    lv_bar_set_value(pbar, pct, LV_ANIM_OFF);
+    lv_obj_t* pbar = ui::progress_bar(rcol, kContentW - 228, 10, pct, 5,
+                                      lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
     lv_obj_align(pbar, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_set_style_bg_color(pbar, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(pbar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(pbar, 1, LV_PART_MAIN);
-    lv_obj_set_style_border_color(pbar, lv_color_hex(0x888888), LV_PART_MAIN);
-    lv_obj_set_style_border_opa(pbar, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_bg_color(pbar, ac_ink(), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(pbar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_radius(pbar, 5, LV_PART_MAIN);
-    lv_obj_set_style_radius(pbar, 5, LV_PART_INDICATOR);
 
     // 2. 4-Column Quick Overview Strip (Chapters | Marks | Highlights | Time Read)
     lv_obj_t* ostrip = lv_obj_create(body);

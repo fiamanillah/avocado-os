@@ -83,12 +83,19 @@ bool matches_filters(const LibraryItem& it, const LibraryQuery& q, const std::st
     if (q.format == LibraryFormatFilter::Epub && it.ext_upper != "EPUB") return false;
     if (q.format == LibraryFormatFilter::Txt && it.ext_upper != "TXT") return false;
     if (!search_lower.empty()) {
-        if (it.title_lower.find(search_lower) == std::string::npos &&
-            it.author_lower.find(search_lower) == std::string::npos &&
-            !ci_contains_lower(it.category, search_lower) &&
-            !ci_contains_lower(it.series, search_lower) &&
-            !ci_contains_lower(it.genres, search_lower) &&
-            !ci_contains_lower(it.entry.rel_path, search_lower)) {
+        const bool title_hit = !it.title_lower.empty()
+                                   ? (it.title_lower.find(search_lower) != std::string::npos)
+                                   : ci_contains_lower(it.title, search_lower);
+        const bool author_hit = !it.author_lower.empty()
+                                    ? (it.author_lower.find(search_lower) != std::string::npos)
+                                    : ci_contains_lower(it.author, search_lower);
+        const bool meta_hit = !it.meta_lower.empty()
+                                  ? (it.meta_lower.find(search_lower) != std::string::npos)
+                                  : (ci_contains_lower(it.category, search_lower) ||
+                                     ci_contains_lower(it.series, search_lower) ||
+                                     ci_contains_lower(it.genres, search_lower) ||
+                                     ci_contains_lower(it.entry.rel_path, search_lower));
+        if (!title_hit && !author_hit && !meta_hit) {
             return false;
         }
     }
@@ -120,6 +127,7 @@ LibraryItem make_book_item(const MediaEntry& e, const BookProgressStore& progres
         it.category = kEmptyCats.resolve_category(e.rel_path, it.series, it.genres);
     }
     it.ext_upper = upper_ext_no_dot(e.name);
+    it.meta_lower = ascii_lower(it.category + "\n" + it.series + "\n" + it.genres + "\n" + e.rel_path);
     it.cover_book_path = e.full_path;
 
     uint8_t pct = 0;
@@ -435,7 +443,7 @@ void CategoryStore::load(bool force) {
     if (file_path_.empty()) return;
 
     std::string raw;
-    if (!read_file_str(file_path_, raw)) return;
+    if (!read_file_with_recovery(file_path_, raw)) return;
     for_each_line(raw, [&](const std::string& line) {
         if (line.empty() || line[0] == '#') return;
         std::vector<std::string> cols;
@@ -464,26 +472,16 @@ void CategoryStore::load(bool force) {
 bool CategoryStore::save() {
     if (file_path_.empty()) return false;
     if (!dirty_) return true;
-    std::error_code ec;
-    fs::path p(file_path_);
-    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    std::string tmp = file_path_ + ".tmp";
-    {
-        StrBuf sb;
-        sb.add("# avocado categories v1\n");
-        for (const auto& kv : entries_) {
-            sb.add(sanitize_tsv(kv.second.rel_path)).ch('\t')
-              .add(sanitize_tsv(kv.second.category)).ch('\t')
-              .add(sanitize_tsv(kv.second.series)).ch('\t')
-              .fmt("%g\t", static_cast<double>(kv.second.series_index))
-              .add(sanitize_tsv(kv.second.genres)).ch('\n');
-        }
-        if (!write_file_str(tmp, sb.str())) {
-            fs::remove(tmp, ec);
-            return false;
-        }
+    StrBuf sb;
+    sb.add("# avocado categories v1\n");
+    for (const auto& kv : entries_) {
+        sb.add(sanitize_tsv(kv.second.rel_path)).ch('\t')
+          .add(sanitize_tsv(kv.second.category)).ch('\t')
+          .add(sanitize_tsv(kv.second.series)).ch('\t')
+          .fmt("%g\t", static_cast<double>(kv.second.series_index))
+          .add(sanitize_tsv(kv.second.genres)).ch('\n');
     }
-    const bool ok = atomic_replace_file(tmp, file_path_);
+    const bool ok = atomic_write_str(file_path_, sb.str());
     if (ok) dirty_ = false;
     return ok;
 }

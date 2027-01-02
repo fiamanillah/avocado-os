@@ -60,11 +60,17 @@ private:
     std::vector<uint32_t> dz_chunk_offsets_;
     std::vector<uint16_t> dz_chunk_sizes_;
 
-    // Single-slot caches eliminate repeated SD reads & zlib setup across stem retries in lookup().
+    // Bounded LRU caches eliminate repeated SD reads & zlib setup across stem/inflection retries in lookup().
     mutable uint64_t cached_blk_off_ = UINT64_MAX;
     mutable std::vector<uint8_t> cached_blk_;
-    mutable size_t cached_dz_idx_ = SIZE_MAX;
-    mutable std::string cached_dz_uncomp_;
+    static constexpr size_t kDzCacheSlots = 4;
+    struct DzCacheSlot {
+        size_t idx = SIZE_MAX;
+        uint64_t stamp = 0;
+        std::string uncomp;
+    };
+    mutable DzCacheSlot dz_cache_[kDzCacheSlots]{};
+    mutable uint64_t dz_stamp_ = 0;
     mutable std::vector<uint8_t> cached_dz_comp_;
 
     std::vector<SparseAnchor> anchors_;

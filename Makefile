@@ -28,6 +28,7 @@ LVGL_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LVGL_SRCS))
 
 CORE_SRCS := \
 	avocado/hal/avocado_hal.cc \
+	avocado/core/avocado_util.cc \
 	avocado/core/avocado_paths.cc \
 	avocado/core/avocado_config.cc \
 	avocado/core/avocado_diag.cc \
@@ -151,24 +152,24 @@ run: sim
 	./$(SIM_BIN)
 
 # Core unit tests
-$(BUILD_DIR)/tests/test_path_resolver: avocado/core/avocado_paths.cc tests/core/test_path_resolver.cc
+$(BUILD_DIR)/tests/test_path_resolver: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc tests/core/test_path_resolver.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD_DIR)/tests/test_util_security: avocado/core/avocado_util.h tests/core/test_util_security.cc
+$(BUILD_DIR)/tests/test_util_security: avocado/core/avocado_util.h avocado/core/avocado_util.cc tests/core/test_util_security.cc
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -o $@ tests/core/test_util_security.cc
+	$(CXX) $(CXXFLAGS) -o $@ avocado/core/avocado_util.cc tests/core/test_util_security.cc
 
-$(BUILD_DIR)/tests/test_config_keys: avocado/core/avocado_paths.cc avocado/core/avocado_config.cc avocado/core/key_bindings.cc avocado/engine/epub/reader_settings.cc tests/core/test_config_keys.cc
+$(BUILD_DIR)/tests/test_config_keys: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/core/avocado_config.cc avocado/core/key_bindings.cc avocado/engine/epub/reader_settings.cc tests/core/test_config_keys.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD_DIR)/tests/test_stats_diag: avocado/core/avocado_paths.cc avocado/core/reading_stats.cc avocado/core/avocado_diag.cc tests/core/test_stats_diag.cc
+$(BUILD_DIR)/tests/test_stats_diag: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/core/reading_stats.cc avocado/core/avocado_diag.cc tests/core/test_stats_diag.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
 # EPUB & Reader unit tests
-EPUB_TEST_LIB := avocado/core/avocado_paths.cc $(EPUB_SRCS)
+EPUB_TEST_LIB := avocado/core/avocado_util.cc avocado/core/avocado_paths.cc $(EPUB_SRCS)
 $(BUILD_DIR)/tests/test_epub_book: $(EPUB_TEST_LIB) tests/epub/test_epub_book.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(PKG_LIBS)
@@ -181,21 +182,21 @@ $(BUILD_DIR)/tests/test_library_covers: $(EPUB_TEST_LIB) tests/epub/test_library
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(PKG_LIBS)
 
-$(BUILD_DIR)/tests/test_highlights_vocab: avocado/core/avocado_paths.cc avocado/engine/epub/book_progress.cc avocado/engine/epub/reader_settings.cc tests/epub/test_highlights_vocab.cc
+$(BUILD_DIR)/tests/test_highlights_vocab: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/engine/epub/book_progress.cc avocado/engine/epub/reader_settings.cc tests/epub/test_highlights_vocab.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
 # Audio & Dictionary unit tests
-$(BUILD_DIR)/tests/test_stardict_audio: avocado/core/avocado_paths.cc avocado/engine/stardict/stardict.cc avocado/engine/audio/audiobook_player.cc avocado/engine/audio/voice_recorder.cc tests/audio/test_stardict_audio.cc
+$(BUILD_DIR)/tests/test_stardict_audio: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/engine/stardict/stardict.cc avocado/engine/audio/audiobook_player.cc avocado/engine/audio/voice_recorder.cc tests/audio/test_stardict_audio.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ -lz -lm
 
 # Network & Transfer unit tests
-$(BUILD_DIR)/tests/test_kosync_gdrive: avocado/core/avocado_paths.cc avocado/engine/kosync/kosync.cc avocado/engine/transfer/gdrive_client.cc tests/net/test_kosync_gdrive.cc
+$(BUILD_DIR)/tests/test_kosync_gdrive: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/engine/kosync/kosync.cc avocado/engine/transfer/gdrive_client.cc tests/net/test_kosync_gdrive.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD_DIR)/tests/test_web_drop: avocado/core/avocado_paths.cc avocado/engine/transfer/gdrive_client.cc avocado/engine/transfer/web_drop_validation.cc avocado/engine/transfer/web_drop_server.cc tests/net/test_web_drop.cc
+$(BUILD_DIR)/tests/test_web_drop: avocado/core/avocado_util.cc avocado/core/avocado_paths.cc avocado/engine/transfer/gdrive_client.cc avocado/engine/transfer/web_drop_validation.cc avocado/engine/transfer/web_drop_server.cc tests/net/test_web_drop.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -o $@ $^ -lcurl -lpthread
 
@@ -256,19 +257,19 @@ ASAN_BINS := \
 	$(BUILD_DIR)/asan/test_app_refresh \
 	$(BUILD_DIR)/asan/test_plugins
 
-$(BUILD_DIR)/asan/test_path_resolver: $(BUILD_DIR)/asan/obj/avocado/core/avocado_paths.o tests/core/test_path_resolver.cc
+$(BUILD_DIR)/asan/test_path_resolver: $(BUILD_DIR)/asan/obj/avocado/core/avocado_util.o $(BUILD_DIR)/asan/obj/avocado/core/avocado_paths.o tests/core/test_path_resolver.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-$(BUILD_DIR)/asan/test_util_security: tests/core/test_util_security.cc
+$(BUILD_DIR)/asan/test_util_security: $(BUILD_DIR)/asan/obj/avocado/core/avocado_util.o tests/core/test_util_security.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-$(BUILD_DIR)/asan/test_config_keys: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/core/avocado_config.o avocado/core/key_bindings.o avocado/engine/epub/reader_settings.o) tests/core/test_config_keys.cc
+$(BUILD_DIR)/asan/test_config_keys: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/core/avocado_config.o avocado/core/key_bindings.o avocado/engine/epub/reader_settings.o) tests/core/test_config_keys.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-$(BUILD_DIR)/asan/test_stats_diag: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/core/reading_stats.o avocado/core/avocado_diag.o) tests/core/test_stats_diag.cc
+$(BUILD_DIR)/asan/test_stats_diag: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/core/reading_stats.o avocado/core/avocado_diag.o) tests/core/test_stats_diag.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-ASAN_EPUB_OBJS := $(BUILD_DIR)/asan/obj/avocado/core/avocado_paths.o $(patsubst %.cc,$(BUILD_DIR)/asan/obj/%.o,$(EPUB_SRCS))
+ASAN_EPUB_OBJS := $(BUILD_DIR)/asan/obj/avocado/core/avocado_util.o $(BUILD_DIR)/asan/obj/avocado/core/avocado_paths.o $(patsubst %.cc,$(BUILD_DIR)/asan/obj/%.o,$(EPUB_SRCS))
 $(BUILD_DIR)/asan/test_epub_book: $(ASAN_EPUB_OBJS) tests/epub/test_epub_book.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ $(PKG_LIBS)
@@ -278,16 +279,16 @@ $(BUILD_DIR)/asan/test_page_renderer: $(ASAN_EPUB_OBJS) tests/epub/test_page_ren
 $(BUILD_DIR)/asan/test_library_covers: $(ASAN_EPUB_OBJS) tests/epub/test_library_covers.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ $(PKG_LIBS)
-$(BUILD_DIR)/asan/test_highlights_vocab: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/engine/epub/book_progress.o avocado/engine/epub/reader_settings.o) tests/epub/test_highlights_vocab.cc
+$(BUILD_DIR)/asan/test_highlights_vocab: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/engine/epub/book_progress.o avocado/engine/epub/reader_settings.o) tests/epub/test_highlights_vocab.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-$(BUILD_DIR)/asan/test_stardict_audio: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/engine/stardict/stardict.o avocado/engine/audio/audiobook_player.o avocado/engine/audio/voice_recorder.o) tests/audio/test_stardict_audio.cc
+$(BUILD_DIR)/asan/test_stardict_audio: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/engine/stardict/stardict.o avocado/engine/audio/audiobook_player.o avocado/engine/audio/voice_recorder.o) tests/audio/test_stardict_audio.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ -lz -lm
-$(BUILD_DIR)/asan/test_kosync_gdrive: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/engine/kosync/kosync.o avocado/engine/transfer/gdrive_client.o) tests/net/test_kosync_gdrive.cc
+$(BUILD_DIR)/asan/test_kosync_gdrive: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/engine/kosync/kosync.o avocado/engine/transfer/gdrive_client.o) tests/net/test_kosync_gdrive.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^
-$(BUILD_DIR)/asan/test_web_drop: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_paths.o avocado/engine/transfer/gdrive_client.o avocado/engine/transfer/web_drop_validation.o avocado/engine/transfer/web_drop_server.o) tests/net/test_web_drop.cc
+$(BUILD_DIR)/asan/test_web_drop: $(addprefix $(BUILD_DIR)/asan/obj/,avocado/core/avocado_util.o avocado/core/avocado_paths.o avocado/engine/transfer/gdrive_client.o avocado/engine/transfer/web_drop_validation.o avocado/engine/transfer/web_drop_server.o) tests/net/test_web_drop.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(ASAN_FLAGS) -o $@ $^ -lcurl -lpthread
 $(BUILD_DIR)/asan/test_keyboard: tests/ui/test_keyboard.cc

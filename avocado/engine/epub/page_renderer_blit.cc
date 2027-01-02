@@ -90,6 +90,28 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
     const int sel_lo = has_sel ? std::min(sel_start_word, sel_end_word) : -1;
     const int sel_hi = has_sel ? std::max(sel_start_word, sel_end_word) : -1;
 
+    std::vector<std::pair<int, int>> merged_hls;
+    if (highlighted_word_ranges && !highlighted_word_ranges->empty()) {
+        merged_hls.reserve(highlighted_word_ranges->size());
+        for (const auto& hr : *highlighted_word_ranges) {
+            merged_hls.emplace_back(std::min(hr.first, hr.second), std::max(hr.first, hr.second));
+        }
+        std::sort(merged_hls.begin(), merged_hls.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.first != b.first ? a.first < b.first : a.second < b.second;
+                  });
+        size_t w = 0;
+        for (size_t i = 0; i < merged_hls.size(); ++i) {
+            if (w == 0 || merged_hls[i].first > merged_hls[w - 1].second + 1) {
+                merged_hls[w++] = merged_hls[i];
+            } else if (merged_hls[i].second > merged_hls[w - 1].second) {
+                merged_hls[w - 1].second = merged_hls[i].second;
+            }
+        }
+        merged_hls.resize(w);
+    }
+    size_t hl_cursor = 0;
+
     int global_word_idx = 0;
 
     struct LineWordPos {
@@ -163,18 +185,29 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
                         const uint8_t* src1 = &img->gray[static_cast<size_t>(sy1) * img->w];
 
                         int64_t sx_fp = static_cast<int64_t>(x0) * step_x + (step_x >> 1) - 32768;
-                        for (int dx = x0; dx < x1; ++dx, sx_fp += step_x) {
-                            int64_t c_sx = (sx_fp < 0) ? 0 : sx_fp;
-                            int sx0 = static_cast<int>(c_sx >> 16);
-                            if (sx0 > max_sx) { sx0 = max_sx; c_sx = static_cast<int64_t>(max_sx) << 16; }
-                            int sx1 = (sx0 < max_sx) ? (sx0 + 1) : max_sx;
-                            uint32_t wx1 = static_cast<uint32_t>((c_sx & 0xFFFF) >> 8);
-                            uint32_t wx0 = 256u - wx1;
-                            uint32_t top = (src0[sx0] * wx0 + src0[sx1] * wx1) >> 8;
-                            uint32_t bot = (src1[sx0] * wx0 + src1[sx1] * wx1) >> 8;
-                            uint32_t val = (top * wy0 + bot * wy1 + 128u) >> 8;
-                            if (val > 255u) val = 255u;
-                            dst_row[line.x_start + dx] = img_lut[val];
+                        const int64_t max_sx_fp = static_cast<int64_t>(max_sx) << 16;
+                        const uint8_t edge_l = img_lut[std::min<uint32_t>(255u, (src0[0] * wy0 + src1[0] * wy1 + 128u) >> 8)];
+                        const uint8_t edge_r = img_lut[std::min<uint32_t>(255u, (src0[max_sx] * wy0 + src1[max_sx] * wy1 + 128u) >> 8)];
+                        int dx = x0;
+                        while (dx < x1 && sx_fp < 0) {
+                            dst_row[line.x_start + dx] = edge_l;
+                            ++dx;
+                            sx_fp += step_x;
+                        }
+                        while (dx < x1 && sx_fp < max_sx_fp) {
+                            const int sx0 = static_cast<int>(sx_fp >> 16);
+                            const uint32_t wx1 = static_cast<uint32_t>((sx_fp & 0xFFFF) >> 8);
+                            const uint32_t wx0 = 256u - wx1;
+                            const uint32_t top = (src0[sx0] * wx0 + src0[sx0 + 1] * wx1) >> 8;
+                            const uint32_t bot = (src1[sx0] * wx0 + src1[sx0 + 1] * wx1) >> 8;
+                            const uint32_t val = (top * wy0 + bot * wy1 + 128u) >> 8;
+                            dst_row[line.x_start + dx] = img_lut[val < 255u ? val : 255u];
+                            ++dx;
+                            sx_fp += step_x;
+                        }
+                        while (dx < x1) {
+                            dst_row[line.x_start + dx] = edge_r;
+                            ++dx;
                         }
                     }
                 }
@@ -289,23 +322,22 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
             }
         }
 
-        // Paint word-exact saved highlights BEHIND glyphs on this line
-        if (highlighted_word_ranges && !highlighted_word_ranges->empty()) {
-            int y0 = std::max(0, line.y);
-            int y1 = std::min(style_.height - 1, line.y + px + 4);
-            for (const auto& hr : *highlighted_word_ranges) {
-                int hlo = std::min(hr.first, hr.second);
-                int hhi = std::max(hr.first, hr.second);
-                int sx0 = -1, sx1 = -1;
-                for (const auto& lw : lpos) {
-                    if (lw.word_idx >= hlo && lw.word_idx <= hhi) {
-                        if (sx0 < 0) sx0 = lw.x - 3;
-                        sx1 = lw.x + lw.w + 3;
-                    }
-                }
-                if (sx0 >= 0 && sx1 > sx0) {
-                    int x0 = std::clamp(sx0, 0, style_.width - 1);
-                    int x1 = std::clamp(sx1, 0, style_.width - 1);
+        // Paint word-exact saved highlights BEHIND glyphs on this line (O(1) per overlapping highlight)
+        if (!merged_hls.empty() && !lpos.empty()) {
+            const int line_w_lo = lpos.front().word_idx;
+            const int line_w_hi = lpos.back().word_idx;
+            while (hl_cursor < merged_hls.size() && merged_hls[hl_cursor].second < line_w_lo) {
+                ++hl_cursor;
+            }
+            if (hl_cursor < merged_hls.size() && merged_hls[hl_cursor].first <= line_w_hi) {
+                const int y0 = std::max(0, line.y);
+                const int y1 = std::min(style_.height - 1, line.y + px + 4);
+                for (size_t hi = hl_cursor; hi < merged_hls.size() && merged_hls[hi].first <= line_w_hi; ++hi) {
+                    const int idx0 = std::max(0, merged_hls[hi].first - line_w_lo);
+                    const int idx1 = std::min<int>(static_cast<int>(lpos.size()) - 1, merged_hls[hi].second - line_w_lo);
+                    if (idx0 > idx1) continue;
+                    const int x0 = std::clamp(lpos[static_cast<size_t>(idx0)].x - 3, 0, style_.width - 1);
+                    const int x1 = std::clamp(lpos[static_cast<size_t>(idx1)].x + lpos[static_cast<size_t>(idx1)].w + 3, 0, style_.width - 1);
                     if (x0 <= x1) {
                         for (int y = y0; y <= y1; ++y) {
                             uint8_t* row = pixels_.data() + static_cast<size_t>(y) * style_.width;
@@ -466,12 +498,13 @@ const lv_image_dsc_t* PageRenderer::render_page(const RenderedPage& page,
     return &img_dsc_;
 }
 
-bool PageRenderer::render_page_to_buffer(const RenderedPage& page,
-                                         std::vector<uint8_t>& dst_pixels,
-                                         std::vector<WordBox>& out_words) {
+bool PageRenderer::render_page_to_buffer(
+    const RenderedPage& page, std::vector<uint8_t>& dst_pixels, std::vector<WordBox>& out_words,
+    const std::unordered_set<int>* highlighted_lines,
+    const std::vector<std::pair<int, int>>* highlighted_word_ranges) {
     if (impl_->slots.empty() || style_.width <= 0 || style_.height <= 0) return false;
     std::swap(pixels_, dst_pixels);
-    render_page(page, out_words, nullptr, -1, -1, nullptr);
+    render_page(page, out_words, highlighted_lines, -1, -1, highlighted_word_ranges);
     std::swap(pixels_, dst_pixels);
     img_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
     img_dsc_.header.cf = LV_COLOR_FORMAT_L8;

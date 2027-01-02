@@ -16,7 +16,7 @@ namespace avocado {
 
 BookPageEstimate estimate_book_page_progress(
     const std::vector<uint32_t>& chapter_bytes,
-    const std::unordered_map<int, int>& known_chapter_pages,
+    const std::vector<int>& known_chapter_pages,
     int cur_chapter, int cur_page, int cur_chapter_pages) {
     BookPageEstimate est{};
     const int ch_cnt = static_cast<int>(chapter_bytes.size());
@@ -35,13 +35,17 @@ BookPageEstimate estimate_book_page_progress(
     // Derive bytes-per-page from known paginated chapters (excluding tiny frontmatter < 1 KB).
     double known_bytes = 0.0;
     double known_pages = 0.0;
-    for (const auto& kv : known_chapter_pages) {
-        if (kv.first >= 0 && kv.first < ch_cnt && kv.second > 0 && chapter_bytes[static_cast<size_t>(kv.first)] >= 1024u) {
-            known_bytes += static_cast<double>(chapter_bytes[static_cast<size_t>(kv.first)]);
-            known_pages += static_cast<double>(kv.second);
+    const int known_cnt = static_cast<int>(known_chapter_pages.size());
+    const int lim = std::min(ch_cnt, known_cnt);
+    for (int i = 0; i < lim; ++i) {
+        const int kp = known_chapter_pages[static_cast<size_t>(i)];
+        if (kp > 0 && chapter_bytes[static_cast<size_t>(i)] >= 1024u) {
+            known_bytes += static_cast<double>(chapter_bytes[static_cast<size_t>(i)]);
+            known_pages += static_cast<double>(kp);
         }
     }
-    if (known_chapter_pages.find(safe_ch) == known_chapter_pages.end() &&
+    const int cur_known = (safe_ch < known_cnt) ? known_chapter_pages[static_cast<size_t>(safe_ch)] : 0;
+    if (cur_known <= 0 &&
         cur_chapter_pages > 0 && chapter_bytes[static_cast<size_t>(safe_ch)] >= 1024u) {
         known_bytes += static_cast<double>(chapter_bytes[static_cast<size_t>(safe_ch)]);
         known_pages += static_cast<double>(cur_chapter_pages);
@@ -56,9 +60,9 @@ BookPageEstimate estimate_book_page_progress(
         if (i == safe_ch && cur_chapter_pages > 0) {
             ch_pg = safe_cur_pgs;
         } else {
-            auto it = known_chapter_pages.find(i);
-            if (it != known_chapter_pages.end() && it->second > 0) {
-                ch_pg = it->second;
+            const int kp = (i < known_cnt) ? known_chapter_pages[static_cast<size_t>(i)] : 0;
+            if (kp > 0) {
+                ch_pg = kp;
             } else {
                 ch_pg = std::max(1, static_cast<int>(std::lround(
                     static_cast<double>(std::max<uint32_t>(256u, chapter_bytes[static_cast<size_t>(i)])) / bytes_per_page)));
@@ -115,7 +119,7 @@ namespace {
 bool parse_pos_file(const std::string& pos_path, BookProgress& out) {
     out = BookProgress{};
     std::string raw;
-    if (!read_file_str(pos_path, raw)) return false;
+    if (!read_file_with_recovery(pos_path, raw)) return false;
 
     for_each_line(raw, [&](const std::string& line) {
         auto eq = line.find('=');
@@ -271,6 +275,7 @@ bool remove_matching_legacy_pos(const std::string& settings_dir, const std::stri
 }  // namespace
 
 bool BookProgressStore::load(const std::string& book_path, BookProgress& out) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     const std::string key = hash_book_filename(book_path);
     bool ok = parse_pos_file(record_path(book_path), out);
     if (!ok) {
@@ -311,6 +316,7 @@ bool BookProgressStore::get_summary(const std::string& book_path, uint8_t& out_p
                                     bool* out_finished, uint32_t* out_reading_seconds,
                                     uint16_t* out_highlights,
                                     int* out_chapter, int* out_page) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     const std::string key = hash_book_filename(book_path);
     auto it = summary_cache_.find(key);
     if (it != summary_cache_.end()) {
@@ -344,6 +350,7 @@ bool BookProgressStore::get_summary(const std::string& book_path, uint8_t& out_p
 
 void BookProgressStore::cache_summary(const std::string& book_path, uint8_t pct, uint64_t ts) const {
     if (book_path.empty()) return;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     const std::string key = hash_book_filename(book_path);
     auto it = summary_cache_.find(key);
     uint16_t bm = (it != summary_cache_.end()) ? it->second.bookmark_count : 0;
@@ -357,6 +364,7 @@ void BookProgressStore::cache_summary(const std::string& book_path, uint8_t pct,
 }
 
 void BookProgressStore::preload_dir() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     summary_cache_.clear();
     dir_preloaded_ = true;
     std::error_code ec;
@@ -390,11 +398,13 @@ void BookProgressStore::preload_dir() const {
 }
 
 void BookProgressStore::invalidate_cache() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     summary_cache_.clear();
     dir_preloaded_ = false;
 }
 
 bool BookProgressStore::save(const std::string& book_path, const BookProgress& prog) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!save_to_path(record_path(book_path), book_path, prog)) return false;
     (void)remove_matching_legacy_pos(settings_dir_, book_path, parse_pos_file);
     return true;
@@ -475,12 +485,9 @@ bool BookProgressStore::save_to_path(const std::string& dst, const std::string& 
                 f.fmt("highlight_note=%zu|", hi).add(sanitize_single_line(hl.note)).ch('\n');
             }
         }
-        if (!write_file_str(tmp, f.str())) {
-            fs::remove(tmp, ec);
-            return false;
-        }
+        if (!atomic_write_str(dst, f.str())) return false;
     }
-    const bool ok = atomic_replace_file(tmp, dst);
+    const bool ok = true;
     if (ok) {
         const bool started = (prog.progress_pct > 0 || prog.chapter_idx > 0 || prog.page_idx > 0 || prog.finished);
         uint64_t ts = prog.updated_ts;
@@ -654,6 +661,7 @@ bool BookProgressStore::remove_highlight_match(const std::string& book_path, siz
 
 bool BookProgressStore::remove_record(const std::string& book_path) const {
     if (book_path.empty()) return false;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     summary_cache_[hash_book_filename(book_path)] = {0, 0, 0, 0, 0, false, false, false};
     std::error_code ec;
     bool removed = fs::remove(record_path(book_path), ec);
@@ -677,6 +685,7 @@ bool BookProgressStore::remove_record_and_sdr(const std::string& book_path) cons
 
 bool BookProgressStore::rename_record(const std::string& old_path, const std::string& new_path) const {
     if (old_path.empty() || new_path.empty() || old_path == new_path) return false;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     BookProgress bp;
     if (!load(old_path, bp)) return false;
     bp.book_path = new_path;

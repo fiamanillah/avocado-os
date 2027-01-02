@@ -1,6 +1,8 @@
 #include "avocado/core/avocado_paths.h"
+#include "avocado/core/avocado_util.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -318,11 +320,12 @@ uint64_t PathResolver::clear_thumbnail_cache() const {
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
+        std::error_code item_ec;
+        if (!entry.is_regular_file(item_ec) || item_ec) continue;
         const std::string ext = lower_ext(entry.path());
         if (ext != ".athm" && ext != ".nocov") continue;
-        uint64_t sz = entry.file_size(ec);
-        if (fs::remove(entry.path(), ec) && !ec) freed += sz;
+        uint64_t sz = entry.file_size(item_ec);
+        if (!item_ec && fs::remove(entry.path(), item_ec) && !item_ec) freed += sz;
     }
     return freed;
 }
@@ -408,13 +411,41 @@ bool atomic_write_with(const std::string& dst_path, const std::function<bool(std
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
     const bool body_ok = writer(f);
-    const bool io_ok = body_ok && !std::ferror(f) && (std::fflush(f) == 0);
+    bool io_ok = body_ok && !std::ferror(f) && (std::fflush(f) == 0);
+    if (io_ok) {
+        const int fd = fileno(f);
+        if (fd >= 0) ::fsync(fd);
+    }
     const bool closed_ok = (std::fclose(f) == 0);
     if (!io_ok || !closed_ok || !atomic_replace_file(tmp, dst_path)) {
         fs::remove(tmp, ec);
         return false;
     }
     return true;
+}
+
+bool atomic_write_str(const std::string& dst_path, std::string_view data) {
+    return atomic_write_with(dst_path, [&](std::FILE* f) {
+        return data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    });
+}
+
+bool read_file_with_recovery(const std::string& dst_path, std::string& out, size_t max_bytes) {
+    out.clear();
+    if (dst_path.empty()) return false;
+    if (read_file_str(dst_path, out, max_bytes) && !out.empty()) return true;
+    const std::string bak = dst_path + ".bak";
+    if (read_file_str(bak, out, max_bytes) && !out.empty()) {
+        (void)atomic_replace_file(bak, dst_path);
+        return true;
+    }
+    const std::string tmp = dst_path + ".tmp";
+    if (read_file_str(tmp, out, max_bytes) && !out.empty()) {
+        (void)atomic_replace_file(tmp, dst_path);
+        return true;
+    }
+    out.clear();
+    return false;
 }
 
 }  // namespace avocado

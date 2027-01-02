@@ -536,6 +536,24 @@ static void test_cooperative_stop_abort_and_manifest() {
         std::chrono::steady_clock::now() - t2).count();
     ::close(ota_fd);
     TEST_CHECK(!srv.is_running() && ota_ms < 500);
+
+    // 4. Strict uint64_t Content-Length parsing rejects 2^32 + 64 wraparound & non-digit suffixes with 413
+    TEST_CHECK(srv.start(tmp.path().string(), 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, on_api, true));
+    addr.sin_port = htons(srv.port());
+    for (const char* bad_cl : {"4294967360", "100abc"}) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        TEST_CHECK(fd >= 0);
+        TEST_CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        std::string req =
+            "POST /upload?dest=books&name=bad.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "X-Avocado-Token: " + srv.auth_token() + "\r\nContent-Length: " + bad_cl + "\r\n\r\n";
+        TEST_CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+        char rbuf[256] = {};
+        ssize_t n = ::recv(fd, rbuf, sizeof(rbuf) - 1, 0);
+        ::close(fd);
+        TEST_CHECK(n > 0 && std::strstr(rbuf, "413 Payload Too Large") != nullptr);
+    }
+    srv.stop();
 }
 
 int main() {

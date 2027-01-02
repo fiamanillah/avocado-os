@@ -541,6 +541,12 @@ void CoverCache::scale_and_dither(const std::vector<uint8_t>& src, int sw, int s
     dst.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh));
     const int gain_q8 = 166 + (static_cast<int>(std::min<uint8_t>(contrast_level, 10)) * 90) / 5;
     // level 0 -> 166/256 (~0.65), level 5 -> 256/256 (1.00), level 10 -> 346/256 (~1.35)
+    int16_t contrast_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        contrast_lut[i] = (contrast_level == 5)
+                              ? static_cast<int16_t>(i)
+                              : static_cast<int16_t>(128 + (((i - 128) * gain_q8) >> 8));
+    }
 
     int64_t crop_w_q16 = static_cast<int64_t>(sw) << 16;
     int64_t crop_h_q16 = static_cast<int64_t>(sh) << 16;
@@ -607,10 +613,7 @@ void CoverCache::scale_and_dither(const std::vector<uint8_t>& src, int sw, int s
 
             const int top = row0[x0] * iwx + row0[x1] * wx;
             const int bot = row1[x0] * iwx + row1[x1] * wx;
-            int v = (top * iwy + bot * wy + 32768) >> 16;
-            if (contrast_level != 5) {
-                v = 128 + (((v - 128) * gain_q8) >> 8);
-            }
+            const int v = contrast_lut[(top * iwy + bot * wy + 32768) >> 16];
 
             const int dithered = std::clamp(v + bayer_row[x & 3], 0, 255);
             drow[x] = kQuant4Lut[dithered];
@@ -628,21 +631,29 @@ void CoverCache::register_signature(const std::string& book_path, uint64_t size_
             it = sig_cache_.erase(it);
         }
     }
-    sig_cache_[book_path] = std::to_string(size_bytes) + ":" + std::to_string(mtime_sec);
+    sig_cache_[book_path] = FileSig{size_bytes, static_cast<int64_t>(mtime_sec)};
 }
 
 std::string CoverCache::cached_signature_locked(const std::string& book_path) const {
+    auto format_sig = [](const FileSig& fs) -> std::string {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%llu:%lld",
+                      static_cast<unsigned long long>(fs.size),
+                      static_cast<long long>(fs.mtime));
+        return buf;
+    };
     auto it = sig_cache_.find(book_path);
-    if (it != sig_cache_.end()) return it->second;
-    std::string sig = file_signature(book_path);
+    if (it != sig_cache_.end()) return format_sig(it->second);
+    FileSig fs{};
+    (void)file_sig_stat(book_path, fs.size, fs.mtime);
     if (sig_cache_.size() > 1024) {
         size_t target = sig_cache_.size() / 2;
         for (auto sit = sig_cache_.begin(); sit != sig_cache_.end() && sig_cache_.size() > target;) {
             sit = sig_cache_.erase(sit);
         }
     }
-    sig_cache_[book_path] = sig;
-    return sig;
+    sig_cache_[book_path] = fs;
+    return format_sig(fs);
 }
 
 std::string CoverCache::file_signature(const std::string& book_path) {
@@ -959,7 +970,11 @@ bool CoverCache::decode_cover_pixels(const std::string& book_path,
 
     std::vector<uint8_t> gray;
     int sw = 0, sh = 0;
-    if (!decode_to_gray(raw_img, gray, sw, sh, target_w, target_h)) return false;
+    const bool ok = decode_to_gray(raw_img, gray, sw, sh, target_w, target_h);
+    {
+        std::vector<uint8_t>().swap(raw_img);
+    }
+    if (!ok) return false;
 
     int dw = target_w;
     int dh = target_h;

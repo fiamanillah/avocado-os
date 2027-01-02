@@ -2,7 +2,79 @@
 
 namespace avocado {
 
+namespace {
+
+struct DispStepSpec {
+    uint8_t slot;
+    bool repaginate;
+    uint16_t delay_ms;
+    uint8_t min_v;
+    uint8_t max_v;
+    uint8_t step;
+    const char* unit_fmt;
+    const char* (*name_fn)(uint8_t);
+    uint8_t BookFormatOverride::* pb_mem;
+    uint8_t DeviceConfig::* cfg_mem;
+};
+
+constexpr DispStepSpec kDispStepSpecs[] = {
+    {0, true,  180,  18,  44,  2, "%u px", nullptr,       &BookFormatOverride::font_size,         &DeviceConfig::reading_font_size},
+    {1, false, 120,   0,   5,  1, nullptr, weight_name,   &BookFormatOverride::weight_boost,      &DeviceConfig::weight_boost},
+    {2, true,  180, 100, 180, 10, "%u%%",  nullptr,       &BookFormatOverride::line_spacing_pct,  &DeviceConfig::line_spacing_pct},
+    {2, true,  180,  12,  68,  6, "%u px", nullptr,       &BookFormatOverride::margin_px,         &DeviceConfig::margin_px},
+    {3, true,  180,   8,  48,  4, "%u px", nullptr,       &BookFormatOverride::margin_y_px,       &DeviceConfig::margin_y_px},
+    {1, true,  180,   0,   4,  1, "%u px", nullptr,       &BookFormatOverride::letter_spacing_px, &DeviceConfig::letter_spacing_px},
+    {2, false, 120,   0,   3,  1, nullptr, contrast_name, nullptr,                               &DeviceConfig::contrast},
+    {0, true,  160,   0,   2,  1, nullptr, frame_name,    nullptr,                               &DeviceConfig::page_frame},
+};
+
+enum DispStepId : uint8_t {
+    DS_FONT_SIZE = 0,
+    DS_WEIGHT,
+    DS_LINE_SP,
+    DS_MARGIN_X,
+    DS_MARGIN_Y,
+    DS_LETTER_SP,
+    DS_CONTRAST,
+    DS_PAGE_FRAME,
+};
+
+}  // namespace
+
+void AvocadoApp::handle_reader_disp_step(size_t idx, bool is_inc) {
+    if (idx >= (sizeof(kDispStepSpecs) / sizeof(kDispStepSpecs[0]))) return;
+    const DispStepSpec& sp = kDispStepSpecs[idx];
+    const bool pb = sp.pb_mem && reader_scope_per_book_ && book_.is_open() && book_prog_.fmt.enabled;
+    uint8_t& val = pb ? (book_prog_.fmt.*sp.pb_mem) : (cfg_.*sp.cfg_mem);
+    if (is_inc) {
+        val = static_cast<uint8_t>(std::min<int>(sp.max_v, static_cast<int>(val) + sp.step));
+    } else {
+        val = static_cast<uint8_t>(std::max<int>(sp.min_v, static_cast<int>(val) - sp.step));
+    }
+    if (reader_disp_val_[sp.slot]) {
+        if (sp.name_fn) {
+            lv_label_set_text(reader_disp_val_[sp.slot], sp.name_fn(val));
+        } else {
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), sp.unit_fmt, static_cast<unsigned>(val));
+            lv_label_set_text(reader_disp_val_[sp.slot], buf);
+        }
+    }
+    apply_stepper_btn_state(reader_disp_dec_[sp.slot], val > sp.min_v);
+    apply_stepper_btn_state(reader_disp_inc_[sp.slot], val < sp.max_v);
+    if (pb) mark_progress_dirty();
+    else mark_config_dirty();
+    if (sp.repaginate) schedule_reader_repaginate(sp.delay_ms);
+    else schedule_reader_page_refresh(sp.delay_ms);
+}
+
 void AvocadoApp::populate_reader_display_body() {
+    auto on_disp_step_click = [](lv_event_t* e) {
+        auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
+        auto* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+        const uintptr_t tag = reinterpret_cast<uintptr_t>(lv_obj_get_user_data(btn));
+        if (a) a->handle_reader_disp_step(static_cast<size_t>(tag >> 1), (tag & 1u) != 0);
+    };
     if (!reader_display_body_) return;
     lv_obj_clean(reader_display_body_);
     for (int i = 0; i < 6; ++i) {
@@ -58,7 +130,7 @@ void AvocadoApp::populate_reader_display_body() {
                 a->book_prog_.fmt.first_line_indent = a->cfg_.first_line_indent;
                 a->book_prog_.fmt.paragraph_spacing = a->cfg_.paragraph_spacing;
                 a->book_prog_.fmt.para_spacing_px = a->cfg_.para_spacing_px;
-                a->save_current_progress();
+                a->mark_progress_dirty();
             }
             a->reader_scope_per_book_ = true;
             a->populate_reader_display_body();
@@ -73,7 +145,7 @@ void AvocadoApp::populate_reader_display_body() {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 a->book_prog_.fmt.enabled = false;
                 a->reader_scope_per_book_ = false;
-                a->save_current_progress();
+                a->mark_progress_dirty();
                 a->schedule_reader_repaginate(40);
                 a->populate_reader_display_body();
             });
@@ -122,7 +194,8 @@ void AvocadoApp::populate_reader_display_body() {
     auto add_stepper_row = [&](int slot, const char* name, const std::string& val,
                                const char* left_sym, const char* right_sym,
                                bool can_dec, bool can_inc,
-                               lv_event_cb_t dec_cb, lv_event_cb_t inc_cb) {
+                               lv_event_cb_t dec_cb, lv_event_cb_t inc_cb,
+                               int step_id = -1) {
         lv_obj_t* r = mk_row(name);
         lv_obj_t* g = mk_ctrl_grp(r);
         lv_obj_t* db = mk_small_btn(g, left_sym, false, 52, dec_cb);
@@ -130,6 +203,10 @@ void AvocadoApp::populate_reader_display_body() {
         lv_obj_set_width(vl, 118);
         lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_t* ib = mk_small_btn(g, right_sym, false, 52, inc_cb);
+        if (step_id >= 0) {
+            lv_obj_set_user_data(db, reinterpret_cast<void*>(static_cast<uintptr_t>(step_id << 1)));
+            lv_obj_set_user_data(ib, reinterpret_cast<void*>(static_cast<uintptr_t>((step_id << 1) | 1)));
+        }
         apply_stepper_btn_state(db, can_dec);
         apply_stepper_btn_state(ib, can_inc);
         if (slot >= 0 && slot < 6) {
@@ -137,6 +214,16 @@ void AvocadoApp::populate_reader_display_body() {
             reader_disp_val_[slot] = vl;
             reader_disp_inc_[slot] = ib;
         }
+    };
+    auto add_spec_stepper = [&](const char* name, DispStepId id, uint8_t cur_val) {
+        const DispStepSpec& sp = kDispStepSpecs[id];
+        char buf[24];
+        const char* val_txt = sp.name_fn
+                                  ? sp.name_fn(cur_val)
+                                  : (std::snprintf(buf, sizeof(buf), sp.unit_fmt, static_cast<unsigned>(cur_val)), buf);
+        add_stepper_row(sp.slot, name, val_txt, "-", "+",
+                        cur_val > sp.min_v, cur_val < sp.max_v,
+                        on_disp_step_click, on_disp_step_click, id);
     };
 
     auto use_pb = [&]() { return reader_scope_per_book_ && book_.is_open() && book_prog_.fmt.enabled; };
@@ -192,7 +279,7 @@ void AvocadoApp::populate_reader_display_body() {
                         if (idx < fls.size()) {
                             if (a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled) {
                                 a->book_prog_.fmt.reading_font = fls[idx].name;
-                                a->save_current_progress();
+                                a->mark_progress_dirty();
                             } else {
                                 a->cfg_.reading_font = fls[idx].name;
                                 a->mark_config_dirty();
@@ -217,93 +304,11 @@ void AvocadoApp::populate_reader_display_body() {
                 a->populate_reader_display_body();
             });
 
-            add_stepper_row(0, "Font size", std::to_string(active_font_size) + " px", "-", "+",
-                active_font_size > 18, active_font_size < 44,
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& fs_ref = pb ? a->book_prog_.fmt.font_size : a->cfg_.reading_font_size;
-                    if (fs_ref > 18) fs_ref -= 2;
-                    if (a->reader_disp_val_[0]) {
-                        std::string s = std::to_string(fs_ref) + " px";
-                        lv_label_set_text(a->reader_disp_val_[0], s.c_str());
-                    }
-                    apply_stepper_btn_state(a->reader_disp_dec_[0], fs_ref > 18);
-                    apply_stepper_btn_state(a->reader_disp_inc_[0], fs_ref < 44);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_repaginate(180);
-                },
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& fs_ref = pb ? a->book_prog_.fmt.font_size : a->cfg_.reading_font_size;
-                    if (fs_ref < 44) fs_ref += 2;
-                    if (a->reader_disp_val_[0]) {
-                        std::string s = std::to_string(fs_ref) + " px";
-                        lv_label_set_text(a->reader_disp_val_[0], s.c_str());
-                    }
-                    apply_stepper_btn_state(a->reader_disp_dec_[0], fs_ref > 18);
-                    apply_stepper_btn_state(a->reader_disp_inc_[0], fs_ref < 44);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_repaginate(180);
-                });
+            add_spec_stepper("Font size", DS_FONT_SIZE, active_font_size);
             reader_display_font_val_ = reader_disp_val_[0];
 
-            add_stepper_row(1, "Weight", weight_name(active_weight), "-", "+",
-                active_weight > 0, active_weight < 5,
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& w_ref = pb ? a->book_prog_.fmt.weight_boost : a->cfg_.weight_boost;
-                    if (w_ref > 0) --w_ref;
-                    if (a->reader_disp_val_[1]) lv_label_set_text(a->reader_disp_val_[1], weight_name(w_ref));
-                    apply_stepper_btn_state(a->reader_disp_dec_[1], w_ref > 0);
-                    apply_stepper_btn_state(a->reader_disp_inc_[1], w_ref < 5);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_page_refresh(120);
-                },
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& w_ref = pb ? a->book_prog_.fmt.weight_boost : a->cfg_.weight_boost;
-                    if (w_ref < 5) ++w_ref;
-                    if (a->reader_disp_val_[1]) lv_label_set_text(a->reader_disp_val_[1], weight_name(w_ref));
-                    apply_stepper_btn_state(a->reader_disp_dec_[1], w_ref > 0);
-                    apply_stepper_btn_state(a->reader_disp_inc_[1], w_ref < 5);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_page_refresh(120);
-                });
-
-            add_stepper_row(2, "Line spacing", std::to_string(active_line_sp) + "%", "-", "+",
-                active_line_sp > 100, active_line_sp < 180,
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& ls_ref = pb ? a->book_prog_.fmt.line_spacing_pct : a->cfg_.line_spacing_pct;
-                    if (ls_ref > 100) ls_ref = std::max<uint8_t>(100, ls_ref - 10);
-                    if (a->reader_disp_val_[2]) {
-                        std::string s = std::to_string(ls_ref) + "%";
-                        lv_label_set_text(a->reader_disp_val_[2], s.c_str());
-                    }
-                    apply_stepper_btn_state(a->reader_disp_dec_[2], ls_ref > 100);
-                    apply_stepper_btn_state(a->reader_disp_inc_[2], ls_ref < 180);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_repaginate(180);
-                },
-                [](lv_event_t* e) {
-                    auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                    bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                    auto& ls_ref = pb ? a->book_prog_.fmt.line_spacing_pct : a->cfg_.line_spacing_pct;
-                    if (ls_ref < 180) ls_ref = std::min<uint8_t>(180, ls_ref + 10);
-                    if (a->reader_disp_val_[2]) {
-                        std::string s = std::to_string(ls_ref) + "%";
-                        lv_label_set_text(a->reader_disp_val_[2], s.c_str());
-                    }
-                    apply_stepper_btn_state(a->reader_disp_dec_[2], ls_ref > 100);
-                    apply_stepper_btn_state(a->reader_disp_inc_[2], ls_ref < 180);
-                    if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                    a->schedule_reader_repaginate(180);
-                });
+            add_spec_stepper("Weight", DS_WEIGHT, active_weight);
+            add_spec_stepper("Line spacing", DS_LINE_SP, active_line_sp);
 
             lv_obj_t* alr = mk_row("Alignment");
             lv_obj_t* alg = mk_ctrl_grp(alr);
@@ -330,7 +335,7 @@ void AvocadoApp::populate_reader_display_body() {
                     bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
                     if (pb) {
                         a->book_prog_.fmt.text_align = val;
-                        a->save_current_progress();
+                        a->mark_progress_dirty();
                     } else {
                         a->cfg_.text_align = val;
                         a->mark_config_dirty();
@@ -345,99 +350,11 @@ void AvocadoApp::populate_reader_display_body() {
         }
     } else if (reader_display_tab_ == 1) {
         // TAB 1: SPACING (Side margins, Top & bottom, Letter spacing, Word spacing, Paragraphs + inline gap)
-        add_stepper_row(2, "Side margins", std::to_string(active_margin_x) + " px", "-", "+",
-            active_margin_x > 12, active_margin_x < 68,
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& mx_ref = pb ? a->book_prog_.fmt.margin_px : a->cfg_.margin_px;
-                mx_ref = static_cast<uint8_t>(std::max(12, static_cast<int>(mx_ref) - 6));
-                if (a->reader_disp_val_[2]) {
-                    std::string s = std::to_string(mx_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[2], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[2], mx_ref > 12);
-                apply_stepper_btn_state(a->reader_disp_inc_[2], mx_ref < 68);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            },
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& mx_ref = pb ? a->book_prog_.fmt.margin_px : a->cfg_.margin_px;
-                mx_ref = static_cast<uint8_t>(std::min(68, static_cast<int>(mx_ref) + 6));
-                if (a->reader_disp_val_[2]) {
-                    std::string s = std::to_string(mx_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[2], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[2], mx_ref > 12);
-                apply_stepper_btn_state(a->reader_disp_inc_[2], mx_ref < 68);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            });
-
-        add_stepper_row(3, "Top & bottom", std::to_string(active_margin_y) + " px", "-", "+",
-            active_margin_y > 8, active_margin_y < 48,
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& my_ref = pb ? a->book_prog_.fmt.margin_y_px : a->cfg_.margin_y_px;
-                my_ref = static_cast<uint8_t>(std::max(8, static_cast<int>(my_ref) - 4));
-                if (a->reader_disp_val_[3]) {
-                    std::string s = std::to_string(my_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[3], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[3], my_ref > 8);
-                apply_stepper_btn_state(a->reader_disp_inc_[3], my_ref < 48);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            },
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& my_ref = pb ? a->book_prog_.fmt.margin_y_px : a->cfg_.margin_y_px;
-                my_ref = static_cast<uint8_t>(std::min(48, static_cast<int>(my_ref) + 4));
-                if (a->reader_disp_val_[3]) {
-                    std::string s = std::to_string(my_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[3], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[3], my_ref > 8);
-                apply_stepper_btn_state(a->reader_disp_inc_[3], my_ref < 48);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            });
+        add_spec_stepper("Side margins", DS_MARGIN_X, active_margin_x);
+        add_spec_stepper("Top & bottom", DS_MARGIN_Y, active_margin_y);
 
         const uint8_t cur_lsp = use_pb() ? book_prog_.fmt.letter_spacing_px : cfg_.letter_spacing_px;
-        add_stepper_row(1, "Letter spacing", std::to_string(cur_lsp) + " px", "-", "+",
-            cur_lsp > 0, cur_lsp < 4,
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& lsp_ref = pb ? a->book_prog_.fmt.letter_spacing_px : a->cfg_.letter_spacing_px;
-                if (lsp_ref > 0) --lsp_ref;
-                if (a->reader_disp_val_[1]) {
-                    std::string s = std::to_string(lsp_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[1], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[1], lsp_ref > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[1], lsp_ref < 4);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            },
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
-                auto& lsp_ref = pb ? a->book_prog_.fmt.letter_spacing_px : a->cfg_.letter_spacing_px;
-                if (lsp_ref < 4) ++lsp_ref;
-                if (a->reader_disp_val_[1]) {
-                    std::string s = std::to_string(lsp_ref) + " px";
-                    lv_label_set_text(a->reader_disp_val_[1], s.c_str());
-                }
-                apply_stepper_btn_state(a->reader_disp_dec_[1], lsp_ref > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[1], lsp_ref < 4);
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
-                a->schedule_reader_repaginate(180);
-            });
+        add_spec_stepper("Letter spacing", DS_LETTER_SP, cur_lsp);
 
         {
             static const char* kWSpNames[] = {"Tight", "Normal", "Wide"};
@@ -452,7 +369,7 @@ void AvocadoApp::populate_reader_display_body() {
                     bool pb = a->reader_scope_per_book_ && a->book_.is_open() && a->book_prog_.fmt.enabled;
                     if (pb) {
                         a->book_prog_.fmt.word_spacing = val;
-                        a->save_current_progress();
+                        a->mark_progress_dirty();
                     } else {
                         a->cfg_.word_spacing = val;
                         a->mark_config_dirty();
@@ -498,7 +415,7 @@ void AvocadoApp::populate_reader_display_body() {
             bool& ind_ref = pb ? a->book_prog_.fmt.first_line_indent : a->cfg_.first_line_indent;
             ind_ref = !ind_ref;
             apply_pill_btn_active(static_cast<lv_obj_t*>(lv_event_get_target(e)), ind_ref);
-            if (pb) a->save_current_progress(); else a->mark_config_dirty();
+            if (pb) a->mark_progress_dirty(); else a->mark_config_dirty();
             a->schedule_reader_repaginate(140);
         });
         mk_icon_toggle(icons::ICON_PILCROW, "Gap", cur_pgap, [](lv_event_t* e) {
@@ -514,7 +431,7 @@ void AvocadoApp::populate_reader_display_body() {
             }
             apply_stepper_btn_state(a->reader_disp_dec_[4], pgap_ref && ppx > 0);
             apply_stepper_btn_state(a->reader_disp_inc_[4], !pgap_ref || ppx < 36);
-            if (pb) a->save_current_progress(); else a->mark_config_dirty();
+            if (pb) a->mark_progress_dirty(); else a->mark_config_dirty();
             a->schedule_reader_repaginate(140);
         });
         lv_obj_t* gdec = mk_small_btn(pg, "-", false, 40, [](lv_event_t* e) {
@@ -530,7 +447,7 @@ void AvocadoApp::populate_reader_display_body() {
             }
             apply_stepper_btn_state(a->reader_disp_dec_[4], ppx_ref > 0);
             apply_stepper_btn_state(a->reader_disp_inc_[4], ppx_ref < 36);
-            if (pb) a->save_current_progress(); else a->mark_config_dirty();
+            if (pb) a->mark_progress_dirty(); else a->mark_config_dirty();
             a->schedule_reader_repaginate(180);
         });
         lv_obj_t* gval = r_label(pg, cur_pgap ? (std::to_string(cur_ppx) + " px").c_str() : "Off", f_xs(), rc_ink());
@@ -549,7 +466,7 @@ void AvocadoApp::populate_reader_display_body() {
             }
             apply_stepper_btn_state(a->reader_disp_dec_[4], ppx_ref > 0);
             apply_stepper_btn_state(a->reader_disp_inc_[4], ppx_ref < 36);
-            if (pb) a->save_current_progress(); else a->mark_config_dirty();
+            if (pb) a->mark_progress_dirty(); else a->mark_config_dirty();
             a->schedule_reader_repaginate(180);
         });
         apply_stepper_btn_state(gdec, cur_pgap && cur_ppx > 0);
@@ -598,26 +515,7 @@ void AvocadoApp::populate_reader_display_body() {
             a->reader_refresh_page_only();
         });
 
-        add_stepper_row(2, "Contrast", contrast_name(cfg_.contrast), "-", "+",
-            cfg_.contrast > 0, cfg_.contrast < 3,
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->cfg_.contrast > 0) --a->cfg_.contrast;
-                if (a->reader_disp_val_[2]) lv_label_set_text(a->reader_disp_val_[2], contrast_name(a->cfg_.contrast));
-                apply_stepper_btn_state(a->reader_disp_dec_[2], a->cfg_.contrast > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[2], a->cfg_.contrast < 3);
-                a->mark_config_dirty();
-                a->schedule_reader_page_refresh(120);
-            },
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->cfg_.contrast < 3) ++a->cfg_.contrast;
-                if (a->reader_disp_val_[2]) lv_label_set_text(a->reader_disp_val_[2], contrast_name(a->cfg_.contrast));
-                apply_stepper_btn_state(a->reader_disp_dec_[2], a->cfg_.contrast > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[2], a->cfg_.contrast < 3);
-                a->mark_config_dirty();
-                a->schedule_reader_page_refresh(120);
-            });
+        add_spec_stepper("Contrast", DS_CONTRAST, cfg_.contrast);
 
         lv_obj_t* aar = mk_row("Anti-aliasing");
         lv_obj_t* aag = mk_ctrl_grp(aar);
@@ -658,26 +556,7 @@ void AvocadoApp::populate_reader_display_body() {
             lv_obj_set_user_data(rb, reinterpret_cast<void*>(static_cast<uintptr_t>(ri)));
         }
 
-        add_stepper_row(0, "Page frame", frame_name(cfg_.page_frame), "-", "+",
-            cfg_.page_frame > 0, cfg_.page_frame < 2,
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->cfg_.page_frame > 0) --a->cfg_.page_frame;
-                if (a->reader_disp_val_[0]) lv_label_set_text(a->reader_disp_val_[0], frame_name(a->cfg_.page_frame));
-                apply_stepper_btn_state(a->reader_disp_dec_[0], a->cfg_.page_frame > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[0], a->cfg_.page_frame < 2);
-                a->mark_config_dirty();
-                a->schedule_reader_repaginate(160);
-            },
-            [](lv_event_t* e) {
-                auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
-                if (a->cfg_.page_frame < 2) ++a->cfg_.page_frame;
-                if (a->reader_disp_val_[0]) lv_label_set_text(a->reader_disp_val_[0], frame_name(a->cfg_.page_frame));
-                apply_stepper_btn_state(a->reader_disp_dec_[0], a->cfg_.page_frame > 0);
-                apply_stepper_btn_state(a->reader_disp_inc_[0], a->cfg_.page_frame < 2);
-                a->mark_config_dirty();
-                a->schedule_reader_repaginate(160);
-            });
+        add_spec_stepper("Page frame", DS_PAGE_FRAME, cfg_.page_frame);
 
         lv_obj_t* sbr = mk_row("Status bar");
         mk_small_btn(mk_ctrl_grp(sbr), "Customise  ›", false, 0, [](lv_event_t* e) {

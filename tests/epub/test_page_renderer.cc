@@ -149,6 +149,19 @@ static void test_multiscript_images_and_prerender() {
     const lv_image_dsc_t* d_inst = pr.swap_prerendered_buffer(buf);
     TEST_CHECK(d_inst && d_inst->data_size == ref_pixels.size());
     TEST_CHECK(std::memcmp(d_inst->data, ref_pixels.data(), ref_pixels.size()) == 0);
+
+    // Highlighted pre-rendered buffer matches direct render_page() byte-for-byte
+    if (!pages[0].lines.empty()) {
+        std::unordered_set<int> hl_lines = {0};
+        std::vector<std::pair<int, int>> hl_ranges = {{0, 1}};
+        std::vector<avocado::WordBox> wb_hl_direct, wb_hl_cached;
+        const lv_image_dsc_t* d_hl = pr.render_page(pages[0], wb_hl_direct, &hl_lines, -1, -1, &hl_ranges);
+        TEST_CHECK(d_hl != nullptr);
+        std::vector<uint8_t> hl_ref(d_hl->data, d_hl->data + d_hl->data_size);
+        std::vector<uint8_t> hl_buf;
+        TEST_CHECK(pr.render_page_to_buffer(pages[0], hl_buf, wb_hl_cached, &hl_lines, &hl_ranges));
+        TEST_CHECK(hl_buf == hl_ref && wb_hl_cached.size() == wb_hl_direct.size());
+    }
     pr.release_buffer();
     TEST_CHECK(pr.render_page(pages[0], wb_direct) != nullptr);
 

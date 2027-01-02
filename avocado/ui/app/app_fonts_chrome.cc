@@ -159,6 +159,7 @@ void AvocadoApp::detach_all_ui_for_font_swap() {
         reader_prog_bar_ = nullptr;
         reader_bmk_icon_ = nullptr;
         reset_reader_zone_widgets();
+        reset_home_hero_widgets();
         if (screen_ == ScreenId::Calculator) hal_.close_plugin();
         hal_.set_plugin_fonts(nullptr, nullptr, nullptr, nullptr, nullptr);
         lv_obj_clean(root_);
@@ -544,22 +545,23 @@ void AvocadoApp::configure_page_renderer() {
         }
     }
 
-    // Centralized OpenType multi-script fallback chain
+    // Centralized OpenType multi-script fallback chain (avoid eagerly loading every user font in /fonts/)
     rs.fallback_font_paths = build_script_fallback_fonts(rs.primary_font_path);
-    for (const auto& fe : get_font_entries()) {
-        if (fe.full_path != rs.primary_font_path &&
-            std::find(rs.fallback_font_paths.begin(), rs.fallback_font_paths.end(), fe.full_path) ==
-                rs.fallback_font_paths.end()) {
-            rs.fallback_font_paths.push_back(fe.full_path);
-        }
-    }
 
-    if (!renderer_.configure(rs) && !rs.fallback_font_paths.empty()) {
-        // Primary font failed FreeType load; try every fallback font directly as primary.
+    if (!renderer_.configure(rs)) {
+        // Primary font failed FreeType load; try script fallback / user fonts directly as primary.
+        bool ok = false;
         for (const auto& fb : rs.fallback_font_paths) {
             if (!regular_file_exists(fb)) continue;
             rs.primary_font_path = fb;
-            if (renderer_.configure(rs)) break;
+            if (renderer_.configure(rs)) { ok = true; break; }
+        }
+        if (!ok) {
+            for (const auto& fe : get_font_entries()) {
+                if (fe.full_path == rs.primary_font_path || !regular_file_exists(fe.full_path)) continue;
+                rs.primary_font_path = fe.full_path;
+                if (renderer_.configure(rs)) break;
+            }
         }
     }
 }
@@ -717,7 +719,9 @@ void AvocadoApp::refresh_status_bar() {
         lv_label_set_text(clock_label_, last_clock_str_.c_str());
     }
 
-    auto bat = hal_.get_battery();
+    BatteryState bat{};
+    bat.percent = (last_bat_pct_ <= 100) ? last_bat_pct_ : 84;
+    bat.charging = last_bat_charging_;
     auto fl = hal_.get_frontlight();
     const bool fl_on = (fl.enabled && fl.brightness > 0);
     const bool audio_open = (audio_player_.is_open() && font_icon_xs_ != nullptr);
@@ -916,12 +920,12 @@ lv_obj_t* AvocadoApp::make_ui_text(lv_obj_t* parent, const char* txt, const lv_f
     else if (font == f_title()) { px = 34; bold = true; }
     else if (font == f_count_big()) { px = 48; bold = true; }
 
-    const std::string s = txt ? txt : "";
-    if (!s.empty() && needs_complex_shaping(s)) {
-        lv_obj_t* img = ui_shaper_.create_widget(parent, s, px, bold, max_w, max_lines, color, align);
+    const char* s = txt ? txt : "";
+    if (s[0] != '\0' && needs_complex_shaping(s)) {
+        lv_obj_t* img = ui_shaper_.create_widget(parent, std::string(s), px, bold, max_w, max_lines, color, align);
         if (img) return img;
     }
-    lv_obj_t* lbl = ui::label(parent, s.c_str(), font, color);
+    lv_obj_t* lbl = ui::label(parent, s, font, color);
     if (max_w > 0) lv_obj_set_width(lbl, max_w);
     const int32_t lh = font ? lv_font_get_line_height(font) : (px + 8);
     const int32_t ls = lv_obj_get_style_text_line_space(lbl, LV_PART_MAIN);
@@ -930,7 +934,7 @@ lv_obj_t* AvocadoApp::make_ui_text(lv_obj_t* parent, const char* txt, const lv_f
         lv_obj_set_height(lbl, lh + 4);
     } else {
         lv_point_t sz{};
-        lv_text_get_size(&sz, s.c_str(), font ? font : lv_font_get_default(),
+        lv_text_get_size(&sz, s, font ? font : lv_font_get_default(),
                          lv_obj_get_style_text_letter_space(lbl, LV_PART_MAIN), ls,
                          max_w > 0 ? max_w : LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         const int32_t max_h = max_lines * lh + (max_lines - 1) * ls + 2;

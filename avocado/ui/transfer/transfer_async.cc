@@ -279,6 +279,7 @@ void AvocadoApp::start_plugin_catalog_fetch_async() {
     plugin_job_.worker = std::thread([this]() {
         bool turned_on = false;
         if (!ensure_wifi_connected_brief(turned_on)) {
+            if (turned_on) hal_.set_wifi_enabled(false);
             plugin_job_.status = "Wi-Fi not connected.";
             plugin_job_.done.store(true, std::memory_order_release);
             return;
@@ -331,6 +332,7 @@ void AvocadoApp::start_plugin_install_async(const RemotePluginEntry& plugin) {
             if (turned_on) hal_.set_wifi_enabled(false);
         };
         if (!ensure_wifi_connected_brief(turned_on)) {
+            if (turned_on) hal_.set_wifi_enabled(false);
             plugin_job_.status = "Wi-Fi not connected.";
             plugin_job_.done.store(true, std::memory_order_release);
             return;

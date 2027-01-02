@@ -91,11 +91,6 @@ void AvocadoApp::update_audio_live_labels() {
 }
 
 std::vector<AudioBrowseItem> AvocadoApp::build_audiobooks_browse_items() {
-    auto to_lower = [](std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return s;
-    };
     auto is_mp3 = [&](const fs::path& p) { return lower_ascii(p.extension().string()) == ".mp3"; };
 
     // Summarize a directory's immediate & recursive MP3 layout cleanly
@@ -345,7 +340,7 @@ void AvocadoApp::toggle_audio_playback() {
     audio_player_.toggle_play();
     last_audio_playing_ = audio_player_.state().playing;
     refresh_status_bar();
-    if (quickbar_open()) open_quickbar();
+    if (quickbar_open()) refresh_quickbar_in_place();
     else if (screen_ == ScreenId::AudiobookPlayer) show_screen(ScreenId::AudiobookPlayer, -1, false);
     else if (screen_ == ScreenId::Audiobooks) show_screen(ScreenId::Audiobooks, -1, false);
 }

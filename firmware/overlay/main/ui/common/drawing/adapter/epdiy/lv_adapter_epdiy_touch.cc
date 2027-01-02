@@ -224,7 +224,12 @@ void LvAdapterEpdiy_TouchBind(void) {
         s_touch_cancelled.store(true, std::memory_order_release);
     };
     lv_display_add_event_cb(lv_display_get_default(), discard, LV_EVENT_SCREEN_LOAD_START, nullptr);
-    lv_display_add_event_cb(lv_display_get_default(), discard, LV_EVENT_INDEV_RESET, nullptr);
+    for (auto* input = lv_indev_get_next(nullptr); input != nullptr; input = lv_indev_get_next(input)) {
+        if (lv_indev_get_type(input) == LV_INDEV_TYPE_POINTER &&
+            lv_indev_get_display(input) == lv_display_get_default()) {
+            lv_indev_add_event_cb(input, discard, LV_EVENT_INDEV_RESET, nullptr);
+        }
+    }
 }
 
 void LvAdapterEpdiy_TouchReadCb(lv_indev_t* indev, lv_indev_data_t* data) {

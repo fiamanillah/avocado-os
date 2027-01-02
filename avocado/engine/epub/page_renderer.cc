@@ -154,7 +154,7 @@ void PageRenderer::paginate_begin(const std::vector<Paragraph>& paragraphs,
 }
 
 bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_pages,
-                                 const std::function<bool()>& should_yield) {
+                                 bool (*should_yield)(void*), void* yield_ctx) {
     auto& st = impl_->pag;
     if (!st.active || st.complete || !st.paragraphs) return false;
     if (max_pages <= 0) max_pages = 1;
@@ -174,7 +174,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
         if (static_cast<int>(out_pages.size() - start_pages) >= max_pages) {
             return true;
         }
-        if (should_yield && !out_pages.empty() && should_yield()) {
+        if (should_yield && !out_pages.empty() && should_yield(yield_ctx)) {
             return true;
         }
         const int cur_para_idx = static_cast<int>(st.next_para_idx);
@@ -426,7 +426,8 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                 return;
             }
             // Collect UTF-8 byte offsets where breaks are allowed cleanly (after hyphens/dashes/slashes or before CJK).
-            std::vector<size_t> cuts;
+            auto& cuts = impl_->scratch_cuts;
+            cuts.clear();
             size_t pos = 0;
             while (pos < tok.size()) {
                 size_t cur_pos = pos;
@@ -450,9 +451,10 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                 auto try_fit = [&](int limit_w) {
                     best_end = seg_start;
                     best_w = 0;
+                    const std::string_view tv(tok);
                     for (size_t k = ci; k < cuts.size(); ++k) {
-                        std::string cand = tok.substr(seg_start, cuts[k] - seg_start);
-                        int cw = impl_->measure_word(cand, px, style_.letter_spacing_px);
+                        int cw = impl_->measure_word(tv.substr(seg_start, cuts[k] - seg_start),
+                                                     px, style_.letter_spacing_px);
                         if (cw <= limit_w) {
                             best_end = cuts[k];
                             best_w = cw;
@@ -462,8 +464,7 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                         }
                     }
                     if (ci == cuts.size()) {
-                        std::string cand = tok.substr(seg_start);
-                        int cw = impl_->measure_word(cand, px, style_.letter_spacing_px);
+                        int cw = impl_->measure_word(tv.substr(seg_start), px, style_.letter_spacing_px);
                         if (cw <= limit_w) {
                             best_end = tok.size();
                             best_w = cw;
@@ -479,25 +480,42 @@ bool PageRenderer::paginate_step(std::vector<RenderedPage>& out_pages, int max_p
                     try_fit(avail_here);
                 }
                 if (best_end == seg_start) {
-                    // Single unbroken token still wider than avail_here: split safely at UTF-8 codepoint boundaries.
-                    size_t p = seg_start;
-                    size_t prev_p = seg_start;
-                    int prev_w = 0;
-                    while (p < tok.size()) {
-                        size_t next_p = p;
-                        (void)avocado::utf8::decode_next(tok, next_p);
-                        int cw = impl_->measure_word(tok.substr(seg_start, next_p - seg_start),
-                                                     px, style_.letter_spacing_px);
-                        if (cw > avail_here && prev_p > seg_start) break;
-                        prev_p = next_p;
-                        prev_w = cw;
-                        p = next_p;
-                        if (cw > avail_here) break;
+                    // Single unbroken token still wider than avail_here: binary-search UTF-8 codepoint boundaries.
+                    const std::string_view tv(tok);
+                    auto& cps = impl_->scratch_cps;
+                    cps.clear();
+                    cps.reserve(std::min<size_t>(tok.size() - seg_start, 64u));
+                    for (size_t p = seg_start; p < tok.size();) {
+                        (void)avocado::utf8::decode_next(tok, p);
+                        cps.push_back(p);
                     }
-                    best_end = (prev_p > seg_start) ? prev_p : p;
-                    best_w = (prev_w > 0) ? prev_w
-                                          : impl_->measure_word(tok.substr(seg_start, best_end - seg_start),
-                                                                px, style_.letter_spacing_px);
+                    if (!cps.empty()) {
+                        size_t lo = 0, hi = cps.size() - 1;
+                        size_t fit_idx = 0;
+                        int fit_w = 0;
+                        bool any_fit = false;
+                        while (lo <= hi) {
+                            const size_t mid = lo + (hi - lo) / 2;
+                            const int cw = impl_->measure_word(tv.substr(seg_start, cps[mid] - seg_start),
+                                                               px, style_.letter_spacing_px);
+                            if (cw <= avail_here) {
+                                any_fit = true;
+                                fit_idx = mid;
+                                fit_w = cw;
+                                lo = mid + 1;
+                            } else {
+                                if (mid == 0) break;
+                                hi = mid - 1;
+                            }
+                        }
+                        best_end = cps[fit_idx];
+                        best_w = any_fit ? fit_w
+                                         : impl_->measure_word(tv.substr(seg_start, best_end - seg_start),
+                                                               px, style_.letter_spacing_px);
+                    } else {
+                        best_end = tok.size();
+                        best_w = 0;
+                    }
                     while (ci < cuts.size() && cuts[ci] <= best_end) ++ci;
                 }
                 push_piece(tok.substr(seg_start, best_end - seg_start), best_w, src_wi, true);

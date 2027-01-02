@@ -56,7 +56,7 @@ QueueHandle_t g_key_queue = nullptr;
 std::atomic<bool> g_boot_ready{false};
 std::atomic<bool> g_ble_pager_inited{false};
 std::atomic<bool> g_ble_pager_active{false};
-avocado::AvocadoApp* g_app = nullptr;
+std::atomic<avocado::AvocadoApp*> g_app{nullptr};
 
 void post_key(avocado::HardwareKey key, avocado::KeyPressType press) {
     if (!g_key_queue) return;
@@ -184,8 +184,9 @@ void poll_hardware_buttons(avocado::AvocadoApp& app) {
 
 // Adaptive tick delay (called on DisplayTickTask itself, zero race)
 uint32_t AvocadoSuggestedIdleMs() {
-    if (!g_app) return 10u;
-    return g_app->suggested_idle_ms();
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app) return 10u;
+    return app->suggested_idle_ms();
 }
 
 // Direct hook from lv_adapter_epdiy_touch.cc for off-screen capacitive bezel keys (0=Prev, 1=Home, 2=Next)
@@ -208,35 +209,39 @@ void AvocadoPostBezelKeyEvent(int idx, int press_type) {
 }
 
 extern "C" bool AvocadoKeyHasDoubleBinding(int input_key) {
-    if (!g_app) return false;
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app) return false;
     avocado::HardwareKey hk = avocado::HardwareKey::Count;
     if (input_key == 0) hk = avocado::HardwareKey::Boot;
     else if (input_key == 2) hk = avocado::HardwareKey::VolumeUp;
     else if (input_key == 3) hk = avocado::HardwareKey::VolumeDown;
     else return false;
-    return g_app->key_has_double_binding(static_cast<int>(hk));
+    return app->key_has_double_binding(static_cast<int>(hk));
 }
 
 extern "C" bool AvocadoKeyCanFireOnPressDown(int input_key) {
     // Only single-action Boot skips release wait; Vol+/Vol- keep release dispatch so Vol++Vol- chord never turns pages.
-    if (!g_app || input_key != 0) return false;
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app || input_key != 0) return false;
     constexpr int kBootIdx = static_cast<int>(avocado::HardwareKey::Boot);
-    return !g_app->key_has_long_binding(kBootIdx) && !g_app->key_has_double_binding(kBootIdx);
+    return !app->key_has_long_binding(kBootIdx) && !app->key_has_double_binding(kBootIdx);
 }
 
 extern "C" bool AvocadoBezelHasDoubleBinding(int idx) {
-    if (!g_app || idx < 0 || idx > 2) return false;
-    return g_app->key_has_double_binding(static_cast<int>(avocado::HardwareKey::BezelPrev) + idx);
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app || idx < 0 || idx > 2) return false;
+    return app->key_has_double_binding(static_cast<int>(avocado::HardwareKey::BezelPrev) + idx);
 }
 
 extern "C" bool AvocadoBezelHasHoldBinding(int idx) {
-    if (!g_app || idx < 0 || idx > 2) return false;
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app || idx < 0 || idx > 2) return false;
     const int hk_idx = static_cast<int>(avocado::HardwareKey::BezelPrev) + idx;
-    return g_app->key_has_long_binding(hk_idx) || g_app->bezel_has_peek_binding(idx);
+    return app->key_has_long_binding(hk_idx) || app->bezel_has_peek_binding(idx);
 }
 
 void AvocadoFlushPendingHaptic() {
-    if (g_app) g_app->flush_pending_haptic();
+    if (auto* app = g_app.load(std::memory_order_acquire)) app->flush_pending_haptic();
 }
 
 // On-demand NimBLE page turner init (never runs at boot; called only when user enables BLE pager)
@@ -283,8 +288,9 @@ void AvocadoOnDisplayTick() {
             lv_obj_clean(scr);
         }
         s_hal = new avocado::EspHal();
-        g_app = new avocado::AvocadoApp(*s_hal);
-        g_app->init();
+        auto* app = new avocado::AvocadoApp(*s_hal);
+        app->init();
+        g_app.store(app, std::memory_order_release);
         if (auto* epd = LvAdapterEpdiy::Instance()) {
             epd->RequestFullOnNextCommit();
         }
@@ -294,13 +300,15 @@ void AvocadoOnDisplayTick() {
         return;
     }
 
+    auto* app = g_app.load(std::memory_order_acquire);
+    if (!app) return;
     AvocadoFlushFactoryVcomCache();
     if (AvocadoIsBlePagerActive()) {
         BlePageTurnerPoll();
     }
-    poll_hardware_buttons(*g_app);
+    poll_hardware_buttons(*app);
     const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-    g_app->tick(now_ms);
+    app->tick(now_ms);
 }
 
 extern "C" void app_main(void) {

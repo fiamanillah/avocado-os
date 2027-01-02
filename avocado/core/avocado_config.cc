@@ -72,7 +72,6 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
     std::error_code ec;
     fs::create_directories(settings_dir, ec);
     std::string dst = settings_dir + "/sys_config.json";
-    std::string tmp = dst + ".tmp";
 #ifdef AVOCADO_TARGET_ESP32S31
     auto write_secret_cached = [](const char* key, const std::string& val) -> bool {
         static std::string s_last_val[5];
@@ -217,39 +216,13 @@ bool save_device_config(const std::string& settings_dir, const DeviceConfig& c) 
       .add("  \"drawer_order\": \"").add(json_escape(join_csv(c.drawer_order))).add("\",\n")
       .add("  \"drawer_hidden\": \"").add(json_escape(join_csv(c.drawer_hidden))).add("\",\n")
       .add("  \"current_book_path\": \"").add(json_escape(c.current_book_path)).add("\"\n}\n");
-    const std::string& payload = f.str();
-    FILE* fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-    const size_t wr = std::fwrite(payload.data(), 1, payload.size(), fp);
-    const bool ok = (wr == payload.size()) && (std::fflush(fp) == 0);
-    if (ok) {
-        const int fd = fileno(fp);
-        if (fd >= 0) ::fsync(fd);
-    }
-    const bool closed = (std::fclose(fp) == 0);
-    if (!ok || !closed) return false;
-    return atomic_replace_file(tmp, dst);
+    return atomic_write_str(dst, f.str());
 }
 
 bool load_device_config(const std::string& settings_dir, DeviceConfig& c) {
     const std::string dst = settings_dir + "/sys_config.json";
-    const std::string tmp = dst + ".tmp";
-    const std::string bak = dst + ".bak";
-    auto read_file_str_local = [](const std::string& p) -> std::string {
-        std::string out;
-        (void)read_file_str(p, out);
-        return out;
-    };
-    std::string j = read_file_str_local(dst);
-    if (j.empty()) {
-        j = read_file_str_local(tmp);
-        if (!j.empty()) atomic_replace_file(tmp, dst);
-    }
-    if (j.empty()) {
-        j = read_file_str_local(bak);
-        if (!j.empty()) atomic_replace_file(bak, dst);
-    }
-    if (j.empty()) return false;
+    std::string j;
+    if (!read_file_with_recovery(dst, j)) return false;
 
     int cfg_ver = 1;
     bool one_flash_raw = c.one_flash_nav;

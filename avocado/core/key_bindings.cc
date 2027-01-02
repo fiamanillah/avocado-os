@@ -110,10 +110,7 @@ bool KeyBindings::set(HardwareKey key, KeyPressType press, KeyAction action, std
 }
 
 bool KeyBindings::save(const std::string& settings_dir) const {
-    std::error_code ec;
-    fs::create_directories(settings_dir, ec);
-    std::string dst = settings_dir + "/key_bindings.json";
-    std::string tmp = dst + ".tmp";
+    const std::string dst = settings_dir + "/key_bindings.json";
     StrBuf f;
     f.add("{\n  \"version\": 2,\n  \"keys\": {\n");
     for (size_t i = 0; i < kPhysicalCount; ++i) {
@@ -124,13 +121,12 @@ bool KeyBindings::save(const std::string& settings_dir) const {
             (i + 1 < kPhysicalCount) ? "," : "");
     }
     f.add("  }\n}\n");
-    if (!write_file_str(tmp, f.str())) return false;
-    return atomic_replace_file(tmp, dst);
+    return atomic_write_str(dst, f.str());
 }
 
 bool KeyBindings::load(const std::string& settings_dir) {
     std::string text;
-    if (!read_file_str(settings_dir + "/key_bindings.json", text) || text.empty()) return false;
+    if (!read_file_with_recovery(settings_dir + "/key_bindings.json", text) || text.empty()) return false;
 
     KeyBindings candidate;
     for (size_t i = 0; i < kPhysicalCount; ++i) {

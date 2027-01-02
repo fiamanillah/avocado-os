@@ -121,7 +121,11 @@ private:
     std::unordered_set<std::string> no_cover_;  // keyed by book_path + "|" + sig
     mutable std::unordered_set<std::string> disk_files_;  // cached filenames in cache_dir_ (.athm / .nocov)
     mutable bool disk_indexed_ = false;
-    mutable std::unordered_map<std::string, std::string> sig_cache_;
+    struct FileSig {
+        uint64_t size = 0;
+        int64_t mtime = 0;
+    };
+    mutable std::unordered_map<std::string, FileSig> sig_cache_;
 };
 
 }  // namespace avocado

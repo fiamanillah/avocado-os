@@ -99,6 +99,7 @@ bool VoiceRecorder::start_recording(const std::string& recordings_dir, const Rtc
     }
     active_path_ = dst;
     rec_samples_ = 0;
+    rec_flushed_samples_ = 0;
     level_pct_ = 0;
     state_ = RecorderState::Recording;
     hal_.log("recorder", "Recording -> " + fs::path(dst).filename().string());
@@ -216,6 +217,14 @@ void VoiceRecorder::tick(uint32_t now_ms) {
                 if (a > peak) peak = a;
             }
             level_pct_ = static_cast<uint8_t>(std::min<uint32_t>(100, (peak * 100u) / 16000u));
+            // Checkpoint WAV header + flush every 5s so power loss mid-recording preserves audio up to last checkpoint.
+            if (rec_samples_ - rec_flushed_samples_ >= static_cast<uint32_t>(kSampleRate * 5)) {
+                if (write_wav_header(fp_, rec_samples_ * static_cast<uint32_t>(sizeof(int16_t)))) {
+                    (void)std::fflush(fp_);
+                    (void)std::fseek(fp_, 0, SEEK_END);
+                }
+                rec_flushed_samples_ = rec_samples_;
+            }
         }
     } else if (state_ == RecorderState::Playing && fp_) {
         // Keep ~600 ms buffered so E-ink VU/timer refreshes never starve WAV playback (Speaker & BT!)

@@ -159,24 +159,50 @@ void EspHal::cancel_wifi_connect() {
     wifi_abort_.store(true, std::memory_order_release);
 }
 
+bool EspHal::stop_wifi_ap_locked() {
+    bool stopped = false;
+    if (wifi_ap_on_.exchange(false)) {
+        Display::WaitPanelIdle(1500);
+        WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
+        hotspot_pass_.clear();
+        stopped = true;
+    }
+    if (wifi_ap_power_held_.exchange(false)) {
+        PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
+    }
+    return stopped;
+}
+
+bool EspHal::stop_wifi_sta_locked() {
+    auto& ws = WifiStation::GetInstance();
+    const bool active = wifi_on_.load(std::memory_order_acquire) || ws.IsConnected() || ws.IsLinkInProgress();
+    if (active) {
+        Display::WaitPanelIdle(1500);
+    }
+    ws.Stop();
+    ws.SetUserEnabled(false);
+    wifi_on_ = false;
+    if (wifi_power_held_.exchange(false)) {
+        PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
+    }
+    return active;
+}
+
+static void init_netif_once() {
+    esp_err_t net_err = esp_netif_init();
+    if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
+    }
+}
+
 void EspHal::set_wifi_enabled(bool on) {
     if (!on) wifi_abort_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> wlk(wifi_mu_);
     auto& ws = WifiStation::GetInstance();
     if (on) {
         wifi_abort_.store(false, std::memory_order_release);
-        if (wifi_ap_on_.load(std::memory_order_acquire)) {
-            if (wifi_ap_on_.exchange(false)) {
-                WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
-            }
-            if (wifi_ap_power_held_.exchange(false)) {
-                PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
-            }
-        }
-        esp_err_t net_err = esp_netif_init();
-        if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
-        }
+        (void)stop_wifi_ap_locked();
+        init_netif_once();
         // Avoid LCD DMA underrun when bringing up Wi-Fi radio during EPD scan
         Display::WaitPanelIdle(1500);
         // Set user-enabled BEFORE acquiring ForegroundNetwork so PowerPolicy never queues PauseNetwork
@@ -196,14 +222,7 @@ void EspHal::set_wifi_enabled(bool on) {
         }
         // Never block the UI thread in WaitForConnected(); link completion is polled asynchronously.
     } else {
-        // Avoid LCD DMA underrun clear-flash when shutting down Wi-Fi radio during EPD scan
-        Display::WaitPanelIdle(1500);
-        ws.Stop();
-        ws.SetUserEnabled(false);
-        wifi_on_ = false;
-        if (wifi_power_held_.exchange(false)) {
-            PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
-        }
+        (void)stop_wifi_sta_locked();
     }
 }
 
@@ -221,19 +240,10 @@ bool EspHal::set_wifi_hotspot(bool on, const std::string& ssid) {
     if (on) {
         wifi_abort_.store(false, std::memory_order_release);
         if (wifi_on_.load(std::memory_order_acquire) || ws.IsConnected() || ws.IsLinkInProgress()) {
-            Display::WaitPanelIdle(1500);
-            ws.Stop();
-            ws.SetUserEnabled(false);
-            wifi_on_ = false;
-            if (wifi_power_held_.exchange(false)) {
-                PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
-            }
+            (void)stop_wifi_sta_locked();
         }
         if (wifi_ap_on_.load(std::memory_order_acquire)) return true;
-        esp_err_t net_err = esp_netif_init();
-        if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
-        }
+        init_netif_once();
         Display::WaitPanelIdle(1500);
         // Stop any idle STA instance cleanly BEFORE starting pure SoftAP (eliminates STA scan vs AP race).
         ws.Stop();
@@ -323,6 +333,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
         set_wifi_enabled(true);
         vTaskDelay(pdMS_TO_TICKS(150));
     }
+    std::lock_guard<std::mutex> wlk(wifi_mu_);
     // Acquire global WifiScanLease so WifiStation::HandleScanResult() does NOT steal/clear AP records!
     bool leased = false;
     for (int i = 0; i < 12; ++i) {
@@ -378,6 +389,7 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
 
     uint16_t count = 0;
     if (esp_wifi_scan_get_ap_num(&count) != ESP_OK || count == 0) {
+        if (wifi_abort_.load(std::memory_order_acquire)) return out;
         cfg.scan_time.active.min = 120;
         cfg.scan_time.active.max = 300;
         err = run_scan();
@@ -426,11 +438,8 @@ std::vector<WifiNetwork> EspHal::scan_wifi() {
             cache.push_back({ssid, recs[i].rssi, recs[i].primary, static_cast<uint8_t>(recs[i].authmode), false, now_us});
         }
     }
-    {
-        std::lock_guard<std::mutex> wlk(wifi_mu_);
-        wifi_scan_cache_ = std::move(cache);
-    }
     ESP_LOGI(kTag, "scan_wifi found %u unique APs", static_cast<unsigned>(out.size()));
+    wifi_scan_cache_ = std::move(cache);
     return out;
 }
 
@@ -442,17 +451,8 @@ bool EspHal::connect_wifi(const std::string& ssid, const std::string& password) 
     {
         std::lock_guard<std::mutex> wlk(wifi_mu_);
         wifi_abort_.store(false, std::memory_order_release);
-        if (wifi_ap_on_.exchange(false)) {
-            Display::WaitPanelIdle(1500);
-            WifiRadio::GetInstance().StopAccessPoint(/*resume_station=*/false);
-            if (wifi_ap_power_held_.exchange(false)) {
-                PowerPolicy::GetInstance().Release(PowerNeed::UiKeepNet);
-            }
-        }
-        esp_err_t net_err = esp_netif_init();
-        if (net_err != ESP_OK && net_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "esp_netif_init failed: %s", esp_err_to_name(net_err));
-        }
+        (void)stop_wifi_ap_locked();
+        init_netif_once();
         Display::WaitPanelIdle(1500);
         if (ws.IsConnected() && ws.GetSsid() == ssid) {
             if (!wifi_power_held_.exchange(true)) {
@@ -565,12 +565,7 @@ bool EspHal::forget_wifi(const std::string& ssid) {
     if (!stop_cur) return true;
     wifi_abort_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> wlk(wifi_mu_);
-    ws.Stop();
-    ws.SetUserEnabled(false);
-    wifi_on_ = false;
-    if (wifi_power_held_.exchange(false)) {
-        PowerPolicy::GetInstance().Release(PowerNeed::ForegroundNetwork);
-    }
+    (void)stop_wifi_sta_locked();
     return true;
 }
 
@@ -579,8 +574,7 @@ bool EspHal::forget_wifi(const std::string& ssid) {
 // ============================================================================
 
 bool EspHal::recover_bt_chip_once() {
-    if (bt_reset_attempted_) return false;
-    bt_reset_attempted_ = true;
+    if (bt_reset_attempted_.exchange(true, std::memory_order_acq_rel)) return false;
     ESP_LOGW(kTag, "BT chip unresponsive (likely stuck in old AT+MODE=4 sleep) -> hardware rail reset");
     if (power_hw_bt_power_reset() == ESP_OK) {
         epd_board_adapter_audio_route_set(false);
@@ -626,8 +620,6 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
                     bt_audio_addr_.clear();
                     bt_audio_name_.clear();
                 }
-                BluetoothAudio_OnPowerRestored();
-                BluetoothAudio_RequestModeInit();
             }
         }
         ESP_LOGI(kTag, "BT audio -> Idle (PA OFF, I2S released, UART kept alive)");
@@ -641,7 +633,7 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
             PowerPolicy::GetInstance().Acquire(PowerNeed::StandbyInhibit);
         }
         ensure_bt_audio_init();
-        if (prev == BtAudioMode::HeadphonesTx) {
+        if (bt_chip_in_tx_mode_) {
             send_bt_uart_at("AT+DISCON\r\n");
             {
                 std::lock_guard<std::mutex> lk(bt_rx_mu_);
@@ -649,10 +641,13 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
                 bt_audio_name_.clear();
             }
             vTaskDelay(pdMS_TO_TICKS(100));
-            BluetoothAudio_OnPowerOff();
-            BluetoothAudio_OnPowerRestored();
+            send_bt_uart_at("AT+RX=2\r\n");
+            vTaskDelay(pdMS_TO_TICKS(50));
+            send_bt_uart_at("AT+MODE=1\r\n");
+            bt_chip_in_tx_mode_ = false;
         }
         BluetoothAudio_RequestModeInit();
+        bt_reset_attempted_.store(false, std::memory_order_release);
         ESP_LOGI(kTag, "BT audio -> Speaker (AT+MODE=1 state=%d)", static_cast<int>(BluetoothAudio_GetState()));
     } else {
         // Bluetooth TX Mode 2: suppress onboard speaker PA so audio routes strictly over A2DP!
@@ -708,6 +703,8 @@ void EspHal::set_bt_audio_mode(BtAudioMode mode) {
             }
         }
         if (bt_tx_mode_ready_.load(std::memory_order_acquire)) {
+            bt_chip_in_tx_mode_ = true;
+            bt_reset_attempted_.store(false, std::memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(250));
             ESP_LOGI(kTag, "BT audio -> HeadphonesTx (AT+MODE=2 ready=1)");
         } else {
@@ -872,13 +869,22 @@ void EspHal::set_ble_pager_enabled(bool on) {
     if (on) {
         AvocadoEnsureBlePagerInit();
         AvocadoSetBlePagerActive(true);
-    } else if (!AvocadoIsBlePagerInited()) {
+        BlePageTurnerSetEnabled(true);
+        return;
+    }
+    if (!AvocadoIsBlePagerInited()) {
         AvocadoSetBlePagerActive(false);
         return;
-    } else {
-        AvocadoSetBlePagerActive(false);
     }
-    BlePageTurnerSetEnabled(on);
+    BlePageTurnerSetEnabled(false);
+    // Pump BlePageTurnerPoll briefly so NimBLE teardown completes before clearing active polling.
+    for (int i = 0; i < 20; ++i) {
+        BlePageTurnerPoll();
+        const auto snap = BlePageTurnerGetSnapshot();
+        if (!snap.enabled && snap.state == BlePageTurnerState::kIdle) break;
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    AvocadoSetBlePagerActive(false);
 }
 
 bool EspHal::ble_pager_enabled() const {

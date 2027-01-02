@@ -17,6 +17,7 @@
 #include <cstring>
 #include <list>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,7 +32,7 @@ enum class ScriptKind : uint8_t {
 };
 
 struct ScriptRun {
-    std::string text;
+    std::string_view text;
     ScriptKind script = ScriptKind::Latin;
 };
 
@@ -73,12 +74,12 @@ struct CachedShapedWord {
 
 namespace pr_internal {
 
-bool is_pure_ascii_word(const std::string& s);
+bool is_pure_ascii_word(std::string_view s);
 bool probe_image_dimensions(const std::vector<uint8_t>& bytes, int& out_w, int& out_h);
-uint32_t first_meaningful_cp(const std::string& word);
-std::vector<ScriptRun> split_script_runs(const std::string& word);
-void split_words_into(const std::string& text, std::vector<std::string>& out);
-std::vector<std::string> split_words(const std::string& text);
+uint32_t first_meaningful_cp(std::string_view word);
+void split_script_runs(std::string_view word, std::vector<ScriptRun>& out);
+void split_words_into(std::string_view text, std::vector<std::string>& out);
+std::vector<std::string> split_words(std::string_view text);
 void draw_hline(std::vector<uint8_t>& px, int w, int h, int x0, int x1, int y,
                 uint8_t col, bool dither);
 void draw_hline_dashed(std::vector<uint8_t>& px, int w, int h, int x0, int x1, int y,
@@ -94,7 +95,12 @@ struct AsciiMetricsSlot {
     FT_Int32 load_flags = 0;
     FT_UInt ascii_gid[128] = {};
     int32_t ascii_adv_26_6[128] = {};
-    std::vector<int16_t> ascii_kern_26_6;
+    struct KernSlot {
+        uint16_t pair = 0;  // 0 = empty; otherwise ((prev_c - 0x20) * 96 + (cur_c - 0x20) + 1)
+        int16_t kern = 0;
+    };
+    static constexpr size_t kKernCap = 512;  // 2 KB vs 18 KB dense 96x96 table
+    std::vector<KernSlot> ascii_kern_cache;
 };
 
 struct FontSlot {
@@ -157,8 +163,9 @@ struct PageRenderer::Impl {
         int px = 0;
         int lsp = 0;
         size_t cap = 1024;
-        std::unordered_map<std::string, CachedShapedWord> map;
+        std::unordered_map<std::string_view, CachedShapedWord> map;
         std::list<std::string> order;
+        ~WordCacheBank() { clear(); }
         void clear() {
             map.clear();
             order.clear();
@@ -189,13 +196,26 @@ struct PageRenderer::Impl {
         RenderedPage cur_page;
     } pag, preloaded_pag;
     std::vector<std::string> scratch_words;
+    std::vector<ScriptRun> scratch_runs;
+    std::vector<size_t> scratch_cuts;
+    std::vector<size_t> scratch_cps;
     bool preloaded_pag_valid = false;
 
     ImageLoader image_loader;
     ImagePrefixLoader image_prefix_loader;
-    std::list<std::string> img_lru;
-    std::unordered_map<std::string, DecodedGrayImage> img_cache;
-    std::unordered_map<std::string, std::pair<int, int>> img_dim_cache;
+    struct CachedImageSlot {
+        std::string href;
+        DecodedGrayImage img;
+        uint32_t stamp = 0;
+    };
+    struct CachedImageDim {
+        std::string href;
+        int w = 0;
+        int h = 0;
+    };
+    std::vector<CachedImageSlot> img_cache;
+    std::vector<CachedImageDim> img_dim_cache;
+    uint32_t img_lru_tick = 0;
     size_t img_cache_bytes = 0;
 
     void clear_fonts() {
@@ -217,9 +237,9 @@ struct PageRenderer::Impl {
     }
 
     void clear_images() {
-        img_lru.clear();
         img_cache.clear();
         img_dim_cache.clear();
+        img_lru_tick = 0;
         img_cache_bytes = 0;
     }
 
@@ -266,9 +286,9 @@ struct PageRenderer::Impl {
         slot_m.px_size = px_size;
         slot_m.load_flags = want_flags;
         if (s.has_kerning) {
-            slot_m.ascii_kern_26_6.assign(96u * 96u, INT16_MIN);
+            slot_m.ascii_kern_cache.assign(AsciiMetricsSlot::kKernCap, AsciiMetricsSlot::KernSlot{});
         } else {
-            slot_m.ascii_kern_26_6.clear();
+            slot_m.ascii_kern_cache.clear();
         }
     }
 
@@ -277,16 +297,23 @@ struct PageRenderer::Impl {
         if (!s.has_kerning || prev_gid == 0) return 0;
         AsciiMetricsSlot& slot_m = s.active_ascii();
         if (prev_c >= 0x20 && prev_c < 0x80 && cur_c >= 0x20 && cur_c < 0x80 &&
-            slot_m.ascii_kern_26_6.size() == 96u * 96u) {
-            const size_t idx = static_cast<size_t>(prev_c - 0x20) * 96u + static_cast<size_t>(cur_c - 0x20);
-            int16_t cached = slot_m.ascii_kern_26_6[idx];
-            if (cached != INT16_MIN) return static_cast<int32_t>(cached);
+            slot_m.ascii_kern_cache.size() == AsciiMetricsSlot::kKernCap) {
+            const uint16_t key = static_cast<uint16_t>(
+                static_cast<uint32_t>(prev_c - 0x20) * 96u + static_cast<uint32_t>(cur_c - 0x20) + 1u);
+            const size_t h = (static_cast<size_t>(prev_c) * 37u ^ static_cast<size_t>(cur_c)) &
+                             (AsciiMetricsSlot::kKernCap - 1u);
+            const size_t h2 = (h + 1u) & (AsciiMetricsSlot::kKernCap - 1u);
+            if (slot_m.ascii_kern_cache[h].pair == key) return static_cast<int32_t>(slot_m.ascii_kern_cache[h].kern);
+            if (slot_m.ascii_kern_cache[h2].pair == key) return static_cast<int32_t>(slot_m.ascii_kern_cache[h2].kern);
             FT_Vector kv{};
-            int32_t kx = (FT_Get_Kerning(s.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0)
-                             ? static_cast<int32_t>(kv.x)
-                             : 0;
-            slot_m.ascii_kern_26_6[idx] = static_cast<int16_t>(
-                std::clamp<int32_t>(kx, INT16_MIN + 1, INT16_MAX));
+            const int32_t kx = (FT_Get_Kerning(s.ft, prev_gid, gid, FT_KERNING_DEFAULT, &kv) == 0)
+                                   ? static_cast<int32_t>(kv.x)
+                                   : 0;
+            const size_t dst = (slot_m.ascii_kern_cache[h].pair == 0) ? h :
+                               ((slot_m.ascii_kern_cache[h2].pair == 0) ? h2 : h);
+            slot_m.ascii_kern_cache[dst].pair = key;
+            slot_m.ascii_kern_cache[dst].kern = static_cast<int16_t>(
+                std::clamp<int32_t>(kx, INT16_MIN, INT16_MAX));
             return kx;
         }
         FT_Vector kv{};
@@ -329,14 +356,16 @@ struct PageRenderer::Impl {
         cg.h = static_cast<uint16_t>(bm.rows);
         cg.left = static_cast<int16_t>(gs->bitmap_left);
         cg.top = static_cast<int16_t>(gs->bitmap_top);
-        if (cg.w > 0 && cg.h > 0 && bm.buffer) {
+        if (cg.w > 0 && cg.h > 0 && bm.buffer && bm.pixel_mode == FT_PIXEL_MODE_GRAY) {
             cg.pixels.resize(static_cast<size_t>(cg.w) * static_cast<size_t>(cg.h));
             const int pitch = bm.pitch;
+            const int abs_pitch = (pitch >= 0) ? pitch : -pitch;
+            const size_t copy_w = std::min<size_t>(cg.w, static_cast<size_t>(abs_pitch));
             for (unsigned int r = 0; r < bm.rows; ++r) {
                 const uint8_t* src = (pitch >= 0)
-                                         ? (bm.buffer + r * static_cast<unsigned int>(pitch))
-                                         : (bm.buffer + (bm.rows - 1 - r) * static_cast<unsigned int>(-pitch));
-                std::memcpy(&cg.pixels[static_cast<size_t>(r) * cg.w], src, cg.w);
+                                         ? (bm.buffer + r * static_cast<unsigned int>(abs_pitch))
+                                         : (bm.buffer + (bm.rows - 1 - r) * static_cast<unsigned int>(abs_pitch));
+                std::memcpy(&cg.pixels[static_cast<size_t>(r) * cg.w], src, copy_w);
             }
         }
         while (glyph_cache.size() >= kMaxCachedGlyphs && !glyph_order.empty()) {
@@ -349,33 +378,47 @@ struct PageRenderer::Impl {
         return &res.first->second;
     }
 
+    int find_dim_cache(std::string_view href) const {
+        for (size_t i = 0; i < img_dim_cache.size(); ++i) {
+            if (img_dim_cache[i].href == href) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    void cache_dim(const std::string& href, int w, int h) {
+        if (find_dim_cache(href) >= 0) return;
+        if (img_dim_cache.size() >= 64) img_dim_cache.erase(img_dim_cache.begin());
+        img_dim_cache.push_back({href, w, h});
+    }
+
     bool get_image_dimensions(const std::string& href, int& out_w, int& out_h) {
         out_w = 0;
         out_h = 0;
         if (href.empty() || !image_loader) return false;
-        auto dit = img_dim_cache.find(href);
-        if (dit != img_dim_cache.end()) {
-            out_w = dit->second.first;
-            out_h = dit->second.second;
+        const int di = find_dim_cache(href);
+        if (di >= 0) {
+            out_w = img_dim_cache[static_cast<size_t>(di)].w;
+            out_h = img_dim_cache[static_cast<size_t>(di)].h;
             return out_w > 0 && out_h > 0;
         }
-        auto iit = img_cache.find(href);
-        if (iit != img_cache.end()) {
-            out_w = iit->second.w;
-            out_h = iit->second.h;
-            img_dim_cache[href] = {out_w, out_h};
-            return out_w > 0 && out_h > 0;
+        for (const auto& entry : img_cache) {
+            if (entry.href == href) {
+                out_w = entry.img.w;
+                out_h = entry.img.h;
+                cache_dim(href, out_w, out_h);
+                return out_w > 0 && out_h > 0;
+            }
         }
         std::vector<uint8_t> raw;
         if (image_prefix_loader && image_prefix_loader(href, raw, 4096u) && !raw.empty() &&
             probe_image_dimensions(raw, out_w, out_h)) {
-            img_dim_cache[href] = {out_w, out_h};
+            cache_dim(href, out_w, out_h);
             return true;
         }
         raw.clear();
         if (!image_loader(href, raw) || raw.empty()) return false;
         if (probe_image_dimensions(raw, out_w, out_h)) {
-            img_dim_cache[href] = {out_w, out_h};
+            cache_dim(href, out_w, out_h);
             return true;
         }
         // Fallback only for exotic headers that didn't match PNG/JPEG SOF
@@ -383,7 +426,7 @@ struct PageRenderer::Impl {
         if (img && img->w > 0 && img->h > 0) {
             out_w = img->w;
             out_h = img->h;
-            img_dim_cache[href] = {out_w, out_h};
+            cache_dim(href, out_w, out_h);
             return true;
         }
         return false;
@@ -391,16 +434,18 @@ struct PageRenderer::Impl {
 
     const DecodedGrayImage* get_image(const std::string& href, int hint_w = 684, int hint_h = 1216) {
         if (href.empty() || !image_loader) return nullptr;
-        auto it = img_cache.find(href);
-        if (it != img_cache.end()) {
-            if (it->second.full_res ||
-                (it->second.w >= hint_w && it->second.h >= hint_h)) {
-                return &it->second;
+        for (size_t i = 0; i < img_cache.size(); ++i) {
+            if (img_cache[i].href == href) {
+                if (img_cache[i].img.full_res ||
+                    (img_cache[i].img.w >= hint_w && img_cache[i].img.h >= hint_h)) {
+                    img_cache[i].stamp = ++img_lru_tick;
+                    return &img_cache[i].img;
+                }
+                // Cached copy was downscaled smaller than the requested display box; evict & re-decode
+                img_cache_bytes -= std::min(img_cache_bytes, img_cache[i].img.gray.size());
+                img_cache.erase(img_cache.begin() + static_cast<ptrdiff_t>(i));
+                break;
             }
-            // Cached copy was downscaled smaller than the requested display box; evict & re-decode
-            img_cache_bytes -= std::min(img_cache_bytes, it->second.gray.size());
-            img_cache.erase(it);
-            img_lru.remove(href);
         }
         std::vector<uint8_t> raw;
         if (!image_loader(href, raw) || raw.empty()) return nullptr;
@@ -408,20 +453,19 @@ struct PageRenderer::Impl {
         if (!decode_image_to_gray(raw, decoded, hint_w, hint_h)) return nullptr;
 
         const size_t entry_bytes = decoded.gray.size();
-        while (!img_lru.empty() &&
-               (img_lru.size() >= kMaxCachedImages ||
+        while (!img_cache.empty() &&
+               (img_cache.size() >= kMaxCachedImages ||
                 img_cache_bytes + entry_bytes > kMaxCachedImageBytes)) {
-            auto vic = img_cache.find(img_lru.front());
-            if (vic != img_cache.end()) {
-                img_cache_bytes -= std::min(img_cache_bytes, vic->second.gray.size());
-                img_cache.erase(vic);
+            size_t vic = 0;
+            for (size_t i = 1; i < img_cache.size(); ++i) {
+                if (img_cache[i].stamp < img_cache[vic].stamp) vic = i;
             }
-            img_lru.pop_front();
+            img_cache_bytes -= std::min(img_cache_bytes, img_cache[vic].img.gray.size());
+            img_cache.erase(img_cache.begin() + static_cast<ptrdiff_t>(vic));
         }
-        img_lru.push_back(href);
         img_cache_bytes += entry_bytes;
-        auto res = img_cache.emplace(href, std::move(decoded));
-        return &res.first->second;
+        img_cache.push_back({href, std::move(decoded), ++img_lru_tick});
+        return &img_cache.back().img;
     }
 
     bool add_font(const std::string& path, int px_size) {
@@ -453,9 +497,9 @@ struct PageRenderer::Impl {
         s.has_kerning = FT_HAS_KERNING(face) != 0;
         // Fix load_flags ONCE at add_font(): any font serving Bengali or Arabic uses FT_LOAD_NO_HINTING
         // permanently (keeps matra bars dead-level AND eliminates per-word hb_ft_font_changed() cache wipes!).
-        s.load_flags = (s.has_bengali || s.has_arabic || s.has_preshaped)
-                           ? FT_LOAD_NO_HINTING
-                           : FT_LOAD_TARGET_LIGHT;
+        s.load_flags = ((s.has_bengali || s.has_arabic || s.has_preshaped)
+                            ? FT_LOAD_NO_HINTING
+                            : FT_LOAD_TARGET_LIGHT) | FT_LOAD_NO_BITMAP;
         hb_ft_font_set_load_flags(hbf, s.load_flags);
         const int idx = static_cast<int>(slots.size());
         if (s.has_bengali_ot && ot_bn_slot < 0) ot_bn_slot = idx;
@@ -566,7 +610,7 @@ struct PageRenderer::Impl {
             return 0;
         }
         hb_buffer_clear_contents(hb_buf);
-        hb_buffer_add_utf8(hb_buf, run.text.c_str(), static_cast<int>(run.text.size()), 0,
+        hb_buffer_add_utf8(hb_buf, run.text.data(), static_cast<int>(run.text.size()), 0,
                            static_cast<int>(run.text.size()));
 
         if (run.script == ScriptKind::Arabic) {
@@ -600,7 +644,7 @@ struct PageRenderer::Impl {
         return w;
     }
 
-    const CachedShapedWord& get_shaped_word(const std::string& word, int px_size, int letter_spacing_px) {
+    const CachedShapedWord& get_shaped_word(std::string_view word, int px_size, int letter_spacing_px) {
         uint8_t idx = 255;
         for (uint8_t i = 0; i < 2; ++i) {
             if (word_banks[i].px == px_size && word_banks[i].lsp == letter_spacing_px) {
@@ -623,10 +667,10 @@ struct PageRenderer::Impl {
         }
 
         CachedShapedWord entry;
-        auto runs = split_script_runs(word);
-        entry.runs.reserve(runs.size());
+        split_script_runs(word, scratch_runs);
+        entry.runs.reserve(scratch_runs.size());
         int total_w = 0;
-        for (const auto& r : runs) {
+        for (const auto& r : scratch_runs) {
             FontSlot* slot = nullptr;
             unsigned int cnt = 0;
             hb_glyph_info_t* infos = nullptr;
@@ -647,16 +691,16 @@ struct PageRenderer::Impl {
         entry.advance_px = total_w;
 
         while (bank.map.size() >= bank.cap && !bank.order.empty()) {
-            bank.map.erase(bank.order.back());
+            bank.map.erase(std::string_view(bank.order.back()));
             bank.order.pop_back();
         }
-        bank.order.push_front(word);
+        bank.order.emplace_front(word);
         entry.lru_it = bank.order.begin();
-        auto res = bank.map.emplace(word, std::move(entry));
+        auto res = bank.map.emplace(std::string_view(bank.order.front()), std::move(entry));
         return res.first->second;
     }
 
-    int measure_word(const std::string& word, int px_size, int letter_spacing_px) {
+    int measure_word(std::string_view word, int px_size, int letter_spacing_px) {
         if (slots.empty() || word.empty()) return 0;
         // Fast ASCII Latin path: direct cached advance lookup (zero heap allocs, zero HarfBuzz)
         if (slots[0].has_latin && is_pure_ascii_word(word)) {

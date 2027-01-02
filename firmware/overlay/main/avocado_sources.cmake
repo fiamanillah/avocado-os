@@ -7,6 +7,7 @@ set(AVOCADO_SRCS
     "hal/esp_hal_http_ota.cc"
     "hal/esp_hal_plugin.cc"
     "avocado/hal/avocado_hal.cc"
+    "avocado/core/avocado_util.cc"
     "avocado/core/avocado_paths.cc"
     "avocado/core/avocado_config.cc"
     "avocado/core/avocado_diag.cc"
@@ -89,13 +90,19 @@ set_source_files_properties(${AVOCADO_SRCS}
     PROPERTIES COMPILE_OPTIONS "-fno-exceptions;-fno-rtti"
 )
 
-# Keep -O2 ONLY on tightest pixel/decode/decompression hot loops; everything else uses -Os for flash savings
+# Keep -O2 ONLY on tightest pixel blit & zlib inflate loops; everything else uses -Os for flash savings
 set_source_files_properties(
     "avocado/engine/epub/page_renderer_blit.cc"
     "avocado/engine/epub/zip_reader.cc"
-    "avocado/engine/audio/audiobook_player.cc"
     PROPERTIES COMPILE_OPTIONS "-O2;-fno-exceptions;-fno-rtti"
 )
+if(CONFIG_DISPLAY_BACKEND_EPDIY)
+    set_property(SOURCE
+        "boards/common/display/epdiy/epdiy_riscv_ve_stub.c"
+        "boards/common/display/epdiy/output_common/lut.c"
+        APPEND PROPERTY COMPILE_OPTIONS -O3
+    )
+endif()
 
 foreach(_av_dep idf::harfbuzz idf::espressif__libpng idf::espressif__esp_new_jpeg idf::espressif__freetype idf::espressif__zlib idf::esp_http_client idf::esp-tls idf::app_update idf::minimp3)
     if(TARGET ${_av_dep})

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -99,7 +100,7 @@ struct BookPageEstimate {
 // Estimate global page numbers and page-based progress percentage across uneven chapters.
 BookPageEstimate estimate_book_page_progress(
     const std::vector<uint32_t>& chapter_bytes,
-    const std::unordered_map<int, int>& known_chapter_pages,
+    const std::vector<int>& known_chapter_pages,
     int cur_chapter, int cur_page, int cur_chapter_pages);
 
 // Map a 0..1 book reading fraction to a byte/page-weighted chapter index + intra-chapter fraction.
@@ -162,14 +163,21 @@ public:
         int page_idx = 0;
         uint64_t hl_sig = 0;
     };
-    const std::unordered_map<std::string, SummaryEntry>& cached_summaries() const { return summary_cache_; }
-    bool dir_preloaded() const { return dir_preloaded_; }
+    std::unordered_map<std::string, SummaryEntry> cached_summaries() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return summary_cache_;
+    }
+    bool dir_preloaded() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return dir_preloaded_;
+    }
 
 private:
     std::string record_path(const std::string& book_path) const;
     bool save_to_path(const std::string& dst, const std::string& book_path,
                       const BookProgress& prog) const;
     std::string settings_dir_;
+    mutable std::recursive_mutex mu_;
     mutable std::unordered_map<std::string, SummaryEntry> summary_cache_;
     mutable bool dir_preloaded_ = false;
 };

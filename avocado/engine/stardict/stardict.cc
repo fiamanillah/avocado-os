@@ -27,11 +27,15 @@ inline uint64_t rd64be(const uint8_t* p) {
     return (static_cast<uint64_t>(rd32be(p)) << 32) | rd32be(p + 4);
 }
 
+inline unsigned char fast_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c | 0x20u) : c;
+}
+
 // StarDict index ordering: zero-allocation case-insensitive ASCII compare against lowercased b.
 int stardict_cmp_sv(std::string_view a, std::string_view lower_b) {
     const size_t n = std::min(a.size(), lower_b.size());
     for (size_t i = 0; i < n; ++i) {
-        const unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
+        const unsigned char ca = fast_ascii_lower(static_cast<unsigned char>(a[i]));
         const unsigned char cb = static_cast<unsigned char>(lower_b[i]);
         if (ca < cb) return -1;
         if (ca > cb) return 1;
@@ -57,8 +61,12 @@ void StarDict::close() {
     anchors_.clear();
     cached_blk_off_ = UINT64_MAX;
     cached_blk_.clear();
-    cached_dz_idx_ = SIZE_MAX;
-    cached_dz_uncomp_.clear();
+    for (size_t i = 0; i < kDzCacheSlots; ++i) {
+        dz_cache_[i].idx = SIZE_MAX;
+        dz_cache_[i].stamp = 0;
+        dz_cache_[i].uncomp.clear();
+    }
+    dz_stamp_ = 0;
     cached_dz_comp_.clear();
     dz_chunk_offsets_.clear();
     dz_chunk_sizes_.clear();
@@ -247,22 +255,43 @@ bool StarDict::read_dictzip_range(uint64_t offset, uint32_t size, std::string& o
     size_t last_chunk = static_cast<size_t>((offset + size - 1) / dz_chunk_len_);
     if (last_chunk >= dz_chunk_offsets_.size()) return false;
 
-    std::string inflated;
+    std::string sliced;
+    if (first_chunk != last_chunk) out.clear();
     for (size_t c = first_chunk; c <= last_chunk; ++c) {
-        if (cached_dz_idx_ != c) {
+        DzCacheSlot* slot = nullptr;
+        for (size_t i = 0; i < kDzCacheSlots; ++i) {
+            if (dz_cache_[i].idx == c) {
+                slot = &dz_cache_[i];
+                break;
+            }
+        }
+        if (slot) {
+            slot->stamp = ++dz_stamp_;
+        } else {
+            DzCacheSlot* victim = &dz_cache_[0];
+            if (victim->idx != SIZE_MAX) {
+                for (size_t i = 1; i < kDzCacheSlots; ++i) {
+                    if (dz_cache_[i].idx == SIZE_MAX) {
+                        victim = &dz_cache_[i];
+                        break;
+                    }
+                    if (dz_cache_[i].stamp < victim->stamp) {
+                        victim = &dz_cache_[i];
+                    }
+                }
+            }
+            victim->idx = SIZE_MAX;
             uint16_t csz = dz_chunk_sizes_[c];
             cached_dz_comp_.resize(csz);
             if (std::fseek(dict_fp_, static_cast<long>(dz_data_offset_ + dz_chunk_offsets_[c]), SEEK_SET) != 0 ||
                 std::fread(cached_dz_comp_.data(), 1, csz, dict_fp_) != csz) {
-                cached_dz_idx_ = SIZE_MAX;
                 return false;
             }
             z_stream zs{};
             if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
-                cached_dz_idx_ = SIZE_MAX;
                 return false;
             }
-            cached_dz_uncomp_.clear();
+            victim->uncomp.clear();
             uint8_t step_buf[4096];
             zs.next_in = cached_dz_comp_.data();
             zs.avail_in = csz;
@@ -272,29 +301,37 @@ bool StarDict::read_dictzip_range(uint64_t offset, uint32_t size, std::string& o
                 zs.avail_out = static_cast<uInt>(sizeof(step_buf));
                 zrc = inflate(&zs, Z_SYNC_FLUSH);
                 const size_t have = sizeof(step_buf) - zs.avail_out;
-                if (have > 0) cached_dz_uncomp_.append(reinterpret_cast<const char*>(step_buf), have);
+                if (have > 0) victim->uncomp.append(reinterpret_cast<const char*>(step_buf), have);
                 if (zrc != Z_OK || zs.avail_out != 0) break;
             }
             inflateEnd(&zs);
             if (zrc != Z_OK && zrc != Z_STREAM_END) {
-                cached_dz_idx_ = SIZE_MAX;
-                cached_dz_uncomp_.clear();
+                victim->uncomp.clear();
                 return false;
             }
-            cached_dz_idx_ = c;
+            victim->idx = c;
+            victim->stamp = ++dz_stamp_;
+            slot = victim;
         }
+        const uint64_t chunk_base = static_cast<uint64_t>(c) * dz_chunk_len_;
+        const size_t chunk_off = (offset > chunk_base) ? static_cast<size_t>(offset - chunk_base) : 0;
+        const size_t want_rem = size - sliced.size();
+        if (chunk_off >= slot->uncomp.size()) {
+            out.clear();
+            return false;
+        }
+        const size_t take = std::min(want_rem, slot->uncomp.size() - chunk_off);
         if (first_chunk == last_chunk) {
-            size_t start_in_first = static_cast<size_t>(offset - static_cast<uint64_t>(first_chunk) * dz_chunk_len_);
-            if (start_in_first + size > cached_dz_uncomp_.size()) return false;
-            out = cached_dz_uncomp_.substr(start_in_first, size);
+            if (take < size) return false;
+            out.assign(slot->uncomp, chunk_off, size);
             return true;
         }
-        inflated.append(cached_dz_uncomp_);
+        if (sliced.capacity() < size) sliced.reserve(size);
+        sliced.append(slot->uncomp, chunk_off, take);
     }
 
-    size_t start_in_first = static_cast<size_t>(offset - static_cast<uint64_t>(first_chunk) * dz_chunk_len_);
-    if (start_in_first + size > inflated.size()) return false;
-    out = inflated.substr(start_in_first, size);
+    if (sliced.size() != size) return false;
+    out = std::move(sliced);
     return true;
 }
 
@@ -409,25 +446,32 @@ bool StarDict::lookup(const std::string& raw_word, DictEntry& out) const {
     if (w.empty()) return false;
     if (lookup_exact(w, out)) return true;
 
-    // Lightweight English inflection fallback (no giant NLP library needed)
-    auto try_stem = [&](const std::string& cand) {
+    // Lightweight English inflection fallback reusing one scratch candidate buffer.
+    std::string cand;
+    cand.reserve(w.size() + 2);
+    auto try_stem = [&](size_t prefix_len, const char* suffix) {
+        cand.assign(w, 0, prefix_len);
+        if (suffix) cand.append(suffix);
         return cand.size() >= 2 && lookup_exact(cand, out);
     };
-    if (w.size() > 4 && w.substr(w.size() - 3) == "ies" && try_stem(w.substr(0, w.size() - 3) + "y")) return true;
-    if (w.size() > 4 && w.substr(w.size() - 3) == "ied" && try_stem(w.substr(0, w.size() - 3) + "y")) return true;
-    if (w.size() > 4 && w.substr(w.size() - 3) == "ing") {
-        std::string base = w.substr(0, w.size() - 3);
-        if (try_stem(base) || try_stem(base + "e")) return true;
-        if (base.size() >= 2 && base.back() == base[base.size() - 2] && try_stem(base.substr(0, base.size() - 1))) return true;
+    auto ends_with = [&](const char* suf, size_t n) {
+        return w.size() > n && w.compare(w.size() - n, n, suf, n) == 0;
+    };
+    if (w.size() > 4 && ends_with("ies", 3) && try_stem(w.size() - 3, "y")) return true;
+    if (w.size() > 4 && ends_with("ied", 3) && try_stem(w.size() - 3, "y")) return true;
+    if (w.size() > 4 && ends_with("ing", 3)) {
+        const size_t bl = w.size() - 3;
+        if (try_stem(bl, nullptr) || try_stem(bl, "e")) return true;
+        if (bl >= 2 && w[bl - 1] == w[bl - 2] && try_stem(bl - 1, nullptr)) return true;
     }
-    if (w.size() > 3 && w.substr(w.size() - 2) == "ed") {
-        std::string base = w.substr(0, w.size() - 2);
-        if (try_stem(base) || try_stem(base + "e")) return true;
-        if (base.size() >= 2 && base.back() == base[base.size() - 2] && try_stem(base.substr(0, base.size() - 1))) return true;
+    if (w.size() > 3 && ends_with("ed", 2)) {
+        const size_t bl = w.size() - 2;
+        if (try_stem(bl, nullptr) || try_stem(bl, "e")) return true;
+        if (bl >= 2 && w[bl - 1] == w[bl - 2] && try_stem(bl - 1, nullptr)) return true;
     }
-    if (w.size() > 3 && w.substr(w.size() - 2) == "es" && try_stem(w.substr(0, w.size() - 2))) return true;
-    if (w.size() > 2 && w.back() == 's' && try_stem(w.substr(0, w.size() - 1))) return true;
-    if (w.size() > 4 && w.substr(w.size() - 2) == "ly" && try_stem(w.substr(0, w.size() - 2))) return true;
+    if (w.size() > 3 && ends_with("es", 2) && try_stem(w.size() - 2, nullptr)) return true;
+    if (w.size() > 2 && w.back() == 's' && try_stem(w.size() - 1, nullptr)) return true;
+    if (w.size() > 4 && ends_with("ly", 2) && try_stem(w.size() - 2, nullptr)) return true;
     return false;
 }
 

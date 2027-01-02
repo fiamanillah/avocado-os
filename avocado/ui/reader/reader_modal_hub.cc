@@ -103,25 +103,32 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_clear_flag(crow, LV_OBJ_FLAG_SCROLLABLE);
 
         auto mk_ch_btn = [&](const char* txt, bool left, lv_align_t al, int delta) {
+            const int tgt = cur_chapter_ + delta;
+            const bool en = (tgt >= 0 && tgt < book_.chapter_count());
+            lv_color_t fg = en ? rc_ink() : rc_muted();
             lv_obj_t* b = lv_button_create(crow);
             lv_obj_set_size(b, 152, 46);
             lv_obj_align(b, al, 0, 0);
             lv_obj_add_style(b, &st_row_, 0);
-            lv_obj_set_style_border_color(b, rc_ink(), 0);
+            lv_obj_set_style_border_color(b, fg, 0);
             lv_obj_set_style_radius(b, 10, 0);
             lv_obj_set_style_pad_hor(b, 10, 0);
             lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
             lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
             lv_obj_set_style_pad_column(b, 4, 0);
-            if (left && font_icon_xs_) r_icon(b, icons::ICON_CHEVRON_LEFT, font_icon_xs_, rc_ink());
-            r_label(b, txt, f_sm(), rc_ink());
-            if (!left && font_icon_xs_) r_icon(b, icons::ICON_CHEVRON_RIGHT, font_icon_xs_, rc_ink());
+            if (!en) lv_obj_clear_flag(b, LV_OBJ_FLAG_CLICKABLE);
+            if (left && font_icon_xs_) r_icon(b, icons::ICON_CHEVRON_LEFT, font_icon_xs_, fg);
+            r_label(b, txt, f_sm(), fg);
+            if (!left && font_icon_xs_) r_icon(b, icons::ICON_CHEVRON_RIGHT, font_icon_xs_, fg);
             lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(delta)));
             lv_obj_add_event_cb(b, [](lv_event_t* e) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 int d = static_cast<int>(reinterpret_cast<intptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->jump_to_chapter(a->cur_chapter_ + d, 0);
+                const int tgt = a->cur_chapter_ + d;
+                if (tgt >= 0 && tgt < a->book_.chapter_count()) {
+                    a->jump_to_chapter(tgt, 0);
+                }
             }, LV_EVENT_CLICKED, this);
         };
         mk_ch_btn("Chapter", true, LV_ALIGN_LEFT_MID, -1);
@@ -192,7 +199,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 else v = std::min(44, v + 2);
                 fs_ref = static_cast<uint8_t>(v);
                 a->update_reader_hub_stepper_in_place(2, std::to_string(fs_ref));
-                if (pb) a->save_current_progress(); else a->mark_config_dirty();
+                if (pb) a->mark_progress_dirty(); else a->mark_config_dirty();
                 a->schedule_reader_repaginate(220);
             }
         };
@@ -459,7 +466,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_set_style_pad_row(body, 14, 0);
         lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_AUTO);
 
-        // Live 3-Zone Preview Card
+        // Live 3-Zone Preview Card (kept in reader_display_sheet_ for in-place updates)
         lv_obj_t* pcard = lv_obj_create(body);
         lv_obj_set_size(pcard, vw - 48, 152);
         lv_obj_add_style(pcard, &st_row_, 0);
@@ -468,38 +475,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         lv_obj_clear_flag(pcard, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_flex_flow(pcard, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_align(pcard, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-        if (cfg_.reader_status.has_top()) {
-            render_reader_status_line(pcard, cfg_.reader_status.top, true,
-                                      cfg_.reader_status.font_size == 1 ? 42 : 36, false);
-        } else {
-            lv_obj_t* sp = lv_obj_create(pcard);
-            lv_obj_set_size(sp, 10, 12);
-            lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_width(sp, 0, 0);
-        }
-
-        lv_obj_t* mid_lbl = r_label(pcard, cfg_.reader_status.show_all
-                                               ? "— Live Page Preview · Center Truly Aligned —"
-                                               : "All status bars hidden (Full-screen reading)",
-                                    f_xs(), rc_muted());
-        lv_obj_set_style_text_align(mid_lbl, LV_TEXT_ALIGN_CENTER, 0);
-
-        lv_obj_t* pbot = lv_obj_create(pcard);
-        lv_obj_set_size(pbot, vw - 52, LV_SIZE_CONTENT);
-        lv_obj_add_style(pbot, &st_flat_, 0);
-        lv_obj_clear_flag(pbot, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_flex_flow(pbot, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(pbot, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(pbot, 2, 0);
-        if (cfg_.reader_status.show_all && cfg_.reader_status.progress_line) {
-            ui::progress_bar(pbot, vw - 84, 5, cfg_.current_book_progress, 2,
-                             lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
-        }
-        if (cfg_.reader_status.has_footer()) {
-            render_reader_status_line(pbot, cfg_.reader_status.footer, false,
-                                      cfg_.reader_status.font_size == 1 ? 42 : 36, false);
-        }
+        reader_display_sheet_ = pcard;
 
         auto mk_pill_row = [&]() {
             lv_obj_t* r = lv_obj_create(body);
@@ -529,24 +505,28 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
 
         // Master Show / Hide + Progress Line row
         lv_obj_t* mr = mk_pill_row();
+        reader_disp_inc_[0] = mr;
         add_pill_btn(mr, "Show", cfg_.reader_status.show_all, 1, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->cfg_.reader_status.show_all = true;
-            a->reader_repaginate_keep_pos();
-            a->open_reader_modal(ReaderModal::StatusLines);
+            a->refresh_status_lines_modal_in_place();
+            a->mark_config_dirty();
+            a->schedule_reader_repaginate(180);
         });
         add_pill_btn(mr, "Hide all", !cfg_.reader_status.show_all, 0, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->cfg_.reader_status.show_all = false;
-            a->reader_repaginate_keep_pos();
-            a->open_reader_modal(ReaderModal::StatusLines);
+            a->refresh_status_lines_modal_in_place();
+            a->mark_config_dirty();
+            a->schedule_reader_repaginate(180);
         });
         add_pill_btn(mr, cfg_.reader_status.progress_line ? "Progress: On" : "Progress: Off",
                      cfg_.reader_status.progress_line, 2, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->cfg_.reader_status.progress_line = !a->cfg_.reader_status.progress_line;
-            a->reader_repaginate_keep_pos();
-            a->open_reader_modal(ReaderModal::StatusLines);
+            a->refresh_status_lines_modal_in_place();
+            a->mark_config_dirty();
+            a->schedule_reader_repaginate(180);
         });
 
         // Zone stepper builder (packs bar_idx [0=top,1=footer], zone [0..2], dir [0=-1,1=+1])
@@ -596,8 +576,9 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                         int d = (p & 1) ? +1 : -1;
                         auto& arr = (bi == 0) ? a->cfg_.reader_status.top : a->cfg_.reader_status.footer;
                         arr[static_cast<size_t>(z)] = StatusBarConfig::cycle_slot(arr[static_cast<size_t>(z)], d);
-                        a->reader_repaginate_keep_pos();
-                        a->open_reader_modal(ReaderModal::StatusLines);
+                        a->refresh_status_lines_modal_in_place();
+                        a->mark_config_dirty();
+                        a->schedule_reader_repaginate(180);
                     }, LV_EVENT_CLICKED, this);
                 };
 
@@ -606,6 +587,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                                        f_sm(), zones[static_cast<size_t>(zi)] == StatusSlot::None ? rc_muted() : rc_ink());
                 lv_obj_set_width(vl, 152);
                 lv_obj_set_style_text_align(vl, LV_TEXT_ALIGN_CENTER, 0);
+                reader_disp_val_[bar_idx * 3 + zi] = vl;
                 mk_zbtn(">", 1);
             }
         };
@@ -616,6 +598,7 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
         // Style (Icons & text / Icons / Text)
         r_label(body, "Style", f_xs(), rc_muted());
         lv_obj_t* str = mk_pill_row();
+        reader_disp_inc_[1] = str;
         const char* st_names[] = {"Icons & text", "Icons only", "Text only"};
         for (int si = 0; si < 3; ++si) {
             add_pill_btn(str, st_names[si], cfg_.reader_status.style == si, static_cast<uintptr_t>(si),
@@ -623,29 +606,105 @@ void AvocadoApp::build_reader_modal_hub(ReaderModal modal, int vw, int vh) {
                 auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
                 a->cfg_.reader_status.style = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(
                     lv_obj_get_user_data(static_cast<lv_obj_t*>(lv_event_get_target(e)))));
-                a->reader_refresh_page_only();
-                a->open_reader_modal(ReaderModal::StatusLines);
+                a->refresh_status_lines_modal_in_place();
+                a->mark_config_dirty();
+                a->schedule_reader_page_refresh(120);
             });
         }
 
         // Font size (Small / Medium)
         r_label(body, "Size", f_xs(), rc_muted());
         lv_obj_t* fsr = mk_pill_row();
+        reader_disp_inc_[2] = fsr;
         add_pill_btn(fsr, "Small", cfg_.reader_status.font_size == 0, 0, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->cfg_.reader_status.font_size = 0;
-            a->reader_repaginate_keep_pos();
-            a->open_reader_modal(ReaderModal::StatusLines);
+            a->refresh_status_lines_modal_in_place();
+            a->mark_config_dirty();
+            a->schedule_reader_repaginate(180);
         });
         add_pill_btn(fsr, "Medium", cfg_.reader_status.font_size == 1, 1, [](lv_event_t* e) {
             auto* a = static_cast<AvocadoApp*>(lv_event_get_user_data(e));
             a->cfg_.reader_status.font_size = 1;
-            a->reader_repaginate_keep_pos();
-            a->open_reader_modal(ReaderModal::StatusLines);
+            a->refresh_status_lines_modal_in_place();
+            a->mark_config_dirty();
+            a->schedule_reader_repaginate(180);
         });
+        refresh_status_lines_modal_in_place();
         return;
     }
 
+}
+
+void AvocadoApp::refresh_status_lines_modal_in_place() {
+    if (reader_modal_ != ReaderModal::StatusLines) return;
+    if (reader_display_sheet_) {
+        const int vw = reader_view_w();
+        lv_obj_clean(reader_display_sheet_);
+        if (cfg_.reader_status.has_top()) {
+            render_reader_status_line(reader_display_sheet_, cfg_.reader_status.top, true,
+                                      cfg_.reader_status.font_size == 1 ? 42 : 36, false);
+        } else {
+            lv_obj_t* sp = lv_obj_create(reader_display_sheet_);
+            lv_obj_set_size(sp, 10, 12);
+            lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(sp, 0, 0);
+        }
+
+        lv_obj_t* mid_lbl = r_label(reader_display_sheet_, cfg_.reader_status.show_all
+                                                               ? "— Live Page Preview · Center Truly Aligned —"
+                                                               : "All status bars hidden (Full-screen reading)",
+                                    f_xs(), rc_muted());
+        lv_obj_set_style_text_align(mid_lbl, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t* pbot = lv_obj_create(reader_display_sheet_);
+        lv_obj_set_size(pbot, vw - 52, LV_SIZE_CONTENT);
+        lv_obj_add_style(pbot, &st_flat_, 0);
+        lv_obj_clear_flag(pbot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_flex_flow(pbot, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(pbot, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(pbot, 2, 0);
+        if (cfg_.reader_status.show_all && cfg_.reader_status.progress_line) {
+            ui::progress_bar(pbot, vw - 84, 5, cfg_.current_book_progress, 2,
+                             lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
+        }
+        if (cfg_.reader_status.has_footer()) {
+            render_reader_status_line(pbot, cfg_.reader_status.footer, false,
+                                      cfg_.reader_status.font_size == 1 ? 42 : 36, false);
+        }
+    }
+    if (reader_disp_inc_[0] && lv_obj_get_child_count(reader_disp_inc_[0]) >= 3) {
+        apply_pill_btn_active(lv_obj_get_child(reader_disp_inc_[0], 0), cfg_.reader_status.show_all);
+        apply_pill_btn_active(lv_obj_get_child(reader_disp_inc_[0], 1), !cfg_.reader_status.show_all);
+        lv_obj_t* pb_btn = lv_obj_get_child(reader_disp_inc_[0], 2);
+        if (pb_btn && lv_obj_get_child_count(pb_btn) > 0) {
+            lv_label_set_text(lv_obj_get_child(pb_btn, 0),
+                              cfg_.reader_status.progress_line ? "Progress: On" : "Progress: Off");
+        }
+        apply_pill_btn_active(pb_btn, cfg_.reader_status.progress_line);
+    }
+    for (int bi = 0; bi < 2; ++bi) {
+        const auto& arr = (bi == 0) ? cfg_.reader_status.top : cfg_.reader_status.footer;
+        for (int zi = 0; zi < 3; ++zi) {
+            lv_obj_t* vl = reader_disp_val_[bi * 3 + zi];
+            if (!vl) continue;
+            const StatusSlot sl = arr[static_cast<size_t>(zi)];
+            lv_label_set_text(vl, StatusBarConfig::slot_name(sl));
+            lv_obj_set_style_text_color(vl, sl == StatusSlot::None ? rc_muted() : rc_ink(), 0);
+        }
+    }
+    if (reader_disp_inc_[1]) {
+        const uint32_t cnt = lv_obj_get_child_count(reader_disp_inc_[1]);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            apply_pill_btn_active(lv_obj_get_child(reader_disp_inc_[1], i), cfg_.reader_status.style == i);
+        }
+    }
+    if (reader_disp_inc_[2]) {
+        const uint32_t cnt = lv_obj_get_child_count(reader_disp_inc_[2]);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            apply_pill_btn_active(lv_obj_get_child(reader_disp_inc_[2], i), cfg_.reader_status.font_size == i);
+        }
+    }
 }
 
 }  // namespace avocado

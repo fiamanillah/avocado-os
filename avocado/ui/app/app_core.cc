@@ -218,6 +218,7 @@ void AvocadoApp::save_config_now() {
 }
 
 void AvocadoApp::finish_wake_from_sleep(bool restore_frontlight) {
+    ScopedCpuWorkBoost cpu_boost(hal_);
     sleep_entered_ms_ = 0;
     const bool was_sd_parked = sleep_sd_parked_;
     if (sleep_hw_entered_ || sleep_sd_parked_) {
@@ -285,6 +286,11 @@ void AvocadoApp::mark_config_dirty() {
     sync_companion_cfg_snapshot();
     config_dirty_ = true;
     config_dirty_ms_ = last_tick_ms_;
+}
+
+void AvocadoApp::mark_progress_dirty() {
+    progress_dirty_ = true;
+    progress_dirty_ms_ = last_tick_ms_;
 }
 
 void AvocadoApp::flush_pending_saves(bool force) {
@@ -422,9 +428,13 @@ void AvocadoApp::init() {
     std::error_code ec;
     if (cfg_.current_book_path.empty() || !fs::exists(cfg_.current_book_path, ec)) {
         if (!cached_library_books_.empty()) {
-            auto meta = library_index_.get_or_probe(cached_library_books_[0].full_path,
-                                                    cached_library_books_[0].size_bytes,
-                                                    cached_library_books_[0].mtime_sec);
+            BookMeta meta;
+            {
+                std::lock_guard<std::mutex> clk(companion_mu_);
+                meta = library_index_.get_or_probe(cached_library_books_[0].full_path,
+                                                   cached_library_books_[0].size_bytes,
+                                                   cached_library_books_[0].mtime_sec);
+            }
             cfg_.current_book_path = meta.path;
             cfg_.current_book_title = meta.title;
             cfg_.current_book_author = meta.author;
@@ -681,43 +691,60 @@ void AvocadoApp::tick(uint32_t now_ms) {
             sd_park_retry_ms_ = 0;
             sleep_sd_parked_ = true;
         }
-        uint32_t chunk_ms = 3600000u;  // 1h max standby slice (zero needless 5-min wakeups all night)
-        if (cfg_.scheduled_sync_enabled) {
-            const auto t = hal_.get_time();
-            int cur_s = t.hour * 3600 + t.minute * 60 + t.second;
-            int tgt_s = cfg_.scheduled_sync_hour * 3600 + cfg_.scheduled_sync_min * 60;
-            int delta_s = tgt_s - cur_s;
-            if (delta_s <= 0) delta_s += 86400;
-            chunk_ms = std::min<uint32_t>(chunk_ms, static_cast<uint32_t>(std::max(1, delta_s)) * 1000u);
-        }
-        if (cfg_.poweroff_timeout_min >= 5) {
-            const uint64_t limit_ms = static_cast<uint64_t>(cfg_.poweroff_timeout_min) * 60000ull;
-            const uint64_t elapsed_ms = static_cast<uint64_t>(now_ms - sleep_entered_ms_);
-            if (elapsed_ms < limit_ms) {
-                const uint64_t rem = limit_ms - elapsed_ms;
-                chunk_ms = static_cast<uint32_t>(std::min<uint64_t>(rem, static_cast<uint64_t>(chunk_ms)));
-            } else {
-                chunk_ms = 1000u;
+        for (int sleep_step_iter = 0; sleep_step_iter < 24; ++sleep_step_iter) {
+            uint32_t chunk_ms = 3600000u;  // 1h max standby slice (zero needless 5-min wakeups all night)
+            if (cfg_.scheduled_sync_enabled) {
+                const auto t = hal_.get_time();
+                int cur_s = t.hour * 3600 + t.minute * 60 + t.second;
+                int tgt_s = cfg_.scheduled_sync_hour * 3600 + cfg_.scheduled_sync_min * 60;
+                int delta_s = tgt_s - cur_s;
+                if (delta_s <= 0) delta_s += 86400;
+                chunk_ms = std::min<uint32_t>(chunk_ms, static_cast<uint32_t>(std::max(1, delta_s)) * 1000u);
             }
-        }
-        const StandbyWakeReason wr = hal_.standby_sleep_step(chunk_ms);
-        if (wr == StandbyWakeReason::Key) {
-            last_activity_ms_ = last_tick_ms_;
-            sleep_toggle_guard_ms_ = 0;  // ensure wake executes immediately
-            execute_key_action(KeyAction::SleepWake);
-            return;
-        }
-        if (cfg_.scheduled_sync_enabled &&
-            (wr == StandbyWakeReason::RtcAlarm || wr == StandbyWakeReason::Timer)) {
-            const auto dt = hal_.get_time();
-            const std::string ymd = ReadingStatsStore::date_key(dt.year, dt.month, dt.day);
-            const bool in_window = (wr == StandbyWakeReason::RtcAlarm) ||
-                                   (dt.hour == cfg_.scheduled_sync_hour &&
-                                    std::abs(dt.minute - cfg_.scheduled_sync_min) <= 2);
-            if (in_window && last_scheduled_sync_ymd_ != ymd) {
-                last_scheduled_sync_ymd_ = ymd;
-                run_scheduled_rtc_sync();
+            if (cfg_.poweroff_timeout_min >= 5) {
+                const uint64_t limit_ms = static_cast<uint64_t>(cfg_.poweroff_timeout_min) * 60000ull;
+                const uint64_t elapsed_ms = static_cast<uint64_t>(now_ms - sleep_entered_ms_);
+                if (elapsed_ms < limit_ms) {
+                    const uint64_t rem = limit_ms - elapsed_ms;
+                    chunk_ms = static_cast<uint32_t>(std::min<uint64_t>(rem, static_cast<uint64_t>(chunk_ms)));
+                } else {
+                    chunk_ms = 1000u;
+                }
             }
+            const StandbyWakeReason wr = hal_.standby_sleep_step(chunk_ms);
+            if (wr == StandbyWakeReason::Key) {
+                last_activity_ms_ = last_tick_ms_;
+                sleep_toggle_guard_ms_ = 0;  // ensure wake executes immediately
+                execute_key_action(KeyAction::SleepWake);
+                return;
+            }
+            if (wr == StandbyWakeReason::Timer) {
+                now_ms += chunk_ms;
+                last_tick_ms_ = now_ms;
+            }
+            if (cfg_.scheduled_sync_enabled &&
+                (wr == StandbyWakeReason::RtcAlarm || wr == StandbyWakeReason::Timer)) {
+                const auto dt = hal_.get_time();
+                const std::string ymd = ReadingStatsStore::date_key(dt.year, dt.month, dt.day);
+                const bool in_window = (wr == StandbyWakeReason::RtcAlarm) ||
+                                       (dt.hour == cfg_.scheduled_sync_hour &&
+                                        std::abs(dt.minute - cfg_.scheduled_sync_min) <= 2);
+                if (in_window && last_scheduled_sync_ymd_ != ymd) {
+                    last_scheduled_sync_ymd_ = ymd;
+                    run_scheduled_rtc_sync();
+                }
+            }
+            if (wr != StandbyWakeReason::Timer) break;
+            if (cfg_.poweroff_timeout_min >= 5) {
+                const uint64_t limit_ms = static_cast<uint64_t>(cfg_.poweroff_timeout_min) * 60000ull;
+                if (static_cast<uint64_t>(now_ms - sleep_entered_ms_) >= limit_ms &&
+                    !hal_.get_battery().charging) {
+                    log_event("power", "Auto Power-Off timeout reached during Sleep -> powering off");
+                    begin_power_off();
+                    return;
+                }
+            }
+            if (hal_.input_pending() || is_usb_msc_active() || audio_player_.state().playing) break;
         }
     }
 
@@ -812,12 +839,14 @@ void AvocadoApp::tick(uint32_t now_ms) {
             }
         }
     }
-    if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty() && !hal_.epd_busy() &&
-        PluginLvglHost::instance().next_tick_wait_ms() < 60000u &&
-        (last_plugin_tick_ms_ == 0 || now_ms < last_plugin_tick_ms_ ||
-         (now_ms - last_plugin_tick_ms_) >= 250u)) {
-        last_plugin_tick_ms_ = now_ms;
-        hal_.tick_plugin();
+    if (screen_ == ScreenId::Calculator && !active_plugin_id_.empty() && !hal_.epd_busy()) {
+        const uint32_t plugin_wait = PluginLvglHost::instance().next_tick_wait_ms();
+        if (plugin_wait < 60000u &&
+            (last_plugin_tick_ms_ == 0 || now_ms < last_plugin_tick_ms_ ||
+             (now_ms - last_plugin_tick_ms_) >= plugin_wait)) {
+            last_plugin_tick_ms_ = now_ms;
+            hal_.tick_plugin();
+        }
     }
     // Real-time battery & charger refresh every 60s while awake (including Reader so footer % stays fresh)
     if (screen_ != ScreenId::Sleep && !hal_.epd_busy() &&
@@ -1001,10 +1030,11 @@ void AvocadoApp::tick(uint32_t now_ms) {
     // Fills all 4 adjacent pages inside the post-turn 320 MHz burst, then lets CPU drop to 40-53 MHz idle.
     if (screen_ == ScreenId::Reader && book_.is_open() && !hal_.epd_busy() && !hal_.input_pending() &&
         reader_modal_ == ReaderModal::None && !reader_selection_active() && !reader_highlight_mode_ &&
-        (now_ms - reader_last_turn_ms_) >= 80u) {
+        (now_ms - reader_last_turn_ms_) >= 80u && reader_has_pending_cache_work()) {
+        ScopedCpuWorkBoost cpu_boost(hal_);
         auto finish_chapter_pagination_check = [&]() {
             if (renderer_.pagination_complete()) {
-                chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+                set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
                 pidx_dirty_ = true;
                 update_current_progress_in_memory();
                 if (reader_foot_bar_ && reader_modal_ == ReaderModal::None) {
@@ -1012,14 +1042,16 @@ void AvocadoApp::tick(uint32_t now_ms) {
                 }
             }
         };
-        auto should_yield = [this]() { return hal_.input_pending(); };
+        auto should_yield = [](void* ctx) -> bool {
+            return static_cast<Hal*>(ctx)->input_pending();
+        };
         const bool recent_input =
             (last_activity_ms_ > 0 && now_ms >= last_activity_ms_ && (now_ms - last_activity_ms_) < 1200u) ||
             (reader_last_turn_ms_ > 0 && now_ms >= reader_last_turn_ms_ && (now_ms - reader_last_turn_ms_) < 800u);
         // 1) Ensure cur_page_ + 2 exists so +1 and +2 can be pre-rendered immediately even in long chapters.
         if (!renderer_.pagination_complete() &&
             static_cast<int>(cur_pages_.size()) <= cur_page_ + 2) {
-            renderer_.paginate_step(cur_pages_, 1, should_yield);
+            renderer_.paginate_step(cur_pages_, 1, should_yield, &hal_);
             finish_chapter_pagination_check();
         } else {
             const int n_pages = static_cast<int>(cur_pages_.size());
@@ -1028,7 +1060,6 @@ void AvocadoApp::tick(uint32_t now_ms) {
             for (int off : kOffsets) {
                 const int tp = cur_page_ + off;
                 if (tp < 0 || tp >= n_pages) continue;
-                if (page_has_highlights(cur_chapter_, tp, &cur_pages_[static_cast<size_t>(tp)], &cur_paragraphs_)) continue;
                 if (find_page_cache_slot(cur_chapter_, tp) < 0) {
                     target_pg = tp;
                     break;
@@ -1038,15 +1069,24 @@ void AvocadoApp::tick(uint32_t now_ms) {
                 // Pick an empty slot or evict the slot farthest from cur_page_ (keep preloaded next-chapter p0 if near end).
                 const bool keep_next_ch_p0 = (cur_page_ + 3 >= n_pages || n_pages <= 4);
                 const int victim = find_page_cache_victim(cur_chapter_, keep_next_ch_p0);
-                if (victim >= 0 &&
-                    renderer_.render_page_to_buffer(cur_pages_[static_cast<size_t>(target_pg)],
-                                                    page_cache_[victim].pixels, page_cache_[victim].words)) {
-                    page_cache_[victim].chapter = cur_chapter_;
-                    page_cache_[victim].page = target_pg;
+                if (victim >= 0) {
+                    std::unordered_set<int> hl_lines;
+                    std::vector<std::pair<int, int>> hl_word_ranges;
+                    collect_page_highlights(cur_chapter_, target_pg,
+                                            &cur_pages_[static_cast<size_t>(target_pg)],
+                                            &cur_paragraphs_, hl_word_ranges, hl_lines);
+                    if (renderer_.render_page_to_buffer(
+                            cur_pages_[static_cast<size_t>(target_pg)],
+                            page_cache_[victim].pixels, page_cache_[victim].words,
+                            hl_lines.empty() ? nullptr : &hl_lines,
+                            hl_word_ranges.empty() ? nullptr : &hl_word_ranges)) {
+                        page_cache_[victim].chapter = cur_chapter_;
+                        page_cache_[victim].page = target_pg;
+                    }
                 }
             } else if (!renderer_.pagination_complete()) {
                 // 3) All nearby pages cached: finish paginating the current chapter incrementally.
-                renderer_.paginate_step(cur_pages_, recent_input ? 1 : 2, should_yield);
+                renderer_.paginate_step(cur_pages_, recent_input ? 1 : 2, should_yield, &hal_);
                 finish_chapter_pagination_check();
             } else if ((cur_page_ + 3 >= n_pages || n_pages <= 4) &&
                        cur_chapter_ + 1 < book_.chapter_count()) {
@@ -1070,14 +1110,21 @@ void AvocadoApp::tick(uint32_t now_ms) {
                         preloaded_chapter_pages_.clear();
                     }
                 } else if (!preloaded_chapter_pages_.empty() &&
-                           find_page_cache_slot(next_ch, 0) < 0 &&
-                           !page_has_highlights(next_ch, 0, &preloaded_chapter_pages_[0], &preloaded_chapter_paras_)) {
+                           find_page_cache_slot(next_ch, 0) < 0) {
                     const int victim = find_page_cache_victim(cur_chapter_, false);
-                    if (victim >= 0 &&
-                        renderer_.render_page_to_buffer(preloaded_chapter_pages_[0],
-                                                        page_cache_[victim].pixels, page_cache_[victim].words)) {
-                        page_cache_[victim].chapter = next_ch;
-                        page_cache_[victim].page = 0;
+                    if (victim >= 0) {
+                        std::unordered_set<int> hl_lines;
+                        std::vector<std::pair<int, int>> hl_word_ranges;
+                        collect_page_highlights(next_ch, 0, &preloaded_chapter_pages_[0],
+                                                &preloaded_chapter_paras_, hl_word_ranges, hl_lines);
+                        if (renderer_.render_page_to_buffer(
+                                preloaded_chapter_pages_[0],
+                                page_cache_[victim].pixels, page_cache_[victim].words,
+                                hl_lines.empty() ? nullptr : &hl_lines,
+                                hl_word_ranges.empty() ? nullptr : &hl_word_ranges)) {
+                            page_cache_[victim].chapter = next_ch;
+                            page_cache_[victim].page = 0;
+                        }
                     }
                 }
             }
@@ -1134,9 +1181,7 @@ uint32_t AvocadoApp::suggested_idle_ms() const {
         recorder_.state() != RecorderState::Idle ||
         reader_repaginate_pending_ || reader_refresh_only_pending_ ||
         cover_ready || library_retry_render_ ||
-        transfer_start_pending_ ||
-        (last_activity_ms_ > 0 && last_tick_ms_ >= last_activity_ms_ &&
-         (last_tick_ms_ - last_activity_ms_) < 350u)) {
+        transfer_start_pending_) {
         return 10u;
     }
     if (!pending_covers_.empty()) return 45u;

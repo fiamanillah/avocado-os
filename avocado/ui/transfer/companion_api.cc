@@ -132,15 +132,6 @@ bool valid_kosync_url_input(const std::string& raw) {
 
 }  // namespace
 
-std::string AvocadoApp::build_web_status_json() {
-    auto bat = hal_.get_battery();
-    auto st = stats_store_.summarize(hal_.get_time(), cfg_.daily_goal_min);
-    size_t books_cnt = !library_index_.entries().empty() ? library_index_.entries().size()
-                                                         : cached_library_books_.size();
-    return build_companion_status_prefix(bat, st, is_power_saver(), books_cnt,
-                                         cached_audio_count_, precache_jobs_.size());
-}
-
 void AvocadoApp::refresh_sync_digests_locked() {
     std::vector<uint64_t> book_hashes;
     book_hashes.reserve(cached_library_books_.size());

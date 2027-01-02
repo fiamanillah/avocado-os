@@ -190,10 +190,14 @@ void AvocadoApp::render_sleep() {
             make_ui_text(card, cfg_.current_book_title.c_str(), f_md(), ui::ink(),
                          cw, 1, LV_TEXT_ALIGN_CENTER);
 
+            size_t n_books = 0;
+            {
+                std::lock_guard<std::mutex> clk(companion_mu_);
+                n_books = library_index_.entries().size();
+            }
             char sbuf[96];
-            std::snprintf(sbuf, sizeof(sbuf), "%u%% complete  ·  %u books in library",
-                          cfg_.current_book_progress,
-                          static_cast<unsigned>(library_index_.entries().size()));
+            std::snprintf(sbuf, sizeof(sbuf), "%u%% complete  ·  %zu books in library",
+                          cfg_.current_book_progress, n_books);
             ui::label(card, sbuf, f_xs(), ui::muted());
         } else {
             // Style 3 (or fallback): Minimal Avocado + Serene Editorial Clock

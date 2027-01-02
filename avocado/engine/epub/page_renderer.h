@@ -118,7 +118,7 @@ public:
                         std::vector<RenderedPage>& out_pages,
                         int target_page = 0);
     bool paginate_step(std::vector<RenderedPage>& out_pages, int max_pages = 2,
-                       const std::function<bool()>& should_yield = {});
+                       bool (*should_yield)(void*) = nullptr, void* yield_ctx = nullptr);
     void paginate_to_end(std::vector<RenderedPage>& out_pages);
     bool pagination_complete() const;
     // Pre-paginates the opening page(s) of an upcoming chapter without disturbing active chapter pagination.
@@ -140,7 +140,9 @@ public:
                                       int sel_start_word = -1, int sel_end_word = -1,
                                       const std::vector<std::pair<int, int>>* highlighted_word_ranges = nullptr);
     bool render_page_to_buffer(const RenderedPage& page, std::vector<uint8_t>& dst_pixels,
-                               std::vector<WordBox>& out_words);
+                               std::vector<WordBox>& out_words,
+                               const std::unordered_set<int>* highlighted_lines = nullptr,
+                               const std::vector<std::pair<int, int>>* highlighted_word_ranges = nullptr);
     const lv_image_dsc_t* swap_prerendered_buffer(std::vector<uint8_t>& src_pixels);
 
     int width() const { return style_.width; }

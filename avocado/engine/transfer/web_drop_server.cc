@@ -18,12 +18,13 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <random>
 #include <vector>
 
 #ifdef AVOCADO_TARGET_ESP32S31
 #include <esp_random.h>
 #include "infra/tasks/task_create.h"
+#else
+#include <sys/random.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -41,14 +42,22 @@ using web_drop::kDropHtml;
 #endif
 using web_drop::kLoginHtml;
 
-std::string generate_pairing_token() {
+uint32_t next_random_u32() {
     uint32_t v = 0;
 #ifdef AVOCADO_TARGET_ESP32S31
     esp_fill_random(&v, sizeof(v));
 #else
-    std::random_device rd;
-    v = rd();
+    if (::getentropy(&v, sizeof(v)) != 0) {
+        v = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^
+            (static_cast<uint64_t>(::getpid()) << 16));
+    }
 #endif
+    return v;
+}
+
+std::string generate_pairing_token() {
+    const uint32_t v = next_random_u32();
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(v % 1000000u));
     return buf;
@@ -92,6 +101,21 @@ std::string header_value(const std::string& headers, const char* lower_name) {
         pos = eol + 2;
     }
     return "";
+}
+
+bool parse_content_length(const std::string& headers, uint64_t& out_len, bool allow_empty) {
+    const std::string cl_s = header_value(headers, "content-length");
+    if (cl_s.empty()) {
+        out_len = 0;
+        return allow_empty;
+    }
+    if (cl_s[0] < '0' || cl_s[0] > '9') return false;
+    char* end = nullptr;
+    errno = 0;
+    const uint64_t v = std::strtoull(cl_s.c_str(), &end, 10);
+    if (end == cl_s.c_str() || *end != '\0' || errno == ERANGE) return false;
+    out_len = v;
+    return true;
 }
 
 std::string cookie_value(const std::string& cookie_hdr, const char* key) {
@@ -235,13 +259,7 @@ bool WebDropServer::has_session_pin(const std::string& tok) const {
 std::string WebDropServer::mint_device_token() {
     char buf[33];
     for (int i = 0; i < 4; ++i) {
-        uint32_t v = 0;
-#ifdef AVOCADO_TARGET_ESP32S31
-        esp_fill_random(&v, sizeof(v));
-#else
-        std::random_device rd;
-        v = rd();
-#endif
+        const uint32_t v = next_random_u32();
         std::snprintf(buf + i * 8, 9, "%08x", static_cast<unsigned>(v));
     }
     buf[32] = '\0';
@@ -282,7 +300,7 @@ bool WebDropServer::start(const std::string& sd_root, uint16_t port,
     auth_token_ = require_auth ? generate_pairing_token() : "";
     {
         std::lock_guard<std::mutex> alk(auth_mu_);
-        auth_clients_.clear();
+        for (auto& c : auth_clients_) c = ClientAuthState{};
     }
     on_cfg_ = std::move(on_cfg);
     on_upload_ = std::move(on_upload);
@@ -491,32 +509,46 @@ bool WebDropServer::check_auth_or_limit(int fd, const std::string& headers, cons
         std::chrono::steady_clock::now().time_since_epoch()).count();
     {
         std::lock_guard<std::mutex> alk(auth_mu_);
-        auto it = auth_clients_.find(peer_ip);
-        if (it != auth_clients_.end() && now_ms < it->second.lockout_until_ms) {
-            send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
-            return false;
+        for (const auto& c : auth_clients_) {
+            if (c.used && c.ip == peer_ip && now_ms < c.lockout_until_ms) {
+                send_response(fd, 429, "Too Many Requests", "text/plain", "Too many failed pairing attempts");
+                return false;
+            }
         }
     }
     if (is_authorized(headers, target, html_login)) {
         std::lock_guard<std::mutex> alk(auth_mu_);
-        auth_clients_.erase(peer_ip);
+        for (auto& c : auth_clients_) {
+            if (c.used && c.ip == peer_ip) c = ClientAuthState{};
+        }
         return true;
     }
     {
         std::lock_guard<std::mutex> alk(auth_mu_);
-        if (auth_clients_.size() > 16) {
-            for (auto it = auth_clients_.begin(); it != auth_clients_.end();) {
-                if (now_ms - it->second.last_seen_ms > 120000) it = auth_clients_.erase(it);
-                else ++it;
+        ClientAuthState* slot = nullptr;
+        ClientAuthState* oldest = &auth_clients_[0];
+        for (auto& c : auth_clients_) {
+            if (c.used && c.ip == peer_ip) {
+                slot = &c;
+                break;
             }
-            if (auth_clients_.size() > 16) auth_clients_.clear();
+            if (!c.used || (now_ms - c.last_seen_ms > 120000)) {
+                c.used = false;
+                if (!slot) slot = &c;
+            }
+            if (c.last_seen_ms < oldest->last_seen_ms) oldest = &c;
         }
-        auto& st = auth_clients_[peer_ip];
-        st.last_seen_ms = now_ms;
-        st.fails += 1;
-        if (st.fails >= 5) {
-            const int shift = std::min(st.fails - 5, 6);  // 1s -> 2s -> 4s ... -> 64s per client IP
-            st.lockout_until_ms = now_ms + (1000LL << shift);
+        if (!slot) {
+            slot = oldest;
+            *slot = ClientAuthState{};
+        }
+        slot->ip = peer_ip;
+        slot->used = true;
+        slot->last_seen_ms = now_ms;
+        slot->fails += 1;
+        if (slot->fails >= 5) {
+            const int shift = std::min(slot->fails - 5, 6);  // 1s -> 2s -> 4s ... -> 64s per client IP
+            slot->lockout_until_ms = now_ms + (1000LL << shift);
         }
     }
     if (html_login) {
@@ -616,12 +648,13 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
           query_param(target, "root") == "books"))) {
         std::string req_body = body_head;
         if (method == "POST" || method == "PUT") {
-            const std::string cl_s = header_value(headers, "content-length");
-            const size_t content_len = cl_s.empty() ? 0u : std::strtoull(cl_s.c_str(), nullptr, 10);
-            if (content_len > 512u * 1024u) {
+            uint64_t cl_u64 = 0;
+            const bool cl_ok = parse_content_length(headers, cl_u64, /*allow_empty=*/true);
+            if (!cl_ok || cl_u64 > 512ULL * 1024ULL) {
                 send_response(fd, 413, "Payload Too Large", "text/plain", "API body too large");
                 return;
             }
+            const size_t content_len = static_cast<size_t>(cl_u64);
             if (req_body.size() > content_len) req_body.resize(content_len);
             if (content_len > req_body.size()) {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
@@ -676,6 +709,14 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
         std::string out_ctype = "application/json";
         std::string out_body;
         if (on_api_(method, target, req_body, out_code, out_ctype, out_body)) {
+            if (out_code >= 200 && out_code < 300 &&
+                (target.rfind("/api/fs/move", 0) == 0 || target.rfind("/api/fs/delete", 0) == 0)) {
+                const std::string rt = query_param(target, "root");
+                if (!rt.empty()) {
+                    std::lock_guard<std::mutex> flk(folders_mu_);
+                    folder_cache_.erase(rt);
+                }
+            }
             send_response(fd, out_code, http_status_phrase(out_code), out_ctype.c_str(), out_body, nullptr, &running_);
             return;
         }
@@ -944,6 +985,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot read file");
             return;
         }
+        (void)std::setvbuf(fp_dl, nullptr, _IOFBF, 16384);
         std::string dl_name = sanitize_filename(fp.filename().string());
         std::string ext = lower_ext(dl_name);
         const char* ctype = "application/octet-stream";
@@ -957,11 +999,11 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
            .fmt("\"\r\nContent-Length: %llu\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                 static_cast<unsigned long long>(fsz));
         send_all(fd, hdr.str().data(), hdr.str().size(), &running_);
-        char chunk[4096];
+        std::vector<char> chunk(16384);
         while (running_.load(std::memory_order_acquire)) {
-            const size_t n = std::fread(chunk, 1, sizeof(chunk), fp_dl);
-            if (n > 0 && !send_all(fd, chunk, n, &running_)) break;
-            if (n < sizeof(chunk)) break;
+            const size_t n = std::fread(chunk.data(), 1, chunk.size(), fp_dl);
+            if (n > 0 && !send_all(fd, chunk.data(), n, &running_)) break;
+            if (n < chunk.size()) break;
         }
         std::fclose(fp_dl);
         return;
@@ -1011,13 +1053,13 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
             return;
         }
 
-        // Parse Content-Length strictly from header line start
-        const std::string cl_s = header_value(headers, "content-length");
-        const size_t content_len = cl_s.empty() ? 0u : std::strtoull(cl_s.c_str(), nullptr, 10);
-        if (content_len == 0 || content_len > 64u * 1024u * 1024u) {
+        uint64_t cl_u64 = 0;
+        const bool cl_ok = parse_content_length(headers, cl_u64, /*allow_empty=*/false);
+        if (!cl_ok || cl_u64 == 0 || cl_u64 > 64ULL * 1024ULL * 1024ULL) {
             send_response(fd, 413, "Payload Too Large", "text/plain", "Invalid size");
             return;
         }
+        const size_t content_len = static_cast<size_t>(cl_u64);
 
         std::error_code ec;
         std::string dir = sd_root_ + "/" + dest + (subdir.empty() ? "" : ("/" + subdir));
@@ -1033,6 +1075,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot write file");
                 return;
             }
+            (void)std::setvbuf(out, nullptr, _IOFBF, 16384);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             const bool ok_body = read_body_with_deadline(
                 fd, buf, content_len, deadline, body_head,
@@ -1078,14 +1121,15 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
     }
 
     if (method == "POST" && target.rfind("/api/ota", 0) == 0) {
-        const std::string cl_s = header_value(headers, "content-length");
-        const size_t content_len = cl_s.empty() ? 0u : std::strtoull(cl_s.c_str(), nullptr, 10);
-        constexpr size_t kMaxOtaBytes = 5u * 1024u * 1024u;  // Matches 16m.csv ota_0 / ota_1
-        if (content_len < 64u || content_len > kMaxOtaBytes) {
+        constexpr uint64_t kMaxOtaBytes = 5ULL * 1024ULL * 1024ULL;  // Matches 16m.csv ota_0 / ota_1
+        uint64_t cl_u64 = 0;
+        const bool cl_ok = parse_content_length(headers, cl_u64, /*allow_empty=*/false);
+        if (!cl_ok || cl_u64 < 64ULL || cl_u64 > kMaxOtaBytes) {
             send_response(fd, 413, "Payload Too Large", "text/plain",
                           "Firmware image must be between 64 B and 5 MB");
             return;
         }
+        const size_t content_len = static_cast<size_t>(cl_u64);
         std::error_code ec;
         std::string ota_dir = sd_root_ + "/metalio/e-ink/temp";
         fs::create_directories(ota_dir, ec);
@@ -1101,6 +1145,7 @@ void WebDropServer::handle_client(int fd, std::string& buf) {
                 send_response(fd, 500, "Internal Server Error", "text/plain", "Cannot write OTA staging file");
                 return;
             }
+            (void)std::setvbuf(out, nullptr, _IOFBF, 16384);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
             const bool ok_body = read_body_with_deadline(
                 fd, buf, content_len, deadline, body_head,

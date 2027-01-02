@@ -171,10 +171,6 @@ void EspHal::set_rtc_sync_alarm(bool enabled, uint8_t hour, uint8_t minute) {
     }
 }
 
-bool EspHal::consume_rtc_alarm_fired() {
-    return rtc_alarm_fired_.exchange(false, std::memory_order_acq_rel);
-}
-
 void EspHal::maybe_trigger_auto_ntp_sync() {
     if (!ntp_auto_sync_.load(std::memory_order_acquire) ||
         !WifiStation::GetInstance().IsConnected() || !TimeServiceAutoTimeEnabled()) {
@@ -198,7 +194,7 @@ void EspHal::maybe_trigger_auto_ntp_sync() {
         }
         vTaskDelete(nullptr);
     }, "avocado_ntp", 6144, nullptr, 3, nullptr, 0, 0);
-    if (!spawned) {
+    if (spawned != pdPASS) {
         ntp_sync_in_flight_.store(false, std::memory_order_release);
     }
 }
@@ -240,8 +236,10 @@ BatteryState EspHal::get_battery() const {
     const bool fail_backoff = (last_bat_fail_us_ != 0 && (now_us - last_bat_fail_us_) < 5000000LL);
     if (!cache_fresh && !fail_backoff) {
         BatteryState b{};
-    b.gauge_model = cached_bat_.gauge_model;
-        int lvl = b.percent;
+        b.percent = 0;
+        b.millivolts = 0;
+        b.gauge_model = cached_bat_.gauge_model;
+        int lvl = 0;
         bool chg = false, dis = false;
         BatteryGauge::Sample sample{};
         auto& gauge = BatteryGauge::GetInstance();
@@ -261,7 +259,7 @@ BatteryState EspHal::get_battery() const {
             b.percent = static_cast<uint8_t>(std::clamp(lvl, 0, 100));
         }
         if (const char* mdl = gauge.GetModelName()) b.gauge_model = mdl;
-        if (b.current_ma == 0 && gauge.IsReady()) {
+        if (!gauge_ok && b.current_ma == 0 && gauge.IsReady()) {
             int16_t ma = 0;
             if (gauge.ReadCurrentMa(ma)) b.current_ma = ma;
         }
@@ -334,12 +332,17 @@ void EspHal::enter_sleep() {
 }
 
 void EspHal::exit_sleep() {
+    (void)ExpanderButtonInput_ResumeAfterSleep();
     if (sd_parked_for_sleep_) {
         restore_sd_after_sleep();
     }
     if (!in_sleep_standby_) return;
     in_sleep_standby_ = false;
-    TimeServiceRestoreRtc();
+    if (rtc_dirty_after_sleep_) {
+        TimeServiceRestoreRtc();
+        rtc_dirty_after_sleep_ = false;
+    }
+    PowerPolicy::GetInstance().NotifyCpuActivity();
     set_cpu_power_mode(cpu_mode_);
     touch_locked_ = false;
     ::TouchLockSet(false);
@@ -347,10 +350,7 @@ void EspHal::exit_sleep() {
     sync_accel_tracking();
     BatteryGauge::GetInstance().ResumeFromStandby();
     invalidate_battery_cache();
-    if (wifi_on_.load(std::memory_order_acquire) && !wifi_ap_on_.load(std::memory_order_acquire) &&
-        WifiStation::GetInstance().IsLpPaused()) {
-        (void)WifiRadio::GetInstance().ResumeFromSleep();
-    }
+    (void)WifiRadio::GetInstance().ResumeFromSleep();
     if (AvocadoIsBlePagerActive()) BlePageTurnerSetStandby(false);
     ESP_LOGI(kTag, "Exited low-power standby (320 MHz burst + touch restored)");
 }
@@ -391,17 +391,18 @@ StandbyWakeReason EspHal::standby_sleep_step(uint32_t max_sleep_ms) {
     const uint64_t sleep_us = static_cast<uint64_t>(std::max<uint32_t>(max_sleep_ms, 1000u)) * 1000ULL;
     const bool cut_bt_rail = (bt_mode_.load(std::memory_order_relaxed) == BtAudioMode::Off);
     const int wake_rc = avocado_s31_standby_sleep_once(sleep_us, cut_bt_rail);
-    if (wake_rc >= 0) {
-        TimeServiceRestoreRtc();
-    }
     if (wake_rc == 2) {
-        rtc_alarm_fired_.store(true, std::memory_order_release);
+        rtc_dirty_after_sleep_ = false;
+        TimeServiceRestoreRtc();
         return StandbyWakeReason::RtcAlarm;
     }
     if (wake_rc == 1) {
+        rtc_dirty_after_sleep_ = false;
+        TimeServiceRestoreRtc();
         return StandbyWakeReason::Key;
     }
     if (wake_rc == 0) {
+        rtc_dirty_after_sleep_ = true;
         return StandbyWakeReason::Timer;
     }
     return StandbyWakeReason::None;
@@ -448,6 +449,16 @@ void EspHal::set_cpu_power_mode(CpuPowerMode mode) {
 }
 
 CpuPowerMode EspHal::cpu_power_mode() const { return cpu_mode_; }
+
+void EspHal::set_cpu_work_boost(bool active) {
+    auto& p = PowerPolicy::GetInstance();
+    if (active) {
+        bool acquired = false;
+        (void)p.AcquireCpuWork(PowerCpuState::Active, acquired);
+    } else {
+        p.ReleaseCpuWork(PowerCpuState::Active);
+    }
+}
 
 void EspHal::set_charge_limit_ma(uint16_t ma) {
     ChargerControl_SetChargeCurrentMa(static_cast<int>(ma));

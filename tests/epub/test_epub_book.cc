@@ -327,9 +327,10 @@ static void test_eidx_pidx_and_page_progress() {
 
     // Weighted page progress & KoSync percentage mapping
     std::vector<uint32_t> bytes = {500u, 1800u, 18000u};
-    std::unordered_map<int, int> known;
+    std::vector<int> known;
     auto e0 = avocado::estimate_book_page_progress(bytes, known, 0, 0, 1);
     TEST_CHECK(e0.current_page == 1 && e0.total_pages == 12 && e0.percent == 8);
+    known.assign(3, 0);
     known[1] = 1;
     auto e2 = avocado::estimate_book_page_progress(bytes, known, 2, 5, 10);
     TEST_CHECK(e2.current_page == 8 && e2.total_pages == 12 && e2.percent == 67);
@@ -580,9 +581,43 @@ static void test_xhtml_css_xml_audit_fixes() {
     TEST_CHECK(mz.has_entry("./oebps/text/chapter%20one.xhtml"));
     std::string xhtml_data;
     TEST_CHECK(mz.read_entry("OEBPS/Text/Chapter One.xhtml", xhtml_data));
+    avocado::ZipEntry ze{};
+    TEST_CHECK(mz.get_entry("./OEBPS/TEXT/CHAPTER ONE.XHTML", ze));
+    TEST_CHECK(mz.has_entry("OEBPS//Text/./Chapter%20One.xhtml"));
+    TEST_CHECK(mz.has_entry(".//OEBPS\\Text/Chapter%20One.xhtml"));
+    avocado::ZipReader mz_idx;
+    TEST_CHECK(mz_idx.open_indexed(messy_zip, {{"OEBPS/Text/Chapter%20One.xhtml", ze}}));
+    TEST_CHECK(mz_idx.has_entry("oebps/text/chapter one.xhtml"));
+    std::string xhtml_idx;
+    TEST_CHECK(mz_idx.read_entry("./OEBPS/TEXT/CHAPTER%20ONE.XHTML", xhtml_idx));
+    TEST_CHECK(xhtml_idx == xhtml_data);
     std::vector<avocado::Paragraph> messy_paras;
     avocado::epub_internal::parse_xhtml_to_paragraphs(xhtml_data, "", empty_classes, empty_classes, messy_paras);
     TEST_CHECK(messy_paras.size() == 1 && messy_paras[0].text == "Alpha chapter body");
+
+    // '+' in EPUB OPF/anchor hrefs must not be mangled into spaces
+    TEST_CHECK(avocado::epub_internal::normalize_zip_path("OEBPS", "Text/C++_Guide+v1.xhtml#sec+2") ==
+               "OEBPS/Text/C++_Guide+v1.xhtml");
+
+    // Crash recovery on BookProgressStore restores .pos.bak when .pos is absent
+    avocado::test::TempDir pos_tmp("avocado_test_pos_bak");
+    avocado::BookProgressStore ps(pos_tmp.str());
+    avocado::BookProgress bp;
+    bp.book_path = pos_tmp.str() + "/books/C++.epub";
+    bp.chapter_idx = 4;
+    bp.page_idx = 12;
+    bp.progress_pct = 55;
+    TEST_CHECK(ps.save(bp.book_path, bp));
+    const std::string ppath = pos_tmp.str() + "/books/" + avocado::BookProgressStore::hash_book_filename(bp.book_path) + ".pos";
+    std::error_code ec;
+    fs::rename(ppath, ppath + ".bak", ec);
+    TEST_CHECK(!ec && !fs::exists(ppath));
+    avocado::BookProgress bp_rec;
+    TEST_CHECK(ps.load(bp.book_path, bp_rec));
+    TEST_CHECK(bp_rec.chapter_idx == 4 && bp_rec.page_idx == 12 && bp_rec.progress_pct == 55);
+    ps.cache_summary(bp.book_path, 60, 12345);
+    auto snap = ps.cached_summaries();
+    TEST_CHECK(!snap.empty());
 }
 
 int main() {

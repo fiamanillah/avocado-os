@@ -274,6 +274,11 @@ bool EspHal::start_audio_task() {
 bool EspHal::audio_open(int sample_rate, int channels) {
     stop_audio_task_only();
     {
+        std::lock_guard<std::mutex> rlk(audio_resampler_mu_);
+        audio_resample_pos_q16_ = 0;
+        audio_resample_carry_.clear();
+    }
+    {
         std::lock_guard<std::mutex> lk(audio_mu_);
         if (pcm_ring_.size() != kMaxPcmFifoSamples) {
             pcm_ring_.assign(kMaxPcmFifoSamples, 0);
@@ -281,8 +286,6 @@ bool EspHal::audio_open(int sample_rate, int channels) {
         pcm_head_ = 0;
         pcm_tail_ = 0;
         pcm_count_ = 0;
-        audio_resample_pos_ = 0.0;
-        audio_resample_carry_.clear();
     }
     audio_fade_in_rem_.store(96, std::memory_order_relaxed);
     audio_src_rate_ = sample_rate > 0 ? sample_rate : 16000;
@@ -302,17 +305,15 @@ bool EspHal::audio_open(int sample_rate, int channels) {
 void EspHal::audio_set_speed(int speed_x100) {
     const int clamped = std::clamp(speed_x100, 50, 300);
     if (audio_speed_x100_.exchange(clamped, std::memory_order_relaxed) != clamped) {
-        std::lock_guard<std::mutex> lk(audio_mu_);
-        audio_resample_pos_ = 0.0;
+        std::lock_guard<std::mutex> rlk(audio_resampler_mu_);
+        audio_resample_pos_q16_ = 0;
         audio_resample_carry_.clear();
     }
 }
 
 void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
     if (!samples || count == 0 || !audio_running_.load(std::memory_order_relaxed)) return;
-    // Single-pass mono downmix + sample-rate & speed resampling to 16 kHz I2S rate:
-    // - Downsampling / speed-up (ratio > 1): 16-tap x 64-phase Hann-windowed sinc low-pass filter.
-    // - Upsampling / slow-down (ratio < 1): continuous linear interpolation across chunk boundaries.
+    // Single-pass mono downmix + Q15/Q16 fixed-point resampling outside audio_mu_ so audio_tx_loop never stalls.
     constexpr int kTaps = 16;
     constexpr int kHalfTaps = kTaps / 2;
     constexpr int kPhases = 64;
@@ -320,130 +321,168 @@ void EspHal::audio_queue_pcm(const int16_t* samples, size_t count) {
     const size_t frames = count / static_cast<size_t>(ch);
     if (frames == 0) return;
     const int speed_x100 = std::clamp(audio_speed_x100_.load(std::memory_order_relaxed), 50, 300);
-    const double ratio = std::max(
-        0.25, (static_cast<double>(audio_src_rate_) * static_cast<double>(speed_x100)) /
-                  (static_cast<double>(AUDIO_OUTPUT_SAMPLE_RATE) * 100.0));
-    auto clamp_i16 = [](float v) -> int16_t {
-        const float r = v + (v >= 0.0f ? 0.5f : -0.5f);
-        if (r >= 32767.0f) return 32767;
-        if (r <= -32768.0f) return -32768;
-        return static_cast<int16_t>(static_cast<int32_t>(r));
-    };
+    const int src_rate = audio_src_rate_ > 0 ? audio_src_rate_ : AUDIO_OUTPUT_SAMPLE_RATE;
+    const uint32_t step_q16 = std::max<uint32_t>(
+        16384u, static_cast<uint32_t>((static_cast<uint64_t>(src_rate) * static_cast<uint64_t>(speed_x100) << 16) /
+                                      (static_cast<uint64_t>(AUDIO_OUTPUT_SAMPLE_RATE) * 100ULL)));
 
-    {
+    auto append_ring = [&](const int16_t* src, size_t n) {
         std::lock_guard<std::mutex> lk(audio_mu_);
         const size_t cap = pcm_ring_.size();
         if (cap == 0) return;
-
-        auto mono_at = [&](size_t frame_idx) -> float {
-            const size_t fi = frame_idx * static_cast<size_t>(ch);
-            if (ch == 1) return static_cast<float>(samples[fi]);
-            int32_t acc = 0;
-            for (int c = 0; c < ch; ++c) acc += samples[fi + static_cast<size_t>(c)];
-            return static_cast<float>(acc) / static_cast<float>(ch);
-        };
-
-        if (audio_src_rate_ == AUDIO_OUTPUT_SAMPLE_RATE && speed_x100 == 100) {
-            audio_resample_carry_.clear();
-            audio_resample_pos_ = 0.0;
-            for (size_t i = 0; i < frames && pcm_count_ < cap; ++i) {
-                pcm_ring_[pcm_tail_] = clamp_i16(mono_at(i));
-                pcm_tail_ = (pcm_tail_ + 1) % cap;
-                ++pcm_count_;
+        const size_t avail = (cap > pcm_count_) ? (cap - pcm_count_) : 0u;
+        const size_t wr = std::min(n, avail);
+        if (wr > 0) {
+            const size_t first = std::min(wr, cap - pcm_tail_);
+            std::copy_n(src, first, pcm_ring_.data() + pcm_tail_);
+            if (wr > first) {
+                std::copy_n(src + first, wr - first, pcm_ring_.data());
             }
-        } else if (ratio > 1.0001) {
-            if (audio_sinc_rate_ != audio_src_rate_ || audio_sinc_speed_ != speed_x100) {
-                audio_sinc_table_.resize(kPhases * kTaps);
-                constexpr double kPi = 3.14159265358979323846;
-                const double cutoff = std::min(1.0, 0.9 / ratio);
-                for (int p = 0; p < kPhases; ++p) {
-                    const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
-                    double sum = 0.0;
-                    for (int t = 0; t < kTaps; ++t) {
-                        const double x = static_cast<double>(t - (kHalfTaps - 1)) - frac;
-                        const double sinc = (std::abs(x) < 1e-6) ? cutoff : std::sin(kPi * cutoff * x) / (kPi * x);
-                        const double win = 0.5 + 0.5 * std::cos(kPi * x / static_cast<double>(kHalfTaps));
-                        const double v = sinc * win;
-                        audio_sinc_table_[static_cast<size_t>(p * kTaps + t)] = static_cast<float>(v);
-                        sum += v;
-                    }
-                    const double inv = (sum != 0.0) ? (1.0 / sum) : 1.0;
-                    for (int t = 0; t < kTaps; ++t) {
-                        audio_sinc_table_[static_cast<size_t>(p * kTaps + t)] *= static_cast<float>(inv);
-                    }
-                }
-                audio_sinc_rate_ = audio_src_rate_;
-                audio_sinc_speed_ = speed_x100;
-            }
-
-            if (audio_resample_carry_.empty()) {
-                audio_resample_carry_.assign(kHalfTaps, 0.0f);
-                audio_resample_pos_ = static_cast<double>(kHalfTaps);
-            }
-            const size_t carry_n = audio_resample_carry_.size();
-            audio_mono_scratch_.resize(carry_n + frames);
-            std::copy(audio_resample_carry_.begin(), audio_resample_carry_.end(), audio_mono_scratch_.begin());
-            for (size_t i = 0; i < frames; ++i) {
-                audio_mono_scratch_[carry_n + i] = mono_at(i);
-            }
-
-            const size_t total = audio_mono_scratch_.size();
-            double pos = audio_resample_pos_;
-            while (pos + static_cast<double>(kHalfTaps) < static_cast<double>(total)) {
-                if (pcm_count_ >= cap) break;
-                const size_t center = static_cast<size_t>(pos);
-                const double frac = pos - static_cast<double>(center);
-                int phase = static_cast<int>(frac * static_cast<double>(kPhases));
-                if (phase >= kPhases) phase = kPhases - 1;
-                const float* coeffs = &audio_sinc_table_[static_cast<size_t>(phase * kTaps)];
-                const float* win_in = &audio_mono_scratch_[center - static_cast<size_t>(kHalfTaps - 1)];
-                float acc = 0.0f;
-                for (int t = 0; t < kTaps; ++t) {
-                    acc += win_in[t] * coeffs[t];
-                }
-                pcm_ring_[pcm_tail_] = clamp_i16(acc);
-                pcm_tail_ = (pcm_tail_ + 1) % cap;
-                ++pcm_count_;
-                pos += ratio;
-            }
-            const size_t c_idx = static_cast<size_t>(pos);
-            const size_t keep_from = (c_idx > static_cast<size_t>(kHalfTaps - 1))
-                                         ? (c_idx - static_cast<size_t>(kHalfTaps - 1))
-                                         : 0u;
-            audio_resample_carry_.assign(audio_mono_scratch_.begin() + static_cast<std::ptrdiff_t>(keep_from),
-                                         audio_mono_scratch_.end());
-            audio_resample_pos_ = pos - static_cast<double>(keep_from);
-        } else {
-            const size_t carry_n = audio_resample_carry_.size();
-            audio_mono_scratch_.resize(carry_n + frames);
-            std::copy(audio_resample_carry_.begin(), audio_resample_carry_.end(), audio_mono_scratch_.begin());
-            for (size_t i = 0; i < frames; ++i) {
-                audio_mono_scratch_[carry_n + i] = mono_at(i);
-            }
-            const size_t total = audio_mono_scratch_.size();
-            double pos = audio_resample_pos_;
-            while (pos + 1.0 < static_cast<double>(total)) {
-                if (pcm_count_ >= cap) break;
-                const size_t i0 = static_cast<size_t>(pos);
-                const float frac = static_cast<float>(pos - static_cast<double>(i0));
-                const float s0 = audio_mono_scratch_[i0];
-                const float s1 = audio_mono_scratch_[i0 + 1];
-                const float val = s0 + (s1 - s0) * frac;
-                pcm_ring_[pcm_tail_] = clamp_i16(val);
-                pcm_tail_ = (pcm_tail_ + 1) % cap;
-                ++pcm_count_;
-                pos += ratio;
-            }
-            const size_t keep_from = std::min(total, static_cast<size_t>(pos));
-            audio_resample_carry_.assign(audio_mono_scratch_.begin() + static_cast<std::ptrdiff_t>(keep_from),
-                                         audio_mono_scratch_.end());
-            audio_resample_pos_ = pos - static_cast<double>(keep_from);
+            pcm_tail_ = (pcm_tail_ + wr) % cap;
+            pcm_count_ += wr;
         }
         if (pcm_count_ >= AUDIO_CODEC_DMA_FRAME_NUM) {
             if (TaskHandle_t th = audio_task_.load(std::memory_order_acquire)) {
                 xTaskNotifyGive(th);
             }
         }
+    };
+
+    if (src_rate == AUDIO_OUTPUT_SAMPLE_RATE && speed_x100 == 100) {
+        {
+            std::lock_guard<std::mutex> rlk(audio_resampler_mu_);
+            audio_resample_carry_.clear();
+            audio_resample_pos_q16_ = 0;
+            if (ch == 1) {
+                append_ring(samples, frames);
+                return;
+            }
+            audio_out_scratch_.resize(frames);
+            if (ch == 2) {
+                for (size_t i = 0; i < frames; ++i) {
+                    const size_t fi = i * 2u;
+                    audio_out_scratch_[i] = static_cast<int16_t>(
+                        (static_cast<int32_t>(samples[fi]) + static_cast<int32_t>(samples[fi + 1u])) >> 1);
+                }
+            } else {
+                for (size_t i = 0; i < frames; ++i) {
+                    const size_t fi = i * static_cast<size_t>(ch);
+                    int32_t acc = 0;
+                    for (int c = 0; c < ch; ++c) acc += samples[fi + static_cast<size_t>(c)];
+                    audio_out_scratch_[i] = static_cast<int16_t>(acc / ch);
+                }
+            }
+            append_ring(audio_out_scratch_.data(), frames);
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> rlk(audio_resampler_mu_);
+    const bool use_sinc = (step_q16 > 65543u);
+    if (use_sinc && (audio_sinc_rate_ != src_rate || audio_sinc_speed_ != speed_x100)) {
+        audio_sinc_q15_.resize(kPhases * kTaps);
+        constexpr double kPi = 3.14159265358979323846;
+        const double ratio = static_cast<double>(step_q16) / 65536.0;
+        const double cutoff = std::min(1.0, 0.9 / ratio);
+        for (int p = 0; p < kPhases; ++p) {
+            const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+            double tmp[kTaps]{};
+            double sum = 0.0;
+            for (int t = 0; t < kTaps; ++t) {
+                const double x = static_cast<double>(t - (kHalfTaps - 1)) - frac;
+                const double sinc = (std::abs(x) < 1e-6) ? cutoff : std::sin(kPi * cutoff * x) / (kPi * x);
+                const double win = 0.5 + 0.5 * std::cos(kPi * x / static_cast<double>(kHalfTaps));
+                tmp[t] = sinc * win;
+                sum += tmp[t];
+            }
+            const double inv = (sum != 0.0) ? (32768.0 / sum) : 32768.0;
+            int32_t qsum = 0;
+            for (int t = 0; t < kTaps; ++t) {
+                const int32_t qv = static_cast<int32_t>(std::lround(tmp[t] * inv));
+                audio_sinc_q15_[static_cast<size_t>(p * kTaps + t)] =
+                    static_cast<int16_t>(std::clamp<int32_t>(qv, -32768, 32767));
+                qsum += audio_sinc_q15_[static_cast<size_t>(p * kTaps + t)];
+            }
+            // Adjust center tap so row sum == 32768 exactly (zero DC drift)
+            const int mid = p * kTaps + (kHalfTaps - 1);
+            audio_sinc_q15_[static_cast<size_t>(mid)] = static_cast<int16_t>(
+                std::clamp<int32_t>(static_cast<int32_t>(audio_sinc_q15_[static_cast<size_t>(mid)]) + (32768 - qsum),
+                                    -32768, 32767));
+        }
+        audio_sinc_rate_ = src_rate;
+        audio_sinc_speed_ = speed_x100;
+    }
+
+    if (use_sinc && audio_resample_carry_.empty()) {
+        audio_resample_carry_.assign(kHalfTaps, 0);
+        audio_resample_pos_q16_ = static_cast<uint32_t>(kHalfTaps) << 16;
+    }
+    const size_t carry_n = audio_resample_carry_.size();
+    audio_mono_scratch_.resize(carry_n + frames);
+    if (carry_n > 0) {
+        std::copy_n(audio_resample_carry_.data(), carry_n, audio_mono_scratch_.data());
+    }
+    if (ch == 1) {
+        std::copy_n(samples, frames, audio_mono_scratch_.data() + carry_n);
+    } else if (ch == 2) {
+        for (size_t i = 0; i < frames; ++i) {
+            const size_t fi = i * 2u;
+            audio_mono_scratch_[carry_n + i] = static_cast<int16_t>(
+                (static_cast<int32_t>(samples[fi]) + static_cast<int32_t>(samples[fi + 1u])) >> 1);
+        }
+    } else {
+        for (size_t i = 0; i < frames; ++i) {
+            const size_t fi = i * static_cast<size_t>(ch);
+            int32_t acc = 0;
+            for (int c = 0; c < ch; ++c) acc += samples[fi + static_cast<size_t>(c)];
+            audio_mono_scratch_[carry_n + i] = static_cast<int16_t>(acc / ch);
+        }
+    }
+
+    const size_t total = audio_mono_scratch_.size();
+    uint32_t pos_q16 = audio_resample_pos_q16_;
+    audio_out_scratch_.clear();
+    audio_out_scratch_.reserve((static_cast<uint64_t>(total) << 16) / step_q16 + 4u);
+
+    if (use_sinc) {
+        while ((pos_q16 >> 16) + static_cast<uint32_t>(kHalfTaps) < total) {
+            const size_t center = pos_q16 >> 16;
+            const uint32_t phase = ((pos_q16 & 0xFFFFu) * static_cast<uint32_t>(kPhases)) >> 16;
+            const int16_t* coeffs = &audio_sinc_q15_[static_cast<size_t>(phase * kTaps)];
+            const int16_t* win_in = &audio_mono_scratch_[center - static_cast<size_t>(kHalfTaps - 1)];
+            int32_t acc = 16384;
+            for (int t = 0; t < kTaps; ++t) {
+                acc += static_cast<int32_t>(win_in[t]) * static_cast<int32_t>(coeffs[t]);
+            }
+            acc >>= 15;
+            audio_out_scratch_.push_back(static_cast<int16_t>(std::clamp<int32_t>(acc, -32768, 32767)));
+            pos_q16 += step_q16;
+        }
+        const size_t c_idx = pos_q16 >> 16;
+        const size_t keep_from = (c_idx > static_cast<size_t>(kHalfTaps - 1))
+                                     ? (c_idx - static_cast<size_t>(kHalfTaps - 1))
+                                     : 0u;
+        audio_resample_carry_.assign(audio_mono_scratch_.begin() + static_cast<std::ptrdiff_t>(keep_from),
+                                     audio_mono_scratch_.end());
+        audio_resample_pos_q16_ = pos_q16 - (static_cast<uint32_t>(keep_from) << 16);
+    } else {
+        while ((pos_q16 >> 16) + 1u < total) {
+            const size_t i0 = pos_q16 >> 16;
+            const int32_t frac = static_cast<int32_t>(pos_q16 & 0xFFFFu);
+            const int32_t s0 = audio_mono_scratch_[i0];
+            const int32_t s1 = audio_mono_scratch_[i0 + 1u];
+            const int32_t val = s0 + (((s1 - s0) * frac + 32768) >> 16);
+            audio_out_scratch_.push_back(static_cast<int16_t>(std::clamp<int32_t>(val, -32768, 32767)));
+            pos_q16 += step_q16;
+        }
+        const size_t keep_from = std::min(total, static_cast<size_t>(pos_q16 >> 16));
+        audio_resample_carry_.assign(audio_mono_scratch_.begin() + static_cast<std::ptrdiff_t>(keep_from),
+                                     audio_mono_scratch_.end());
+        audio_resample_pos_q16_ = pos_q16 - (static_cast<uint32_t>(keep_from) << 16);
+    }
+
+    if (!audio_out_scratch_.empty()) {
+        append_ring(audio_out_scratch_.data(), audio_out_scratch_.size());
     }
 }
 
@@ -471,12 +510,15 @@ uint32_t EspHal::audio_free_input_frames() const {
 }
 
 void EspHal::audio_clear_queue() {
+    {
+        std::lock_guard<std::mutex> rlk(audio_resampler_mu_);
+        audio_resample_pos_q16_ = 0;
+        audio_resample_carry_.clear();
+    }
     std::lock_guard<std::mutex> lk(audio_mu_);
     pcm_head_ = 0;
     pcm_tail_ = 0;
     pcm_count_ = 0;
-    audio_resample_pos_ = 0.0;
-    audio_resample_carry_.clear();
     audio_fade_in_rem_.store(96, std::memory_order_relaxed);
 }
 

@@ -429,6 +429,11 @@ private:
     void build_reader_modal_sheets(ReaderModal modal, int vw, int vh);
     void close_reader_modal(bool full_refresh = true);
     void reset_reader_zone_widgets();
+    void refresh_status_lines_modal_in_place();
+    void refresh_quickbar_in_place();
+    void reset_quickbar_widgets();
+    void refresh_home_hero_in_place();
+    void reset_home_hero_widgets();
     lv_obj_t* render_reader_status_line(lv_obj_t* parent, const std::array<StatusSlot, 3>& zones,
                                         bool is_top, int bar_h, bool interactive = true,
                                         ReaderStatusZoneWidgets* out_zones = nullptr);
@@ -444,8 +449,10 @@ private:
                                  std::unordered_set<int>& line_indices) const;
     bool page_has_highlights(int ch, int pg, const RenderedPage* page = nullptr,
                              const std::vector<Paragraph>* ch_paras = nullptr) const;
+    bool switch_to_chapter_buffer(int target_ch, int want_pg, bool save_leaving);
     bool load_chapter_or_retry(int ch, std::vector<Paragraph>& out);
     void invalidate_page_cache_chapter(int ch);
+    void paginate_until_para(int target_para, int target_pw = -1);
     void reader_refresh_page_only();
     void reader_repaginate_keep_pos(bool force_rebuild = false);
     void update_reader_hub_stepper_in_place(uint8_t k, const std::string& val_txt);
@@ -462,6 +469,7 @@ private:
     void adjust_frontlight(uint8_t channel, uint8_t code);
     void update_reader_bars_in_place();
     void schedule_reader_repaginate(uint32_t delay_ms = 220);
+    void handle_reader_disp_step(size_t idx, bool is_inc);
     void schedule_reader_page_refresh(uint32_t delay_ms = 120);
     void flush_pending_reader_repaginate();
     void populate_reader_display_body();
@@ -500,6 +508,7 @@ private:
     void reader_turn_page(int delta);
     void update_current_progress_in_memory();
     void save_current_progress();
+    void mark_progress_dirty();
     void mark_config_dirty();
     void flush_pending_saves(bool force = false);
     void toggle_current_bookmark();
@@ -615,7 +624,6 @@ private:
     void rebuild_apps_drawer();
     void render_flashcard_content(lv_obj_t* body);
     void apply_incoming_cfg_batch(const std::vector<std::pair<std::string, std::string>>& cfg_batch);
-    std::string build_web_status_json();
     void refresh_sync_digests_locked();
     void gdrive_enter_folder(const std::string& name, const std::string& id);
     void gdrive_refresh_current();
@@ -782,6 +790,13 @@ private:
     std::string home_selected_book_path_;
     std::string home_selected_title_;
     std::string home_selected_author_;
+    lv_obj_t* home_recent_lbl_ = nullptr;
+    lv_obj_t* home_hero_cov_btn_ = nullptr;
+    lv_obj_t* home_dots_row_ = nullptr;
+    lv_obj_t* home_hero_meta_ = nullptr;
+    lv_obj_t* home_hero_prog_lbl_ = nullptr;
+    lv_obj_t* home_hero_prog_bar_ = nullptr;
+    lv_obj_t* home_hero_cont_lbl_ = nullptr;
 
     std::atomic<uint32_t> last_tick_ms_{0};
     uint32_t last_activity_ms_ = 0;
@@ -971,7 +986,14 @@ private:
     std::vector<Paragraph> prev_chapter_paras_;
     std::vector<RenderedPage> prev_chapter_pages_;
     bool prev_chapter_complete_ = false;
-    std::unordered_map<int, int> chapter_page_counts_;
+    std::vector<int> chapter_page_counts_;
+    void set_chapter_page_count(int ch, int pages) {
+        if (ch < 0 || pages <= 0) return;
+        if (static_cast<size_t>(ch) >= chapter_page_counts_.size()) {
+            chapter_page_counts_.resize(static_cast<size_t>(ch) + 1, 0);
+        }
+        chapter_page_counts_[static_cast<size_t>(ch)] = pages;
+    }
     int reader_display_tab_ = 0;      // 0=Text, 1=Layout, 2=Page, 3=Page turn
     bool reader_font_picker_open_ = false;
     int reader_toc_page_ = 0;
@@ -1123,6 +1145,14 @@ private:
     lv_obj_t* quickbar_backdrop_ = nullptr;
     lv_obj_t* qb_stepper_boxes_[3][10] = {};
     lv_obj_t* qb_stepper_val_[3] = {};
+    lv_obj_t* qb_act_cells_[12] = {};
+    lv_obj_t* qb_act_icons_[12] = {};
+    lv_obj_t* qb_act_lbls_[12] = {};
+    lv_obj_t* qb_audio_info_btn_ = nullptr;
+    lv_obj_t* qb_audio_thumb_ = nullptr;
+    lv_obj_t* qb_audio_sub_lbl_ = nullptr;
+    lv_obj_t* qb_audio_play_btn_ = nullptr;
+    lv_obj_t* qb_audio_play_ic_ = nullptr;
     bool progress_dirty_ = false;
     uint32_t progress_dirty_ms_ = 0;
     bool config_dirty_ = false;

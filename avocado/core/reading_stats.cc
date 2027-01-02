@@ -65,8 +65,9 @@ void ReadingStatsStore::prune_old_days() {
 }
 
 bool ReadingStatsStore::load(bool force) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (loaded_ && !force && !load_failed_) return true;
-    if (loaded_ && force && dirty_) return true;
+    if (loaded_ && force && dirty_ && !load_failed_) return true;
     loaded_ = true;
     load_failed_ = false;
     days_.clear();
@@ -143,6 +144,7 @@ bool ReadingStatsStore::load(bool force) {
 }
 
 bool ReadingStatsStore::save() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!dirty_) return true;
     if (load_failed_) {
         if (!load(true)) return false;
@@ -187,7 +189,8 @@ bool ReadingStatsStore::save() {
 
 void ReadingStatsStore::record_minutes(const RtcDateTime& dt, uint32_t minutes) {
     if (minutes == 0) return;
-    if (!loaded_ || load_failed_) load();
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if ((!loaded_ || load_failed_) && !load() && load_failed_) return;
     std::string key = date_key(dt.year, dt.month, dt.day);
     days_[key].minutes += minutes;
     dirty_ = true;
@@ -196,7 +199,8 @@ void ReadingStatsStore::record_minutes(const RtcDateTime& dt, uint32_t minutes) 
 
 void ReadingStatsStore::record_seconds(const RtcDateTime& dt, uint32_t seconds) {
     if (seconds == 0) return;
-    if (!loaded_ || load_failed_) load();
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if ((!loaded_ || load_failed_) && !load() && load_failed_) return;
     const uint32_t total = carry_sec_ + seconds;
     const uint32_t mins = total / 60u;
     carry_sec_ = total % 60u;
@@ -210,7 +214,8 @@ void ReadingStatsStore::record_seconds(const RtcDateTime& dt, uint32_t seconds) 
 
 void ReadingStatsStore::record_pages(const RtcDateTime& dt, uint32_t pages) {
     if (pages == 0) return;
-    if (!loaded_ || load_failed_) load();
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if ((!loaded_ || load_failed_) && !load() && load_failed_) return;
     std::string key = date_key(dt.year, dt.month, dt.day);
     days_[key].pages += pages;
     dirty_ = true;
@@ -219,7 +224,8 @@ void ReadingStatsStore::record_pages(const RtcDateTime& dt, uint32_t pages) {
 
 bool ReadingStatsStore::record_book_finished(const RtcDateTime& dt, const std::string& book_key) {
     if (book_key.empty()) return false;
-    if (!loaded_ || load_failed_) load();
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if ((!loaded_ || load_failed_) && !load() && load_failed_) return false;
     if (finished_keys_.count(book_key) > 0) return false;
     finished_keys_.insert(book_key);
     std::string key = date_key(dt.year, dt.month, dt.day);
@@ -230,6 +236,7 @@ bool ReadingStatsStore::record_book_finished(const RtcDateTime& dt, const std::s
 }
 
 bool ReadingStatsStore::reconcile_clock_shift(const RtcDateTime& today, bool clock_trusted) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     if (!clock_trusted || today.year < 2024 || days_.empty() || load_failed_) return false;
     const int64_t today_serial = date_to_serial(today.year, today.month, today.day);
     int64_t max_serial = -1;
@@ -287,6 +294,7 @@ bool ReadingStatsStore::reconcile_clock_shift(const RtcDateTime& today, bool clo
 }
 
 ReadingStatsSummary ReadingStatsStore::summarize(const RtcDateTime& today, uint16_t daily_goal_min) const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
     ReadingStatsSummary out;
     const uint32_t goal = std::max<uint16_t>(1, daily_goal_min);
     const std::string today_key = date_key(today.year, today.month, today.day);

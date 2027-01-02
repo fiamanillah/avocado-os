@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -74,9 +75,9 @@ public:
 
     ReadingStatsSummary summarize(const RtcDateTime& today, uint16_t daily_goal_min) const;
 
-    bool is_dirty() const { return dirty_; }
-    uint32_t carry_seconds() const { return carry_sec_; }
-    size_t day_count() const { return days_.size(); }
+    bool is_dirty() const { std::lock_guard<std::recursive_mutex> lk(mu_); return dirty_; }
+    uint32_t carry_seconds() const { std::lock_guard<std::recursive_mutex> lk(mu_); return carry_sec_; }
+    size_t day_count() const { std::lock_guard<std::recursive_mutex> lk(mu_); return days_.size(); }
 
     static std::string date_key(int year, int month, int day);
     static int64_t date_to_serial(int year, int month, int day);
@@ -86,6 +87,7 @@ public:
 private:
     void prune_old_days();
 
+    mutable std::recursive_mutex mu_;
     std::string file_path_;
     std::map<std::string, DailyReadingRow> days_;  // Sorted by YYYY-MM-DD
     std::unordered_set<std::string> finished_keys_;

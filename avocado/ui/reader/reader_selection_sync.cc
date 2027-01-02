@@ -296,15 +296,21 @@ void AvocadoApp::apply_kosync_remote_progress(const KoSyncProgress& remote) {
         float ch_frac = 0.0f;
         map_percentage_to_chapter_page(book_.chapter_byte_sizes(), remote.percentage, target_ch, ch_frac);
         target_ch = std::clamp(target_ch, 0, std::max(0, book_.chapter_count() - 1));
+        std::vector<Paragraph> loaded_paras;
+        if (!load_chapter_or_retry(target_ch, loaded_paras) || loaded_paras.empty()) {
+            reader_toast_ = "Sync failed: couldn't load chapter";
+            refresh_status_bar();
+            return;
+        }
         sel_start_idx_ = sel_end_idx_ = -1;
         clear_page_cache(false);
         cur_chapter_ = target_ch;
-        book_.load_chapter(cur_chapter_, cur_paragraphs_);
+        cur_paragraphs_ = std::move(loaded_paras);
         configure_page_renderer();
         renderer_.paginate(cur_paragraphs_, cur_pages_);
         const int max_pg = std::max(0, static_cast<int>(cur_pages_.size()) - 1);
         cur_page_ = std::clamp(static_cast<int>(std::lround(ch_frac * max_pg)), 0, max_pg);
-        chapter_page_counts_[cur_chapter_] = static_cast<int>(cur_pages_.size());
+        set_chapter_page_count(cur_chapter_, static_cast<int>(cur_pages_.size()));
         if (screen_ == ScreenId::Reader) {
             close_reader_modal();
             lv_obj_clean(root_);

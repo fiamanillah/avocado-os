@@ -340,9 +340,11 @@ void AvocadoApp::reader_start_page_peek(bool is_prev) {
     page_peek_active_ = true;
     page_peek_swapped_prev_ = false;
     page_peek_slot_idx_ = -1;
-    if (is_prev) {
-        const int si = find_page_cache_slot(cur_chapter_, cur_page_ - 1);
-        if (cfg_.page_peek_target == 0 && si >= 0 && reader_page_img_) {
+    const int peek_pg = is_prev ? (cur_page_ - 1) : (cur_page_ + 1);
+    if (cfg_.page_peek_target == 0 && reader_page_img_ &&
+        peek_pg >= 0 && peek_pg < static_cast<int>(cur_pages_.size())) {
+        const int si = find_page_cache_slot(cur_chapter_, peek_pg);
+        if (si >= 0) {
             const lv_image_dsc_t* dsc = renderer_.swap_prerendered_buffer(page_cache_[si].pixels);
             if (dsc) {
                 lv_image_set_src(reader_page_img_, dsc);
@@ -352,10 +354,8 @@ void AvocadoApp::reader_start_page_peek(bool is_prev) {
                 return;
             }
         }
-        open_reader_modal(ReaderModal::PagePeek);
-    } else {
-        open_reader_modal(ReaderModal::PagePeek);
     }
+    open_reader_modal(ReaderModal::PagePeek);
 }
 
 void AvocadoApp::reader_end_page_peek() {
@@ -372,7 +372,7 @@ void AvocadoApp::reader_end_page_peek() {
         page_peek_slot_idx_ = -1;
     }
     if (reader_modal_ == ReaderModal::PagePeek) {
-        close_reader_modal();
+        close_reader_modal(false);
     }
 }
 

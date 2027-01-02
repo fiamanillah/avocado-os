@@ -73,8 +73,8 @@ std::string normalize_zip_path(const std::string& base_dir, const std::string& h
     auto q = clean.find('?');
     if (q != std::string::npos) clean.resize(q);
 
-    // URL-decode %XX
-    std::string dec = url_decode(clean);
+    // URL-decode %XX (preserve literal '+' in ZIP entry names)
+    std::string dec = url_decode(clean, false);
 
     std::string joined = (!base_dir.empty() && !dec.empty() && dec[0] != '/')
                              ? (base_dir + "/" + dec)
@@ -321,6 +321,8 @@ bool is_builtin_center_class(std::string_view cls) {
 bool match_class_attr(std::string_view class_attr,
                       const std::unordered_set<std::string>& set,
                       bool check_builtin_center) {
+    if (class_attr.empty() || (!check_builtin_center && set.empty())) return false;
+    std::string low;
     size_t i = 0;
     while (i < class_attr.size()) {
         while (i < class_attr.size() && is_ascii_space(static_cast<unsigned char>(class_attr[i]))) ++i;
@@ -329,8 +331,14 @@ bool match_class_attr(std::string_view class_attr,
         if (j > i) {
             std::string_view tok = class_attr.substr(i, j - i);
             if (check_builtin_center && is_builtin_center_class(tok)) return true;
-            std::string low = lower_ascii(tok);
-            if (set.count(low) > 0) return true;
+            if (!set.empty()) {
+                low.resize(tok.size());
+                for (size_t k = 0; k < tok.size(); ++k) {
+                    unsigned char uc = static_cast<unsigned char>(tok[k]);
+                    low[k] = static_cast<char>((uc >= 'A' && uc <= 'Z') ? (uc + 32) : uc);
+                }
+                if (set.count(low) > 0) return true;
+            }
         }
         i = j;
     }
@@ -371,42 +379,42 @@ std::string strip_inner_tags(const std::string& s) {
 // Extract clean primary author from OPF <metadata> (handles multiple <dc:creator>,
 // opf:role="aut", namespace-less <creator>, and entity/whitespace normalization).
 std::string extract_primary_author(const std::string& opf) {
-    std::string lopf = lower_ascii(opf);
-    size_t meta_s = lopf.find("<metadata");
-    size_t meta_e = (meta_s != std::string::npos) ? lopf.find("</metadata>", meta_s) : std::string::npos;
-    const std::string scope = (meta_s != std::string::npos && meta_e != std::string::npos)
-                                  ? opf.substr(meta_s, meta_e - meta_s)
-                                  : opf;
-    const std::string lscope = lower_ascii(scope);
+    const std::string_view opf_sv(opf);
+    size_t meta_s = find_ci(opf_sv, "<metadata");
+    size_t meta_e = (meta_s != std::string_view::npos) ? find_ci(opf_sv, "</metadata>", meta_s) : std::string_view::npos;
+    const std::string_view scope = (meta_s != std::string_view::npos && meta_e != std::string_view::npos)
+                                       ? opf_sv.substr(meta_s, meta_e - meta_s)
+                                       : opf_sv;
 
     std::string first_any;
     std::string explicit_aut;
 
-    const char* tags[] = {"dc:creator", "creator"};
-    for (const char* tag_name : tags) {
-        std::string open_pat = std::string("<") + tag_name;
-        std::string close_pat = std::string("</") + tag_name + ">";
+    static constexpr struct { std::string_view open; std::string_view close; } kTags[] = {
+        {"<dc:creator", "</dc:creator>"},
+        {"<creator", "</creator>"},
+    };
+    for (const auto& t : kTags) {
         size_t pos = 0;
-        while ((pos = lscope.find(open_pat, pos)) != std::string::npos) {
-            size_t after = pos + open_pat.size();
-            if (after < lscope.size() && lscope[after] != '>' && !std::isspace(static_cast<unsigned char>(lscope[after]))) {
+        while ((pos = find_ci(scope, t.open, pos)) != std::string_view::npos) {
+            size_t after = pos + t.open.size();
+            if (after < scope.size() && scope[after] != '>' && !is_ascii_space(static_cast<unsigned char>(scope[after]))) {
                 pos = after;
                 continue;
             }
             size_t gt = scope.find('>', pos);
-            if (gt == std::string::npos) break;
-            size_t end = lscope.find(close_pat, gt + 1);
-            if (end == std::string::npos) break;
+            if (gt == std::string_view::npos) break;
+            size_t end = find_ci(scope, t.close, gt + 1);
+            if (end == std::string_view::npos) break;
 
-            std::string open_tag = scope.substr(pos, gt - pos);
-            std::string val = strip_inner_tags(scope.substr(gt + 1, end - gt - 1));
+            std::string_view open_tag = scope.substr(pos, gt - pos);
+            std::string val = strip_inner_tags(std::string(scope.substr(gt + 1, end - gt - 1)));
             if (!val.empty()) {
                 if (first_any.empty()) first_any = val;
-                std::string role = lower_ascii(get_attr(open_tag, "opf:role"));
-                if (role.empty()) role = lower_ascii(get_attr(open_tag, "role"));
-                if (role == "aut" && explicit_aut.empty()) explicit_aut = val;
+                std::string_view role = get_attr_sv(open_tag, "opf:role");
+                if (role.empty()) role = get_attr_sv(open_tag, "role");
+                if (iequals_ascii(role, "aut") && explicit_aut.empty()) explicit_aut = val;
             }
-            pos = end + close_pat.size();
+            pos = end + t.close.size();
         }
         if (!explicit_aut.empty() || !first_any.empty()) break;
     }
@@ -414,32 +422,32 @@ std::string extract_primary_author(const std::string& opf) {
 }
 
 std::string extract_subjects(const std::string& opf) {
-    std::string lopf = lower_ascii(opf);
-    size_t meta_s = lopf.find("<metadata");
-    size_t meta_e = (meta_s != std::string::npos) ? lopf.find("</metadata>", meta_s) : std::string::npos;
-    const std::string scope = (meta_s != std::string::npos && meta_e != std::string::npos)
-                                  ? opf.substr(meta_s, meta_e - meta_s)
-                                  : opf;
-    const std::string lscope = lower_ascii(scope);
+    const std::string_view opf_sv(opf);
+    size_t meta_s = find_ci(opf_sv, "<metadata");
+    size_t meta_e = (meta_s != std::string_view::npos) ? find_ci(opf_sv, "</metadata>", meta_s) : std::string_view::npos;
+    const std::string_view scope = (meta_s != std::string_view::npos && meta_e != std::string_view::npos)
+                                       ? opf_sv.substr(meta_s, meta_e - meta_s)
+                                       : opf_sv;
     std::string out;
     std::unordered_set<std::string> seen;
-    const char* tags[] = {"dc:subject", "subject"};
-    for (const char* tag_name : tags) {
-        std::string open_pat = std::string("<") + tag_name;
-        std::string close_pat = std::string("</") + tag_name + ">";
+    static constexpr struct { std::string_view open; std::string_view close; } kTags[] = {
+        {"<dc:subject", "</dc:subject>"},
+        {"<subject", "</subject>"},
+    };
+    for (const auto& t : kTags) {
         size_t pos = 0;
-        while ((pos = lscope.find(open_pat, pos)) != std::string::npos) {
-            size_t after = pos + open_pat.size();
-            if (after < lscope.size() && lscope[after] != '>' &&
-                !std::isspace(static_cast<unsigned char>(lscope[after]))) {
+        while ((pos = find_ci(scope, t.open, pos)) != std::string_view::npos) {
+            size_t after = pos + t.open.size();
+            if (after < scope.size() && scope[after] != '>' &&
+                !is_ascii_space(static_cast<unsigned char>(scope[after]))) {
                 pos = after;
                 continue;
             }
             size_t gt = scope.find('>', pos);
-            if (gt == std::string::npos) break;
-            size_t end = lscope.find(close_pat, gt + 1);
-            if (end == std::string::npos) break;
-            std::string val = strip_inner_tags(scope.substr(gt + 1, end - gt - 1));
+            if (gt == std::string_view::npos) break;
+            size_t end = find_ci(scope, t.close, gt + 1);
+            if (end == std::string_view::npos) break;
+            std::string val = strip_inner_tags(std::string(scope.substr(gt + 1, end - gt - 1)));
             for (char& ch : val) {
                 if (ch == ',' || ch == '\t') ch = ' ';
             }
@@ -455,7 +463,7 @@ std::string extract_subjects(const std::string& opf) {
                     return out.substr(0, cut);
                 }
             }
-            pos = end + close_pat.size();
+            pos = end + t.close.size();
         }
         if (!out.empty()) break;
     }

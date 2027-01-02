@@ -84,6 +84,14 @@ public:
         return true;
     }
     avocado::UsbMscState usb_msc_state() const override { return usb_state; }
+    void set_cpu_work_boost(bool active) override {
+        if (active) {
+            ++cpu_boost_depth;
+            ++cpu_boost_activations;
+        } else if (cpu_boost_depth > 0) {
+            --cpu_boost_depth;
+        }
+    }
 
     void reset_counters() {
         full_refresh_calls = 0;
@@ -98,6 +106,8 @@ public:
         last_screen_clean_clear = false;
     }
 
+    int cpu_boost_depth = 0;
+    int cpu_boost_activations = 0;
     int full_refresh_calls = 0;
     int clean_full_refresh_calls = 0;
     int screen_change_calls = 0;
@@ -1932,6 +1942,109 @@ static void test_sleep_sd_park_failure_resumes_book() {
     TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
 }
 
+static void test_audit15_snappiness_and_bounds() {
+    const std::string epub_src = "simulator/sim_sdcard/books/quran_en.epub";
+    if (!std::filesystem::exists(epub_src)) return;
+
+    avocado::test::TempDir tmp("avocado_test_audit15");
+    std::filesystem::create_directories(tmp.path() / "books");
+    std::filesystem::copy_file(epub_src, tmp.path() / "books" / "book1.epub");
+    std::filesystem::copy_file(epub_src, tmp.path() / "books" / "book2.epub");
+
+    reset_lvgl_layers();
+    CountingHal hal(tmp.str());
+    avocado::AvocadoApp app(hal);
+    app.init();
+
+    auto has_substr = [](lv_obj_t* obj, const char* needle) -> bool {
+        std::function<bool(lv_obj_t*)> walk = [&](lv_obj_t* n) -> bool {
+            if (!n) return false;
+            if (lv_obj_check_type(n, &lv_label_class)) {
+                const char* t = lv_label_get_text(n);
+                if (t && std::strstr(t, needle) != nullptr) return true;
+            }
+            for (uint32_t i = 0; i < lv_obj_get_child_count(n); ++i) {
+                if (walk(lv_obj_get_child(n, i))) return true;
+            }
+            return false;
+        };
+        return walk(obj);
+    };
+    auto find_btn = [&](lv_obj_t* root_obj, const char* needle) -> lv_obj_t* {
+        std::vector<lv_obj_t*> stack = {root_obj};
+        while (!stack.empty()) {
+            lv_obj_t* cur = stack.back();
+            stack.pop_back();
+            if (!cur) continue;
+            if (lv_obj_check_type(cur, &lv_button_class) && has_substr(cur, needle)) return cur;
+            for (uint32_t c = 0; c < lv_obj_get_child_count(cur); ++c) {
+                stack.push_back(lv_obj_get_child(cur, c));
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. QuickBar toggles update action tiles in-place and close_quickbar doesn't poll HAL battery
+    app.tick(200);
+    app.toggle_quickbar();
+    TEST_CHECK(app.quickbar_open());
+    const int bat_before = hal.battery_poll_calls;
+    lv_obj_t* mode_btn = find_btn(lv_layer_top(), "Full Mode");
+    TEST_CHECK(mode_btn != nullptr);
+    if (mode_btn) {
+        lv_obj_t* parent_grid = lv_obj_get_parent(mode_btn);
+        lv_obj_send_event(mode_btn, LV_EVENT_CLICKED, nullptr);
+        TEST_CHECK(app.quickbar_open());
+        TEST_CHECK(lv_obj_get_parent(mode_btn) == parent_grid);
+        TEST_CHECK(has_substr(mode_btn, "Light Mode"));
+    }
+    app.toggle_quickbar();
+    TEST_CHECK(!app.quickbar_open());
+    TEST_CHECK(hal.battery_poll_calls == bat_before);
+
+    // 2. Cycling recents on Home swaps hero card in-place without triggering a screen change
+    app.tick(300);
+    hal.reset_counters();
+    if (app.home_recent_index() == 0) {
+        const int before_idx = app.home_recent_index();
+        app.home_cycle_recent(+1);
+        TEST_CHECK(hal.screen_change_calls == 0);
+        if (before_idx != app.home_recent_index()) {
+            app.home_cycle_recent(-1);
+            TEST_CHECK(app.home_recent_index() == before_idx);
+        }
+    }
+
+    // 3. Boundary < Chapter button at chapter 0 must be disabled
+    hal.cpu_boost_activations = 0;
+    TEST_CHECK(app.open_book_path((tmp.path() / "books" / "book1.epub").string(), false));
+    TEST_CHECK(hal.cpu_boost_activations > 0 && hal.cpu_boost_depth == 0);
+    TEST_CHECK(app.current_screen() == avocado::ScreenId::Reader);
+    app.jump_to_chapter(0, 0);
+    app.open_reader_controls();
+    lv_obj_t* prev_ch_btn = find_btn(lv_layer_top(), "Chapter");
+    TEST_CHECK(prev_ch_btn != nullptr);
+    if (prev_ch_btn) {
+        TEST_CHECK(!lv_obj_has_flag(prev_ch_btn, LV_OBJ_FLAG_CLICKABLE));
+    }
+
+    // 4. StatusLines toggles update pills in-place without rebuilding the modal
+    app.open_reader_status_lines();
+    lv_obj_t* prog_pill = find_btn(lv_layer_top(), "Progress:");
+    TEST_CHECK(prog_pill != nullptr);
+    if (prog_pill) {
+        lv_obj_t* pill_row = lv_obj_get_parent(prog_pill);
+        lv_obj_send_event(prog_pill, LV_EVENT_CLICKED, nullptr);
+        TEST_CHECK(lv_obj_get_parent(prog_pill) == pill_row);
+    }
+    app.go_back();
+
+    // 5. After background pre-cache drains, suggested_idle_ms() stays > 10ms and CPU boost stays balanced
+    for (int t = 1; t <= 40; ++t) app.tick(500u + static_cast<uint32_t>(t) * 50u);
+    TEST_CHECK(app.suggested_idle_ms() > 10u);
+    TEST_CHECK(hal.cpu_boost_depth == 0);
+}
+
 int main() {
     lv_init();
     lv_display_t* disp = lv_display_create(avocado::kDisplayWidth, avocado::kDisplayHeight);
@@ -1962,6 +2075,7 @@ int main() {
     TEST_CASE("highlight_reflow_and_white_screen_guards", test_highlight_reflow_and_white_screen_guards);
     TEST_CASE("plugin_entry_validation_and_home_prayer", test_plugin_entry_validation_and_home_prayer);
     TEST_CASE("sleep_sd_park_failure_resumes_book", test_sleep_sd_park_failure_resumes_book);
+    TEST_CASE("audit15_snappiness_and_bounds", test_audit15_snappiness_and_bounds);
 
     reset_lvgl_layers();
     lv_deinit();

@@ -431,12 +431,15 @@ void AvocadoApp::refresh_storage_stats() {
 }
 
 void AvocadoApp::refresh_highlights_cache() {
-    if (library_index_.entries().empty()) {
-        library_index_.load();
-    }
     std::unordered_map<std::string, std::pair<std::string, std::string>> fallback;
-    for (const auto& kv : library_index_.entries()) {
-        fallback[BookProgressStore::hash_book_filename(kv.first)] = {kv.first, kv.second.title};
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        if (library_index_.entries().empty()) {
+            library_index_.load();
+        }
+        for (const auto& kv : library_index_.entries()) {
+            fallback[BookProgressStore::hash_book_filename(kv.first)] = {kv.first, kv.second.title};
+        }
     }
     all_highlights_ = progress_store_.list_all_highlights(fallback);
     vocab_store_.load();

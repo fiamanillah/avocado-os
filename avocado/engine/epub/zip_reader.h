@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace avocado {
@@ -45,9 +45,21 @@ private:
     const ZipEntry* find_entry_ptr(const std::string& name) const;
     bool prepare_entry_read(const std::string& name, ZipEntry& out_entry) const;
     bool read_entry_raw(const ZipEntry& e, std::string* dst_str, std::vector<uint8_t>* dst_vec) const;
+    void finalize_index();
+
     FILE* fp_ = nullptr;
     uint64_t file_size_ = 0;
-    std::unordered_map<std::string, ZipEntry> entries_;
+    struct ZipIndexEntry {
+        uint64_t hash = 0;
+        uint32_t norm_off = 0;
+        uint32_t exact_off = 0;
+        uint16_t norm_len = 0;
+        uint16_t exact_len = 0;
+        ZipEntry entry;
+    };
+    std::vector<char> name_arena_;
+    std::vector<ZipIndexEntry> entries_;
+    mutable std::vector<uint8_t> scratch_inbuf_;
 };
 
 }  // namespace avocado

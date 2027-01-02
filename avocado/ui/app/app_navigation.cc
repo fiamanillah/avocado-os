@@ -503,6 +503,7 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     close_quickbar(false);
     close_apps_menu(false);
     close_library_sheet(false);
+    if (page_peek_active_) reader_end_page_peek();
     close_reader_modal(false);
     if (vol_toast_) {
         lv_obj_delete(vol_toast_);
@@ -523,6 +524,7 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
     reader_prog_bar_ = nullptr;
     reader_bmk_icon_ = nullptr;
     reset_reader_zone_widgets();
+    reset_home_hero_widgets();
     gdrive_dl_pill_lbl_ = nullptr;
     gdrive_dl_sub_lbl_ = nullptr;
     gdrive_dl_row_bar_ = nullptr;
@@ -615,6 +617,9 @@ void AvocadoApp::show_screen(ScreenId id, int detail_index, bool record_history,
         // Re-open the book seamlessly when returning (e.g. Back from a plugin) without polluting nav_stack_.
         screen_ = ScreenId::Loading;
         if (open_book_path(cfg_.current_book_path)) return;
+        cfg_.current_book_path.clear();
+        mark_config_dirty();
+        id = ScreenId::Home;
     }
     if (id == ScreenId::Reader && screen_ != ScreenId::Reader) {
         reader_last_turn_ms_ = last_tick_ms_;
@@ -790,9 +795,12 @@ bool AvocadoApp::move_book_file(const std::string& src_path, const std::string& 
     }
     const std::string new_p = dst.string();
     progress_store_.rename_record(src_path, new_p);
-    library_index_.remove_entry(src_path);
-    library_index_.refresh_file(new_p);
-    library_index_.save();
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        library_index_.remove_entry(src_path);
+        library_index_.refresh_file(new_p);
+        library_index_.save();
+    }
     if (cfg_.current_book_path == src_path) cfg_.current_book_path = new_p;
     if (book_.is_open() && book_.meta().path == src_path) book_prog_.book_path = new_p;
     library_cache_valid_ = false;

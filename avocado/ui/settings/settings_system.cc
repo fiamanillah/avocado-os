@@ -856,6 +856,7 @@ void AvocadoApp::render_about_settings() {
             [a, is_dl]() {
                 bool turned_on = false;
                 if (!a->ensure_wifi_connected_brief(turned_on)) {
+                    if (turned_on) a->hal_.set_wifi_enabled(false);
                     a->ota_github_status_ = "Wi-Fi not connected.";
                     a->show_screen(ScreenId::SettingsDetail, 9, false);
                     return;

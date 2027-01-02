@@ -64,15 +64,18 @@ void AvocadoApp::render_stats_app() {
 
     // Count library books (Finished / Reading / Unread) in memory without opening any ZIPs or .pos files
     int lib_total = 0, lib_done = 0, lib_reading = 0;
-    for (const auto& kv : library_index_.entries()) {
-        ++lib_total;
-        uint8_t pct = 0;
-        uint64_t ts = 0;
-        bool started = false;
-        bool finished = false;
-        if (progress_store_.get_summary(kv.first, pct, ts, nullptr, &started, &finished)) {
-            if (finished || pct >= 98) ++lib_done;
-            else if (pct > 0 || started) ++lib_reading;
+    {
+        std::lock_guard<std::mutex> clk(companion_mu_);
+        for (const auto& kv : library_index_.entries()) {
+            ++lib_total;
+            uint8_t pct = 0;
+            uint64_t ts = 0;
+            bool started = false;
+            bool finished = false;
+            if (progress_store_.get_summary(kv.first, pct, ts, nullptr, &started, &finished)) {
+                if (finished || pct >= 98) ++lib_done;
+                else if (pct > 0 || started) ++lib_reading;
+            }
         }
     }
 
@@ -117,20 +120,10 @@ void AvocadoApp::render_stats_app() {
         std::snprintf(hsub, sizeof(hsub), "%u pages today", static_cast<unsigned>(st.today_pages));
         lv_obj_align(a_label(hero, hsub, f_sm(), ac_muted()), LV_ALIGN_RIGHT_MID, 0, 4);
 
-        lv_obj_t* hbar = lv_bar_create(hero);
-        lv_obj_set_size(hbar, kContentW - 40, 12);
-        lv_bar_set_range(hbar, 0, 100);
-        lv_bar_set_value(hbar, static_cast<int32_t>(daily_pct), LV_ANIM_OFF);
+        lv_obj_t* hbar = ui::progress_bar(hero, kContentW - 40, 12, static_cast<int>(daily_pct), 6,
+                                          lv_color_hex(0xDCDCDC), lv_color_hex(0x888888));
         lv_obj_align(hbar, LV_ALIGN_BOTTOM_MID, 0, 0);
-        lv_obj_set_style_bg_color(hbar, lv_color_hex(0xDCDCDC), LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(hbar, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_border_width(hbar, 1, LV_PART_MAIN);
-        lv_obj_set_style_border_color(hbar, lv_color_hex(0x888888), LV_PART_MAIN);
-        lv_obj_set_style_border_opa(hbar, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_bg_color(hbar, ac_ink(), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_opa(hbar, LV_OPA_COVER, LV_PART_INDICATOR);
-        lv_obj_set_style_radius(hbar, 6, LV_PART_MAIN);
-        lv_obj_set_style_radius(hbar, 6, LV_PART_INDICATOR);
 
         // Compute 7-day goal-met count and best day
         uint32_t days_met = 0, best_day_m = 0;

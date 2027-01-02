@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace avocado {
@@ -99,7 +100,11 @@ bool atomic_replace_file(const std::string& tmp_path, const std::string& dst_pat
 // Read POSIX file size + mtime consistently across simulator and ESP-IDF FatFS.
 bool file_sig_stat(const std::string& path, uint64_t& out_size, int64_t& out_mtime);
 
-// Stage to dst_path + ".tmp", flush/verify, close, and atomically replace dst_path.
+// Stage to dst_path + ".tmp", flush/fsync/verify, close, and atomically replace dst_path.
 bool atomic_write_with(const std::string& dst_path, const std::function<bool(std::FILE*)>& writer);
+bool atomic_write_str(const std::string& dst_path, std::string_view data);
+// Read dst_path, recovering from leftover .tmp or .bak after a mid-swap crash.
+bool read_file_with_recovery(const std::string& dst_path, std::string& out,
+                             size_t max_bytes = 64u * 1024u * 1024u);
 
 }  // namespace avocado

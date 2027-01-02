@@ -59,6 +59,7 @@ private:
     std::string active_path_;
     std::string last_error_;
     uint32_t rec_samples_ = 0;
+    uint32_t rec_flushed_samples_ = 0;
     uint32_t play_data_bytes_ = 0;
     uint32_t play_bytes_read_ = 0;
     uint32_t play_sample_rate_ = kSampleRate;
